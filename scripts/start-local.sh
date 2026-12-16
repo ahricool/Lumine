@@ -23,5 +23,4 @@ export LUMINE_MODEL=qwen2.5-0.5b-instruct
 export LUMINE_BASE_URL=http://model:8080/v1
 export LUMINE_MODEL_REVISION="$digest"
 export LUMINE_API_KEY=''
-docker compose --profile local up --build -d --wait
-docker compose port lumine 8000
+exec bash scripts/run-image.sh local

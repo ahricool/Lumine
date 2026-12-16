@@ -4,10 +4,10 @@
 
 ## 快速启动
 
-安装 Docker Compose、Bash、curl 及 sha256sum 或 shasum，执行
+使用 Git 克隆仓库，安装 Docker Compose v2、Bash、curl 及 sha256sum 或 shasum。首次启动前，确认 [镜像发布工作流](https://github.com/ahricool/Lumine/actions/workflows/docker-image.yml) 已成功发布目标提交。在干净的 main 分支执行
 
 ```bash
-bash scripts/start-local.sh
+bash deploy.sh
 ```
 
 首次启动会下载并校验约 469 MiB 的 [Qwen2.5-0.5B-Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF)，使用 llama.cpp 在 Docker 内提供本地推理。模型文件放在 data/models，未纳入版本控制。模型端口仅在容器网络内可见。
@@ -18,9 +18,19 @@ bash scripts/start-local.sh
 - 停止服务可执行 `docker compose --profile local down`。SQLite 数据保存在命名卷 agent 中。重启后中断任务显示为暂停，点击继续运行即可。
 - 默认单进程、单用户，本地监听 127.0.0.1。未实现登录和访问隔离，不要直接对公网开放。任务与模型输出以明文保存在本机。一次只执行一个任务，任务内允许并行提交候选，本地推理容器默认串行处理请求。
 
+## 镜像构建与部署
+
+[GitHub Actions](.github/workflows/docker-image.yml) 在 PR 中构建镜像，使用无网络容器检查首页和任务 API。PR 无镜像发布权限。推送至 main 或在 main 手动运行工作流时，Buildx 将包含 Vue 前端和 Python 后端的 linux/amd64 与 linux/arm64 镜像发布到 `ghcr.io/ahricool/lumine`，同时写入 `main`、`latest`、`sha-<短提交号>` 和 `sha-<完整提交号>` 标签。工作流使用仓库的 GITHUB_TOKEN。
+
+- `bash deploy.sh` 快进到 origin/main，并使用本地模型。只想启动当前检出的已发布版本时，可执行 `bash scripts/start-local.sh`，它不会更新 Git。
+- `bash deploy.sh --external` 同样更新 main，只部署应用服务。先按下节配置模型。
+- 两种模式都先拉取完整提交号对应的应用镜像，核验镜像的 OCI revision，再按 GHCR 摘要启动并等待健康检查。拉取或版本校验失败时不会替换运行中的容器。可以在工作流成功后重试。部署不在本机构建镜像，也不会回退到 latest。
+- 若包为私有，先为部署机配置具有包读取权限的 GHCR 登录。不要将令牌写入仓库。独立的 llama.cpp 推理服务继续使用上游固定摘要，权重保存在宿主机。
+- 直接执行 `docker compose up` 默认拉取 main 浮动标签。正式部署请使用上述脚本，以匹配提交和校验摘要。
+
 ## 接入自己的模型
 
-可使用支持 Chat Completions、JSON Schema 结构化输出和 temperature 的服务。在仓库根目录的 .env 中配置以下变量，执行 `docker compose up -d --build --wait lumine`。本地启动脚本会显式选择内置模型。外部模型会收到任务、候选和反馈，可能产生费用。
+可使用支持 Chat Completions、JSON Schema 结构化输出和 temperature 的服务。在仓库根目录的 .env 中配置以下变量，执行 `bash deploy.sh --external`。本地启动脚本会显式选择内置模型。外部模型会收到任务、候选和反馈，可能产生费用。
 
 ```dotenv
 LUMINE_BASE_URL=https://your-provider.example/v1

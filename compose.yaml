@@ -1,6 +1,7 @@
 services:
   lumine:
-    build: .
+    image: ${LUMINE_IMAGE:-ghcr.io/ahricool/lumine:main}
+    pull_policy: always
     ports:
       - "127.0.0.1:${LUMINE_PORT:-8310}:8000"
     environment:
