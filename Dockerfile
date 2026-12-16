@@ -1,4 +1,4 @@
-FROM node:24-slim AS ui
+FROM --platform=$BUILDPLATFORM node:24-slim AS ui
 WORKDIR /build
 RUN corepack enable
 COPY web/package.json web/pnpm-lock.yaml ./
