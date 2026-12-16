@@ -1,0 +1,16 @@
+*
+!src
+!src/lumine
+!src/lumine/*.py
+!pyproject.toml
+!uv.lock
+!web
+!web/package.json
+!web/pnpm-lock.yaml
+!web/src
+!web/index.html
+!web/*.ts
+!web/tsconfig.json
+web/node_modules
+web/dist
+**/__pycache__
