@@ -5,6 +5,7 @@ import os
 import re
 
 import httpx
+from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError
 
 from .engine import DIRECTIONS, Policy
@@ -29,13 +30,15 @@ def output_schema(schema):
 
 class Agent:
     def __init__(self):
+        if env_file := os.getenv("LUMINE_ENV_FILE"):
+            load_dotenv(env_file, interpolate=False)
         self.provider = os.getenv("LUMINE_PROVIDER", "api")
         if self.provider == "codex":
-            self.url = os.getenv("LUMINE_CODEX_URL", "http://127.0.0.1:8311").rstrip(
-                "/"
-            )
+            from .codex_ssh import CodexSSH
+
+            self.ssh = CodexSSH()
+            self.url = self.ssh.identity
             self.name = os.getenv("LUMINE_CODEX_MODEL", "gpt-6.1-sol")
-            self.key = ""
         else:
             self.url = os.getenv("LUMINE_BASE_URL", "https://api.openai.com/v1").rstrip(
                 "/"
@@ -49,7 +52,9 @@ class Agent:
             return "请将 .env 中的 LUMINE_PROVIDER 设置为 api 或 codex。"
         if not self.name.strip():
             return "请在 .env 中填写模型名称。"
-        if self.provider == "api" and not re.fullmatch(r"[!-~]+", self.key):
+        if self.provider == "codex":
+            return self.ssh.config_error
+        if not re.fullmatch(r"[!-~]+", self.key):
             return "请在 .env 中填写 LUMINE_API_KEY 并重启服务。"
         try:
             url = httpx.URL(self.url)
@@ -63,35 +68,14 @@ class Agent:
         if self.config_error:
             raise ModelError(self.config_error)
         if self.provider == "codex":
-            body = {
-                "model": self.name,
-                "revision": os.getenv("LUMINE_MODEL_REVISION", ""),
-                "system": system,
-                "prompt": prompt,
-                "schema_name": schema.__name__ if schema else None,
-            }
             try:
-                async with httpx.AsyncClient(timeout=195, trust_env=False) as client:
-                    response = await client.post(self.url + "/generate", json=body)
-                    response.raise_for_status()
-                    output = response.json()["text"].strip()
-                    if not output:
-                        raise ModelError("Codex 没有返回内容。")
-                    return output
-            except httpx.HTTPStatusError as exc:
-                reason = {
-                    409: "请核对两端的 LUMINE_CODEX_MODEL 和 LUMINE_MODEL_REVISION。",
-                    504: "请求超时。",
-                }.get(
-                    exc.response.status_code, "请检查宿主机 Codex 登录状态和模型权限。"
+                return await self.ssh.chat(
+                    self.name,
+                    f"只处理以下文本，不使用任何工具。{system}\n\n{prompt}",
+                    output_schema(schema) if schema else None,
                 )
-                raise ModelError(f"Codex 调用失败。{reason}") from None
-            except httpx.HTTPError:
-                raise ModelError(
-                    "无法连接 Codex，请在宿主机启动 scripts/codex-host.sh。"
-                ) from None
-            except (KeyError, AttributeError, TypeError, ValueError):
-                raise ModelError("Codex 响应格式错误。") from None
+            except ValueError as exc:
+                raise ModelError(str(exc)) from None
 
         headers = {"Authorization": f"Bearer {self.key}"}
         body = {

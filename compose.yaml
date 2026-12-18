@@ -5,14 +5,10 @@ services:
     ports:
       - "127.0.0.1:${LUMINE_PORT:-8310}:8000"
     environment:
-      LUMINE_PROVIDER: ${LUMINE_PROVIDER:-api}
-      LUMINE_BASE_URL: ${LUMINE_BASE_URL:-https://api.openai.com/v1}
-      LUMINE_MODEL: ${LUMINE_MODEL:-gpt-4.1-mini}
-      LUMINE_CODEX_URL: http://host.docker.internal:8311
-      LUMINE_CODEX_MODEL: ${LUMINE_CODEX_MODEL:-gpt-6.1-sol}
-      LUMINE_MODEL_REVISION: ${LUMINE_MODEL_REVISION:-}
-      LUMINE_API_KEY: ${LUMINE_API_KEY:-}
+      LUMINE_ENV_FILE: /app/.env
+      LUMINE_SSH_HOST_KEY: ${LUMINE_SSH_HOST_KEY:-${LOCAL_SSH_HOST_KEY:-}}
     volumes:
+      - ./.env:/app/.env:ro
       - agent:/app/data
     healthcheck:
       test: ["CMD", ".venv/bin/python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/tasks',timeout=3)"]

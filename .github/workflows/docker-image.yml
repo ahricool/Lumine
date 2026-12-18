@@ -30,8 +30,11 @@ jobs:
       - name: Smoke test the bundled UI and API without a model
         run: |
           docker run --rm --network none -i lumine:check .venv/bin/python - <<'PY'
+          import getpass
           from fastapi.testclient import TestClient
           from lumine.api import app
+          from lumine.codex_ssh import COMMAND
+          assert getpass.getuser() and COMMAND.startswith("exec python3")
           with TestClient(app) as client:
               assert client.get("/api/tasks").json()["tasks"] == []
               assert 'id="app"' in client.get("/").text

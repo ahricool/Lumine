@@ -4,7 +4,7 @@
 
 ## 快速启动
 
-Lumine 只部署应用容器，不下载或托管模型。先准备 Git、Docker Compose v2、Bash 和 awk，首次配置时在仓库根目录执行
+Lumine 只部署应用容器，不下载或托管模型。先准备 Git、Docker Compose v2 和 Bash，首次配置时在仓库根目录执行
 
 ```bash
 cp -n .env.example .env
@@ -19,15 +19,17 @@ chmod 600 .env
 
 ### 方式二　宿主机 Codex
 
-在宿主机安装 uv、Python 3.13 和 [Codex CLI](https://developers.openai.com/codex/noninteractive/)，执行 `codex login` 完成登录。已在 macOS、Docker Desktop 和 Codex CLI 0.179.0 上验证。将 `.env` 中的 `LUMINE_PROVIDER` 改为 `codex`，留空 `LUMINE_API_KEY`，按账号权限选择 `LUMINE_CODEX_MODEL`。
+在 Mac 上开启「系统设置 → 通用 → 共享 → 远程登录」，允许已登录 [Codex CLI](https://developers.openai.com/codex/noninteractive/) 的用户通过 SSH 登录。宿主机需提供 `python3`。在 Lumine 的 `.env` 中填写以下配置，密码使用单引号包裹。
 
-在宿主机单独打开终端运行以下命令，并在使用期间保持运行。修改模型或版本后，两端都要重启。
-
-```bash
-bash scripts/codex-host.sh
+```dotenv
+LUMINE_PROVIDER=codex
+LLM_CLI_SSH_USERNAME=
+LLM_CLI_SSH_PASSWORD=''
 ```
 
-适配器只监听 `127.0.0.1:8311`，不验证调用方身份。能访问该端口的本机进程和容器都可以调用 Codex 并消耗账号额度。容器经 `host.docker.internal` 提交文本，不挂载 Codex 凭据，无需 SSH。宿主机在临时目录运行只读的 `codex exec`，禁用 shell、网络搜索、应用和子代理。提示词经标准输入传递，单次最多 180 秒，同时最多三次。关闭适配器用 Ctrl+C。Codex 仍使用登录账号的远端模型。原生 Linux Docker 的网关通常无法访问宿主机回环端口，此时可用外部 API 或在宿主机直接运行后端，不要将适配器暴露到公网。
+默认通过 `host.docker.internal:22` 连接，使用 `~/.local/bin/codex`。如果 `command -v codex` 显示其他路径，修改 `LLM_CLI_CODEX_PATH`。部署脚本自动读取宿主机公钥 `/etc/ssh/ssh_host_ed25519_key.pub`。若直接运行 Compose 或使用其他 SSH 主机，需在 `.env` 中设置 `LUMINE_SSH_HOST_KEY` 为目标主机的 SSH 公钥全文。
+
+应用只读挂载 `.env`。请保管好其中的 SSH 密码，该账号的权限也适用于 SSH 登录。每次请求通过 SSH 启动一次只读的 `codex exec`，沿用宿主机登录，提示词通过标准输入传入，执行限时 180 秒，无需额外端口或常驻进程。修改配置后重新部署。
 
 ### 启动应用
 
@@ -51,7 +53,7 @@ bash deploy.sh
 [GitHub Actions](.github/workflows/docker-image.yml) 在 PR 中构建镜像，使用无网络容器检查首页和任务 API。PR 无镜像发布权限。推送至 main 或在 main 手动运行工作流时，Buildx 将包含 Vue 前端和 Python 后端的 linux/amd64 与 linux/arm64 镜像发布到 `ghcr.io/ahricool/lumine`，同时写入 `main`、`latest`、`sha-<短提交号>` 和 `sha-<完整提交号>` 标签。工作流使用仓库的 GITHUB_TOKEN。
 
 - `bash deploy.sh` 快进到 origin/main，兼容旧的 `--external` 参数。已有最新代码时可用 `bash scripts/run-image.sh` 跳过 Git 更新。
-- 两个入口都先拉取完整提交号对应的镜像，核验 OCI revision，再按 GHCR 摘要启动并等待健康检查。校验失败时不会替换运行中的容器。部署不在本机构建镜像，也不会回退到 latest。
+- 两个入口都先拉取完整提交号对应的镜像，核验 OCI revision，再用固定摘要的镜像检查挂载的配置，检查通过后替换应用并等待健康检查。校验失败时不会替换运行中的容器。部署不在本机构建镜像，也不会回退到 latest。
 - 若包为私有，先为部署机配置具有包读取权限的 GHCR 登录。直接执行 `docker compose up` 默认拉取 main 浮动标签，正式部署请使用上述脚本。
 
 ## 与 DREAM-RSI 的对应关系

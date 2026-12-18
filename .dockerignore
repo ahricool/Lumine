@@ -14,4 +14,3 @@
 web/node_modules
 web/dist
 **/__pycache__
-src/lumine/codex_host.py

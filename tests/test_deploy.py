@@ -22,6 +22,7 @@ def host(tmp_path):
         *[p.relative_to(ROOT) for p in (ROOT / "scripts").glob("*.sh")],
     ]:
         shutil.copy(ROOT / path, tmp_path / path)
+    (tmp_path / ".env").touch()
     stub = tmp_path / "stub"
     stub.write_text("""#!/usr/bin/env bash
 set -eu
@@ -34,9 +35,7 @@ case "${0##*/} $*" in
   'git rev-parse '*) echo "$REVISION" ;;
   'docker image inspect '*RepoDigests*) echo "$DIGEST" ;;
   'docker image inspect '*revision*) echo "${LABEL:-$REVISION}" ;;
-  'docker compose config --environment') echo "LUMINE_BASE_URL=${ENDPOINT-https://provider.invalid/v1}"
-    echo "LUMINE_PROVIDER=${PROVIDER-api}"
-    echo "LUMINE_API_KEY=${KEY-test-key}" ;;
+  'docker compose run '*) exit "${CONFIG_EXIT:-0}" ;;
   'docker compose '*'pull lumine') exit "${PULL_EXIT:-0}" ;;
   'docker compose '*) ;;
   *) exit 99 ;;
@@ -70,21 +69,23 @@ esac
 
 
 @pytest.mark.parametrize(
-    "args,env",
+    "args",
     [
-        (["deploy.sh"], {}),
-        (["deploy.sh", "--external"], {}),
-        (["scripts/run-image.sh", "external"], {}),
-        (["scripts/run-image.sh"], {"PROVIDER": "codex", "KEY": ""}),
+        ["deploy.sh"],
+        ["deploy.sh", "--external"],
+        ["scripts/run-image.sh", "external"],
+        ["scripts/run-image.sh"],
     ],
 )
-def test_deploy_pulls_exact_release(host, args, env):
-    result, calls = host(*args, **env)
-    assert "test-key" not in result.stdout + result.stderr
+def test_deploy_pulls_exact_release(host, args):
+    result, calls = host(*args)
     assert result.returncode == 0, result.stderr
     pull = next(i for i, c in enumerate(calls) if "pull lumine" in c)
     up = next(i for i, c in enumerate(calls) if " up " in c)
-    assert pull < up
+    check = next(i for i, c in enumerate(calls) if "compose run " in c)
+    assert pull < check < up
+    assert "--pull never" in calls[check] and "--rm" in calls[check]
+    assert "Agent().config_error" in "\n".join(calls[check:up])
     assert calls[pull].endswith(f"{REPO}:sha-{REVISION}")
     assert calls[up].endswith(DIGEST)
     assert "--no-build" in calls[up] and "--pull never" in calls[up]
@@ -96,9 +97,7 @@ def test_deploy_pulls_exact_release(host, args, env):
 @pytest.mark.parametrize(
     "env",
     [
-        {"ENDPOINT": ""},
-        {"KEY": ""},
-        {"PROVIDER": "invalid"},
+        {"CONFIG_EXIT": "1"},
         {"PULL_EXIT": "1"},
         {"LABEL": "wrong"},
         {"DIGEST": ""},
@@ -138,3 +137,6 @@ def test_compose_has_no_build_path():
     assert REPO in compose
     assert "profiles:" not in compose
     assert compose.count("image:") == 1
+    assert "./.env:/app/.env:ro" in compose
+    assert "LLM_CLI_SSH_PASSWORD" not in compose
+    assert "LUMINE_API_KEY" not in compose

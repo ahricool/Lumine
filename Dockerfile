@@ -13,7 +13,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev && mkdir data && chown 10001:10001 data
 COPY src/ src/
 COPY --from=ui /build/dist web/dist
-ENV PYTHONPATH=/app/src PYTHONDONTWRITEBYTECODE=1
+ENV USER=lumine PYTHONPATH=/app/src PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
 EXPOSE 8000
 CMD [".venv/bin/uvicorn", "lumine.api:app", "--host", "0.0.0.0", "--port", "8000"]

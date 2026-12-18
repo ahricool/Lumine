@@ -1,12 +1,9 @@
 import asyncio
-import json
 import os
-import sys
 
 import httpx
 import pytest
 
-from lumine import codex_host
 from lumine.api import create_app
 from lumine.model import Agent, ModelError, Review, Truncated
 from lumine.runner import Runner
@@ -16,7 +13,7 @@ from lumine.store import Store
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     for name in list(os.environ):
-        if name.startswith("LUMINE_"):
+        if name.startswith(("LUMINE_", "LLM_CLI_")):
             monkeypatch.delenv(name)
 
 
@@ -80,137 +77,36 @@ def test_api_transport_and_errors(monkeypatch):
     assert "private-key" not in str(exc.value)
 
 
-def test_codex_transport_isolated_from_api(monkeypatch, tmp_path):
+def test_codex_requires_ssh_and_rejects_bad_settings(monkeypatch):
     monkeypatch.setenv("LUMINE_PROVIDER", "codex")
-    monkeypatch.setenv("LUMINE_API_KEY", "never-forward")
-    monkeypatch.setenv("LUMINE_CODEX_URL", "http://host.docker.internal:8311")
-    agent = Agent()
-
-    async def post(client, url, json):
-        assert url == "http://host.docker.internal:8311/generate"
-        assert "authorization" not in client.headers
-        assert "never-forward" not in str(json)
-        assert json["schema_name"] == "Review"
-        assert json["model"] == agent.name
-        assert json["revision"] == ""
-        return httpx.Response(409, request=httpx.Request("POST", url), text="sensitive")
-
-    monkeypatch.setattr(httpx.AsyncClient, "post", post)
-    with pytest.raises(ModelError, match="LUMINE_MODEL_REVISION") as exc:
-        asyncio.run(agent.chat("system", "prompt", Review))
-    assert "sensitive" not in str(exc.value)
-    store = Store(tmp_path / "db")
-    task = Runner(store, agent).create({})
-    monkeypatch.setenv("LUMINE_PROVIDER", "api")
-    monkeypatch.setenv("LUMINE_MODEL", agent.name)
-    monkeypatch.setenv("LUMINE_BASE_URL", agent.url)
-    assert not Runner(store, Agent()).compatible(task)
-    assert "never-forward" not in json.dumps(task)
-
-
-@pytest.fixture
-def cli(monkeypatch, tmp_path):
-    monkeypatch.setenv("LUMINE_PROVIDER", "codex")
-    monkeypatch.setenv("LUMINE_CODEX_MODEL", "model")
-    monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setenv("UNRELATED_SECRET", "test")
-    script = tmp_path / "codex"
-    script.write_text(f"""#!{sys.executable}
-import sys, os, json, time
-from pathlib import Path
-args = sys.argv
-assert 'read-only' in args and '--ephemeral' in args
-assert '--ignore-user-config' in args and 'shell_tool' in args
-assert 'UNRELATED_SECRET' not in os.environ
-assert not any('secret prompt' in arg for arg in args)
-text = sys.stdin.read()
-assert 'secret prompt' in text
-assert Path('schema.json').is_file()
-assert json.loads(Path('schema.json').read_text())['additionalProperties'] is False
-Path({str(tmp_path / "pid")!r}).write_text(str(os.getpid()))
-if 'sleep' in text:
-    time.sleep(30)
-Path('answer.txt').write_text('successful')
-if 'fail' in text:
-    sys.exit('sensitive')
-""")
-    script.chmod(0o700)
-    return tmp_path / "pid"
-
-
-def test_host_accepts_backend_json_without_credentials(cli):
-    async def check():
-        app = codex_host.app
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://test"
-            ) as c,
-        ):
-            body = {
-                "system": "judge",
-                "prompt": "secret prompt",
-                "model": "model",
-                "revision": "",
-                "schema_name": "Review",
-            }
-            browser = {"Origin": "https://example.invalid"}
-            assert (
-                await c.post("/generate", json=body, headers=browser)
-            ).status_code == 403
-            assert (await c.post("/generate", content="bad")).status_code == 415
-            c.headers["Content-Type"] = "application/json"
-            assert (await c.post("/generate", content="bad")).status_code == 422
-            assert (
-                await c.post("/generate", json=dict(body, model="other"))
-            ).status_code == 409
-            assert (
-                await c.post("/generate", json=dict(body, revision="changed"))
-            ).status_code == 409
-            assert (
-                await c.post("/generate", json=dict(body, command="exec"))
-            ).status_code == 422
-            assert (await c.post("/generate", content=b"x" * 524289)).status_code == 413
-            assert not cli.exists()
-            assert (await c.post("/generate", json=body)).json() == {
-                "text": "successful"
-            }
-            body["prompt"] += " fail"
-            response = await c.post("/generate", json=body)
-            assert response.status_code == 502
-            assert (
-                "sensitive" not in response.text and "successful" not in response.text
-            )
-
-    asyncio.run(check())
-
-
-@pytest.mark.parametrize("disconnect", [True, False])
-def test_host_stops_child_on_disconnect_or_timeout(cli, monkeypatch, disconnect):
-    class Client:
-        async def is_disconnected(self):
-            return cli.exists() and disconnect
-
-    monkeypatch.setattr(codex_host, "TIMEOUT", 2 if disconnect else 1)
-    data = codex_host.Generation(
-        system="test",
-        prompt="secret prompt sleep",
-        model="model",
-        revision="",
-        schema_name="Policy",
-    )
-    with pytest.raises(codex_host.HTTPException if disconnect else TimeoutError):
-        asyncio.run(codex_host.run_codex(data, Client()))
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(cli.read_text()), 0)
-
-
-def test_codex_only_needs_provider(monkeypatch):
-    monkeypatch.setenv("LUMINE_PROVIDER", "codex")
-    assert Agent().config_error is None
+    monkeypatch.setenv("LUMINE_API_KEY", "unrelated")
+    assert "SSH_USERNAME" in Agent().config_error
+    monkeypatch.setenv("LLM_CLI_SSH_USERNAME", "user")
+    monkeypatch.setenv("LLM_CLI_SSH_PASSWORD", "secret")
+    assert "公钥" in Agent().config_error
+    monkeypatch.setenv("LLM_CLI_SSH_PORT", "0")
+    assert "端口" in Agent().config_error
 
 
 def test_no_automatic_fallback(monkeypatch):
     monkeypatch.setenv("LUMINE_PROVIDER", "unknown")
     monkeypatch.setenv("LUMINE_API_KEY", "valid-api-key")
     assert Agent().config_error
+
+
+def test_mounted_credentials_are_literal(tmp_path, monkeypatch):
+    import asyncssh
+
+    key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    env = tmp_path / ".env"
+    env.write_text(
+        "LUMINE_PROVIDER=codex\nLLM_CLI_SSH_USERNAME=example\n"
+        "LLM_CLI_SSH_PASSWORD='test ${HOME} #$'\n"
+        f"LUMINE_SSH_HOST_KEY={key}"
+    )
+    monkeypatch.setenv("LUMINE_ENV_FILE", str(env))
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    agent = Agent()
+    assert not agent.config_error
+    assert agent.ssh.password == "test ${HOME} #$"
+    assert agent.ssh.port == "22" and agent.ssh.host == "host.docker.internal"

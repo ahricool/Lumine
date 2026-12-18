@@ -8,20 +8,16 @@ if [[ $# -gt 1 || ( $# -eq 1 && "$1" != external ) ]]; then
   exit 2
 fi
 
-compose=(docker compose)
-# Check the resolved environment without echoing credentials.
-if ! "${compose[@]}" config --environment | awk '
-  /^LUMINE_PROVIDER=/ { provider = substr($0, index($0, "=")+1) }
-  /^LUMINE_API_KEY=[^[:space:]]+$/ { key = 1 }
-  /^LUMINE_BASE_URL=/ { invalid_url = $0 !~ /^LUMINE_BASE_URL=https?:\/\/[^[:space:]]+$/ }
-  END {
-    if (provider == "codex") exit 0
-    exit !((provider == "api" || provider == "") && key && !invalid_url)
-  }'; then
-  echo "请检查 .env 中的 LUMINE_PROVIDER，使用外部 API 时请检查密钥和服务地址。" >&2
+if [[ ! -f .env ]]; then
+  echo "请先复制 .env.example 为 .env 并填写配置。" >&2
   exit 1
 fi
+if [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]]; then
+  LOCAL_SSH_HOST_KEY=$(cat /etc/ssh/ssh_host_ed25519_key.pub)
+  export LOCAL_SSH_HOST_KEY
+fi
 
+compose=(docker compose)
 revision=$(git rev-parse HEAD)
 repository=ghcr.io/ahricool/lumine
 export LUMINE_IMAGE="$repository:sha-$revision"
@@ -47,6 +43,11 @@ if [[ "$label" != "$revision" ]]; then
   exit 1
 fi
 export LUMINE_IMAGE="$pinned"
-"${compose[@]}" up -d --no-build --pull never --wait lumine
+# Check the mounted .env with the verified image before replacing the app.
+"${compose[@]}" run --rm --no-deps --pull never -T lumine .venv/bin/python -c '
+from lumine.model import Agent
+raise SystemExit(Agent().config_error)
+'
+"${compose[@]}" up -d --no-build --pull never --force-recreate --wait lumine
 echo "已部署 $LUMINE_IMAGE"
 "${compose[@]}" port lumine 8000
