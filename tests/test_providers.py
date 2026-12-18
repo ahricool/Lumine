@@ -83,20 +83,20 @@ def test_api_transport_and_errors(monkeypatch):
 def test_codex_transport_isolated_from_api(monkeypatch, tmp_path):
     monkeypatch.setenv("LUMINE_PROVIDER", "codex")
     monkeypatch.setenv("LUMINE_API_KEY", "never-forward")
-    monkeypatch.setenv("LUMINE_CODEX_TOKEN", "a" * 64)
     monkeypatch.setenv("LUMINE_CODEX_URL", "http://host.docker.internal:8311")
     agent = Agent()
 
-    async def post(client, url, json, headers):
+    async def post(client, url, json):
         assert url == "http://host.docker.internal:8311/generate"
-        assert headers == {"Authorization": "Bearer " + "a" * 64}
+        assert "authorization" not in client.headers
+        assert "never-forward" not in str(json)
         assert json["schema_name"] == "Review"
         assert json["model"] == agent.name
         assert json["revision"] == ""
-        return httpx.Response(401, request=httpx.Request("POST", url), text="sensitive")
+        return httpx.Response(409, request=httpx.Request("POST", url), text="sensitive")
 
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
-    with pytest.raises(ModelError, match="LUMINE_CODEX_TOKEN") as exc:
+    with pytest.raises(ModelError, match="LUMINE_MODEL_REVISION") as exc:
         asyncio.run(agent.chat("system", "prompt", Review))
     assert "sensitive" not in str(exc.value)
     store = Store(tmp_path / "db")
@@ -111,7 +111,6 @@ def test_codex_transport_isolated_from_api(monkeypatch, tmp_path):
 @pytest.fixture
 def cli(monkeypatch, tmp_path):
     monkeypatch.setenv("LUMINE_PROVIDER", "codex")
-    monkeypatch.setenv("LUMINE_CODEX_TOKEN", "a" * 64)
     monkeypatch.setenv("LUMINE_CODEX_MODEL", "model")
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("UNRELATED_SECRET", "test")
@@ -122,7 +121,6 @@ from pathlib import Path
 args = sys.argv
 assert 'read-only' in args and '--ephemeral' in args
 assert '--ignore-user-config' in args and 'shell_tool' in args
-assert 'LUMINE_CODEX_TOKEN' not in os.environ
 assert 'UNRELATED_SECRET' not in os.environ
 assert not any('secret prompt' in arg for arg in args)
 text = sys.stdin.read()
@@ -140,7 +138,7 @@ if 'fail' in text:
     return tmp_path / "pid"
 
 
-def test_host_auth_model_and_cli(cli):
+def test_host_accepts_backend_json_without_credentials(cli):
     async def check():
         app = codex_host.app
         async with (
@@ -156,9 +154,13 @@ def test_host_auth_model_and_cli(cli):
                 "revision": "",
                 "schema_name": "Review",
             }
-            assert (await c.post("/generate", json=body)).status_code == 401
-            assert (await c.post("/generate", content="bad")).status_code == 401
-            c.headers["Authorization"] = "Bearer " + "a" * 64
+            browser = {"Origin": "https://example.invalid"}
+            assert (
+                await c.post("/generate", json=body, headers=browser)
+            ).status_code == 403
+            assert (await c.post("/generate", content="bad")).status_code == 415
+            c.headers["Content-Type"] = "application/json"
+            assert (await c.post("/generate", content="bad")).status_code == 422
             assert (
                 await c.post("/generate", json=dict(body, model="other"))
             ).status_code == 409
@@ -203,8 +205,12 @@ def test_host_stops_child_on_disconnect_or_timeout(cli, monkeypatch, disconnect)
         os.kill(int(cli.read_text()), 0)
 
 
-@pytest.mark.parametrize("provider", ["codex", "unknown"])
-def test_no_automatic_fallback(monkeypatch, provider):
-    monkeypatch.setenv("LUMINE_PROVIDER", provider)
+def test_codex_only_needs_provider(monkeypatch):
+    monkeypatch.setenv("LUMINE_PROVIDER", "codex")
+    assert Agent().config_error is None
+
+
+def test_no_automatic_fallback(monkeypatch):
+    monkeypatch.setenv("LUMINE_PROVIDER", "unknown")
     monkeypatch.setenv("LUMINE_API_KEY", "valid-api-key")
     assert Agent().config_error

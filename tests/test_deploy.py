@@ -36,8 +36,7 @@ case "${0##*/} $*" in
   'docker image inspect '*revision*) echo "${LABEL:-$REVISION}" ;;
   'docker compose config --environment') echo "LUMINE_BASE_URL=${ENDPOINT-https://provider.invalid/v1}"
     echo "LUMINE_PROVIDER=${PROVIDER-api}"
-    echo "LUMINE_API_KEY=${KEY-test-key}"
-    echo "LUMINE_CODEX_TOKEN=${TOKEN-}" ;;
+    echo "LUMINE_API_KEY=${KEY-test-key}" ;;
   'docker compose '*'pull lumine') exit "${PULL_EXIT:-0}" ;;
   'docker compose '*) ;;
   *) exit 99 ;;
@@ -76,7 +75,7 @@ esac
         (["deploy.sh"], {}),
         (["deploy.sh", "--external"], {}),
         (["scripts/run-image.sh", "external"], {}),
-        (["scripts/run-image.sh"], {"PROVIDER": "codex", "KEY": "", "TOKEN": "a" * 64}),
+        (["scripts/run-image.sh"], {"PROVIDER": "codex", "KEY": ""}),
     ],
 )
 def test_deploy_pulls_exact_release(host, args, env):
@@ -100,8 +99,6 @@ def test_deploy_pulls_exact_release(host, args, env):
         {"ENDPOINT": ""},
         {"KEY": ""},
         {"PROVIDER": "invalid"},
-        {"PROVIDER": "codex"},
-        {"PROVIDER": "codex", "TOKEN": "too-short"},
         {"PULL_EXIT": "1"},
         {"LABEL": "wrong"},
         {"DIGEST": ""},

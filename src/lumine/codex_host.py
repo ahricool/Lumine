@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import secrets
 import shutil
 import signal
 from contextlib import asynccontextmanager
@@ -15,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .engine import Policy
-from .model import Review, codex_token_valid, output_schema
+from .model import Review, output_schema
 
 TIMEOUT = 180
 # Keep login, locale and network settings, without forwarding application secrets.
@@ -47,12 +46,10 @@ class Generation(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app):
-    token = os.getenv("LUMINE_CODEX_TOKEN", "")
-    if os.getenv("LUMINE_PROVIDER") != "codex" or not codex_token_valid(token):
-        raise RuntimeError("请配置 LUMINE_PROVIDER=codex 和 LUMINE_CODEX_TOKEN。")
+    if os.getenv("LUMINE_PROVIDER") != "codex":
+        raise RuntimeError("请配置 LUMINE_PROVIDER=codex。")
     if not shutil.which("codex"):
         raise RuntimeError("找不到宿主机 Codex CLI。")
-    app.state.token = token
     app.state.model = os.getenv("LUMINE_CODEX_MODEL", "gpt-6.1-sol")
     app.state.revision = os.getenv("LUMINE_MODEL_REVISION", "")
     app.state.slots = asyncio.Semaphore(3)
@@ -135,9 +132,12 @@ async def run_codex(data: Generation, request: Request) -> str:
 
 @app.post("/generate")
 async def generate(request: Request):
-    auth = request.headers.get("authorization", "")
-    if not secrets.compare_digest(auth.encode(), f"Bearer {app.state.token}".encode()):
-        raise HTTPException(401)
+    # Accept backend JSON requests only, never browser form submissions.
+    if "origin" in request.headers:
+        raise HTTPException(403)
+    media_type = request.headers.get("content-type", "").partition(";")[0]
+    if media_type.strip().lower() != "application/json":
+        raise HTTPException(415)
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > 512 * 1024:

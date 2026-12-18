@@ -9,7 +9,6 @@ services:
       LUMINE_BASE_URL: ${LUMINE_BASE_URL:-https://api.openai.com/v1}
       LUMINE_MODEL: ${LUMINE_MODEL:-gpt-4.1-mini}
       LUMINE_CODEX_URL: http://host.docker.internal:8311
-      LUMINE_CODEX_TOKEN: ${LUMINE_CODEX_TOKEN:-}
       LUMINE_CODEX_MODEL: ${LUMINE_CODEX_MODEL:-gpt-6.1-sol}
       LUMINE_MODEL_REVISION: ${LUMINE_MODEL_REVISION:-}
       LUMINE_API_KEY: ${LUMINE_API_KEY:-}

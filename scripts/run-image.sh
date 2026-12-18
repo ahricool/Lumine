@@ -13,13 +13,12 @@ compose=(docker compose)
 if ! "${compose[@]}" config --environment | awk '
   /^LUMINE_PROVIDER=/ { provider = substr($0, index($0, "=")+1) }
   /^LUMINE_API_KEY=[^[:space:]]+$/ { key = 1 }
-  /^LUMINE_CODEX_TOKEN=[a-f0-9A-F]+$/ { token = length($0) == length("LUMINE_CODEX_TOKEN=") + 64 }
   /^LUMINE_BASE_URL=/ { invalid_url = $0 !~ /^LUMINE_BASE_URL=https?:\/\/[^[:space:]]+$/ }
   END {
-    if (provider == "codex") exit !token
+    if (provider == "codex") exit 0
     exit !((provider == "api" || provider == "") && key && !invalid_url)
   }'; then
-  echo "请检查 .env 中的 LUMINE_PROVIDER 及对应的 API 密钥、服务地址或 Codex 令牌。" >&2
+  echo "请检查 .env 中的 LUMINE_PROVIDER，使用外部 API 时请检查密钥和服务地址。" >&2
   exit 1
 fi
 

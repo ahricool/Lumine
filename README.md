@@ -19,15 +19,15 @@ chmod 600 .env
 
 ### 方式二　宿主机 Codex
 
-在宿主机安装 uv、Python 3.13 和 [Codex CLI](https://developers.openai.com/codex/noninteractive/)，执行 `codex login` 完成登录。已在 macOS、Docker Desktop 和 Codex CLI 0.179.0 上验证。将 `.env` 中的 `LUMINE_PROVIDER` 改为 `codex`，留空 `LUMINE_API_KEY`，按账号权限选择 `LUMINE_CODEX_MODEL`。运行 `openssl rand -hex 32`，把结果填入 `LUMINE_CODEX_TOKEN`，这是容器和宿主机之间的独立令牌。
+在宿主机安装 uv、Python 3.13 和 [Codex CLI](https://developers.openai.com/codex/noninteractive/)，执行 `codex login` 完成登录。已在 macOS、Docker Desktop 和 Codex CLI 0.179.0 上验证。将 `.env` 中的 `LUMINE_PROVIDER` 改为 `codex`，留空 `LUMINE_API_KEY`，按账号权限选择 `LUMINE_CODEX_MODEL`。
 
-在宿主机单独打开终端运行以下命令，并在使用期间保持运行。修改模型或令牌后，两端都要重启。
+在宿主机单独打开终端运行以下命令，并在使用期间保持运行。修改模型或版本后，两端都要重启。
 
 ```bash
 bash scripts/codex-host.sh
 ```
 
-适配器只监听 `127.0.0.1:8311`。容器经 `host.docker.internal` 提交文本，不挂载 Codex 凭据，无需 SSH。宿主机在临时目录运行只读的 `codex exec`，禁用 shell、网络搜索、应用和子代理。提示词经标准输入传递，单次最多 180 秒，同时最多三次。关闭适配器用 Ctrl+C。Codex 仍使用登录账号的远端模型。原生 Linux Docker 的网关通常无法访问宿主机回环端口，此时可用外部 API 或在宿主机直接运行后端，不要将适配器暴露到公网。
+适配器只监听 `127.0.0.1:8311`，不验证调用方身份。能访问该端口的本机进程和容器都可以调用 Codex 并消耗账号额度。容器经 `host.docker.internal` 提交文本，不挂载 Codex 凭据，无需 SSH。宿主机在临时目录运行只读的 `codex exec`，禁用 shell、网络搜索、应用和子代理。提示词经标准输入传递，单次最多 180 秒，同时最多三次。关闭适配器用 Ctrl+C。Codex 仍使用登录账号的远端模型。原生 Linux Docker 的网关通常无法访问宿主机回环端口，此时可用外部 API 或在宿主机直接运行后端，不要将适配器暴露到公网。
 
 ### 启动应用
 

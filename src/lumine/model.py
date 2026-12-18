@@ -27,10 +27,6 @@ def output_schema(schema):
     return {**schema.model_json_schema(), "additionalProperties": False}
 
 
-def codex_token_valid(token: str) -> bool:
-    return re.fullmatch(r"[0-9a-fA-F]{64}", token) is not None
-
-
 class Agent:
     def __init__(self):
         self.provider = os.getenv("LUMINE_PROVIDER", "api")
@@ -39,7 +35,7 @@ class Agent:
                 "/"
             )
             self.name = os.getenv("LUMINE_CODEX_MODEL", "gpt-6.1-sol")
-            self.key = os.getenv("LUMINE_CODEX_TOKEN", "")
+            self.key = ""
         else:
             self.url = os.getenv("LUMINE_BASE_URL", "https://api.openai.com/v1").rstrip(
                 "/"
@@ -53,10 +49,7 @@ class Agent:
             return "请将 .env 中的 LUMINE_PROVIDER 设置为 api 或 codex。"
         if not self.name.strip():
             return "请在 .env 中填写模型名称。"
-        if self.provider == "codex":
-            if not codex_token_valid(self.key):
-                return "请在 .env 中设置 64 位十六进制的 LUMINE_CODEX_TOKEN。"
-        elif not re.fullmatch(r"[!-~]+", self.key):
+        if self.provider == "api" and not re.fullmatch(r"[!-~]+", self.key):
             return "请在 .env 中填写 LUMINE_API_KEY 并重启服务。"
         try:
             url = httpx.URL(self.url)
@@ -69,7 +62,6 @@ class Agent:
     async def chat(self, system: str, prompt: str, schema=None) -> str:
         if self.config_error:
             raise ModelError(self.config_error)
-        headers = {"Authorization": f"Bearer {self.key}"}
         if self.provider == "codex":
             body = {
                 "model": self.name,
@@ -80,9 +72,7 @@ class Agent:
             }
             try:
                 async with httpx.AsyncClient(timeout=195, trust_env=False) as client:
-                    response = await client.post(
-                        self.url + "/generate", json=body, headers=headers
-                    )
+                    response = await client.post(self.url + "/generate", json=body)
                     response.raise_for_status()
                     output = response.json()["text"].strip()
                     if not output:
@@ -90,7 +80,6 @@ class Agent:
                     return output
             except httpx.HTTPStatusError as exc:
                 reason = {
-                    401: "请核对两端的 LUMINE_CODEX_TOKEN。",
                     409: "请核对两端的 LUMINE_CODEX_MODEL 和 LUMINE_MODEL_REVISION。",
                     504: "请求超时。",
                 }.get(
@@ -104,6 +93,7 @@ class Agent:
             except (KeyError, AttributeError, TypeError, ValueError):
                 raise ModelError("Codex 响应格式错误。") from None
 
+        headers = {"Authorization": f"Bearer {self.key}"}
         body = {
             "model": self.name,
             "messages": [
