@@ -36,6 +36,9 @@ class Runner:
             os.getenv("LUMINE_MODEL_REVISION", ""),
             os.getenv("DRSI_REPLAY_PARALLELISM_PENALTY", "0.05"),
         ]
+        # Keep existing API signatures stable while separating Codex runs.
+        if self.agent.provider == "codex":
+            settings.append("codex")
         return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
 
     def compatible(self, task: dict) -> bool:

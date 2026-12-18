@@ -19,6 +19,8 @@ PARAMS = {
 
 
 class Fake:
+    provider = "api"
+    config_error = None
     name = "test"
     url = "https://first.invalid/v1"
     fail = False

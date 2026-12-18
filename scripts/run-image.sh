@@ -2,22 +2,26 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Older deploy.sh versions pass "external" after updating the checkout.
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != external ) ]]; then
+  echo "Usage: bash scripts/run-image.sh [external]，请在 .env 中配置 LUMINE_PROVIDER。" >&2
+  exit 2
+fi
+
 compose=(docker compose)
-services=(lumine)
-case "${1:-}" in
-  local)
-    compose+=(--profile local)
-    services+=(model)
-    ;;
-  external)
-    # Validate the Compose environment (including .env) without logging its contents.
-    if ! "${compose[@]}" config --environment | grep -E '^LUMINE_BASE_URL=https?://[^[:space:]]+' >/dev/null; then
-      echo "外部模型部署需要在 .env 或环境中配置 LUMINE_BASE_URL。" >&2
-      exit 1
-    fi
-    ;;
-  *) echo "Usage: bash scripts/run-image.sh local|external" >&2; exit 2 ;;
-esac
+# Check the resolved environment without echoing credentials.
+if ! "${compose[@]}" config --environment | awk '
+  /^LUMINE_PROVIDER=/ { provider = substr($0, index($0, "=")+1) }
+  /^LUMINE_API_KEY=[^[:space:]]+$/ { key = 1 }
+  /^LUMINE_CODEX_TOKEN=[a-f0-9A-F]+$/ { token = length($0) == length("LUMINE_CODEX_TOKEN=") + 64 }
+  /^LUMINE_BASE_URL=/ { invalid_url = $0 !~ /^LUMINE_BASE_URL=https?:\/\/[^[:space:]]+$/ }
+  END {
+    if (provider == "codex") exit !token
+    exit !((provider == "api" || provider == "") && key && !invalid_url)
+  }'; then
+  echo "请检查 .env 中的 LUMINE_PROVIDER 及对应的 API 密钥、服务地址或 Codex 令牌。" >&2
+  exit 1
+fi
 
 revision=$(git rev-parse HEAD)
 repository=ghcr.io/ahricool/lumine
@@ -44,9 +48,6 @@ if [[ "$label" != "$revision" ]]; then
   exit 1
 fi
 export LUMINE_IMAGE="$pinned"
-if [[ "$1" == local ]]; then
-  "${compose[@]}" pull --policy missing model
-fi
-"${compose[@]}" up -d --no-build --pull never --wait "${services[@]}"
+"${compose[@]}" up -d --no-build --pull never --wait lumine
 echo "已部署 $LUMINE_IMAGE"
 "${compose[@]}" port lumine 8000

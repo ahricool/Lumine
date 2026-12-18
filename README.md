@@ -4,43 +4,55 @@
 
 ## 快速启动
 
-使用 Git 克隆仓库，安装 Docker Compose v2、Bash、curl 及 sha256sum 或 shasum。首次启动前，确认 [镜像发布工作流](https://github.com/ahricool/Lumine/actions/workflows/docker-image.yml) 已成功发布目标提交。在干净的 main 分支执行
+Lumine 只部署应用容器，不下载或托管模型。先准备 Git、Docker Compose v2、Bash 和 awk，首次配置时在仓库根目录执行
+
+```bash
+cp -n .env.example .env
+chmod 600 .env
+```
+
+在 `.env` 中选择一种调用方式。修改后重新启动相关服务。任务内容、候选和反馈会发送到所选模型服务，可能消耗额度。两种方式之间不会自动切换。
+
+### 方式一　外部 API
+
+保留 `LUMINE_PROVIDER=api`，填写 `LUMINE_API_KEY`。默认使用 OpenAI 的 `gpt-4.1-mini`。其他服务可修改 `LUMINE_BASE_URL` 和 `LUMINE_MODEL`，需支持 Chat Completions、temperature、max_tokens 和 JSON Schema 结构化输出。公网服务请使用 HTTPS。
+
+### 方式二　宿主机 Codex
+
+在宿主机安装 uv、Python 3.13 和 [Codex CLI](https://developers.openai.com/codex/noninteractive/)，执行 `codex login` 完成登录。已在 macOS、Docker Desktop 和 Codex CLI 0.179.0 上验证。将 `.env` 中的 `LUMINE_PROVIDER` 改为 `codex`，留空 `LUMINE_API_KEY`，按账号权限选择 `LUMINE_CODEX_MODEL`。运行 `openssl rand -hex 32`，把结果填入 `LUMINE_CODEX_TOKEN`，这是容器和宿主机之间的独立令牌。
+
+在宿主机单独打开终端运行以下命令，并在使用期间保持运行。修改模型或令牌后，两端都要重启。
+
+```bash
+bash scripts/codex-host.sh
+```
+
+适配器只监听 `127.0.0.1:8311`。容器经 `host.docker.internal` 提交文本，不挂载 Codex 凭据，无需 SSH。宿主机在临时目录运行只读的 `codex exec`，禁用 shell、网络搜索、应用和子代理。提示词经标准输入传递，单次最多 180 秒，同时最多三次。关闭适配器用 Ctrl+C。Codex 仍使用登录账号的远端模型。原生 Linux Docker 的网关通常无法访问宿主机回环端口，此时可用外部 API 或在宿主机直接运行后端，不要将适配器暴露到公网。
+
+### 启动应用
+
+从旧版升级时，先在干净的 main 分支执行 `git pull --ff-only origin main`，再对照 `.env.example` 更新已有配置。旧部署如仍有独立的模型容器，只停止并删除该项目的旧模型容器，保留应用的 agent 数据卷。手动部署期间请勿运行任务。
+
+确认[镜像发布工作流](https://github.com/ahricool/Lumine/actions/workflows/docker-image.yml) 已发布目标提交。在干净的 main 分支执行
 
 ```bash
 bash deploy.sh
 ```
 
-首次启动会下载并校验约 469 MiB 的 [Qwen2.5-0.5B-Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF)，使用 llama.cpp 在 Docker 内提供本地推理。模型文件放在 data/models，未纳入版本控制。模型端口仅在容器网络内可见。
+打开[控制台](http://127.0.0.1:8310)，点击「新建任务」。例如要求用一句话向小学生解释云为什么是白色，标准为准确、易懂，限定 80 字符，必含“光”和“水滴”。创建后选择轮数并点击「开始运行」。点击任务名切换任务，点击树节点查看答案和改进建议。
 
-打开 [控制台](http://127.0.0.1:8310)，点击「新建任务」。例如要求用一句话向小学生解释云为什么是白色，标准为准确、易懂，限定 80 字符，必含“光”和“水滴”。选择 2 轮后点击「开始运行」。点击任务名切换任务，点击树节点查看答案和改进建议。回放池可展开查看策略版本和访问顺序。
-
-- 关闭浏览器后任务继续运行。暂停时取消未完成的客户端请求，模型服务可能仍在计算。继续运行时所选轮数包含当前未完成轮。
-- 停止服务可执行 `docker compose --profile local down`。SQLite 数据保存在命名卷 agent 中。重启后中断任务显示为暂停，点击继续运行即可。
-- 默认单进程、单用户，本地监听 127.0.0.1。未实现登录和访问隔离，不要直接对公网开放。任务与模型输出以明文保存在本机。一次只执行一个任务，任务内允许并行提交候选，本地推理容器默认串行处理请求。
+- 关闭浏览器后任务继续运行。暂停时取消未完成的客户端请求，外部服务可能仍在计算。继续运行时所选轮数包含当前未完成轮。
+- 执行 `docker compose down` 停止应用。SQLite 数据保存在命名卷 agent 中。重启后中断的任务显示为暂停。
+- 任务绑定调用方式、服务地址、模型名称、版本和评估配置。同名模型更新时请修改 `LUMINE_MODEL_REVISION`。不匹配的历史只能查看，继续探索请新建任务。缺少凭据时仍可查看历史。
+- 默认单进程、单用户，一次只运行一个任务。应用只监听本机，未实现登录和访问隔离。任务与输出以明文保存在本机。不要将应用对公网开放或提交 `.env`。
 
 ## 镜像构建与部署
 
 [GitHub Actions](.github/workflows/docker-image.yml) 在 PR 中构建镜像，使用无网络容器检查首页和任务 API。PR 无镜像发布权限。推送至 main 或在 main 手动运行工作流时，Buildx 将包含 Vue 前端和 Python 后端的 linux/amd64 与 linux/arm64 镜像发布到 `ghcr.io/ahricool/lumine`，同时写入 `main`、`latest`、`sha-<短提交号>` 和 `sha-<完整提交号>` 标签。工作流使用仓库的 GITHUB_TOKEN。
 
-- `bash deploy.sh` 快进到 origin/main，并使用本地模型。只想启动当前检出的已发布版本时，可执行 `bash scripts/start-local.sh`，它不会更新 Git。
-- `bash deploy.sh --external` 同样更新 main，只部署应用服务。先按下节配置模型。
-- 两种模式都先拉取完整提交号对应的应用镜像，核验镜像的 OCI revision，再按 GHCR 摘要启动并等待健康检查。拉取或版本校验失败时不会替换运行中的容器。可以在工作流成功后重试。部署不在本机构建镜像，也不会回退到 latest。
-- 若包为私有，先为部署机配置具有包读取权限的 GHCR 登录。不要将令牌写入仓库。独立的 llama.cpp 推理服务继续使用上游固定摘要，权重保存在宿主机。
-- 直接执行 `docker compose up` 默认拉取 main 浮动标签。正式部署请使用上述脚本，以匹配提交和校验摘要。
-
-## 接入自己的模型
-
-可使用支持 Chat Completions、JSON Schema 结构化输出和 temperature 的服务。在仓库根目录的 .env 中配置以下变量，执行 `bash deploy.sh --external`。本地启动脚本会显式选择内置模型。外部模型会收到任务、候选和反馈，可能产生费用。
-
-```dotenv
-LUMINE_BASE_URL=https://your-provider.example/v1
-LUMINE_MODEL=your-model-id
-LUMINE_MODEL_REVISION=your-model-version
-LUMINE_API_KEY=
-LUMINE_PORT=8310
-```
-
-服务端保管密钥。任务绑定模型服务地址、名称、版本和评估配置。配置不匹配或缺少版本记录的旧任务仅可查看，继续探索请新建任务。外部服务若原地替换同名模型权重，需要同步更新 LUMINE_MODEL_REVISION。本地启动脚本自动使用权重文件校验值。小模型适合验证流程，可能给错误答案高分、重复答案或重复提出同一策略。模型评分仅用于搜索排序。
+- `bash deploy.sh` 快进到 origin/main，兼容旧的 `--external` 参数。已有最新代码时可用 `bash scripts/run-image.sh` 跳过 Git 更新。
+- 两个入口都先拉取完整提交号对应的镜像，核验 OCI revision，再按 GHCR 摘要启动并等待健康检查。校验失败时不会替换运行中的容器。部署不在本机构建镜像，也不会回退到 latest。
+- 若包为私有，先为部署机配置具有包读取权限的 GHCR 登录。直接执行 `docker compose up` 默认拉取 main 浮动标签，正式部署请使用上述脚本。
 
 ## 与 DREAM-RSI 的对应关系
 
@@ -52,7 +64,7 @@ LUMINE_PORT=8310
 4. **离线学习**　模型读取本轮观测、已有版本的回放得分和预算曲线，连续提出两版策略。策略限制为搜索模式、起始分支和并行宽度。均衡模式优先浅层，纵深模式优先继续已有分支，高分模式优先最近得分高的分支，未打开分支初始优先值取 70。在线与离线共用 choose。
 5. **评分与更新**　每个策略在全部同任务历史树上按 0、0.25、0.5、0.75、1 五档偏好回放。首版将偏好线性映射到 1 至本树节点总数的预算。调用上游 _pareto_summary 计算归一化质量与成本曲线面积，扣除串行开销。默认惩罚系数 0.05，全零树不计入均值。回放无需调用模型。选取同池最高分策略，平分保留较早的版本。不同轮的历史池不同，趋势可能下降。
 
-首版以文本任务和受约束的策略改写实现论文主循环。尚未接入通用工具执行、工作树修改、任意 Python 策略重写和论文的专用科学基准。模型生成的代码按文本展示。每轮最多发起 2 × 节点数 + 2 个模型请求，重试另计。每次生成最多 512 tokens，评估和策略改写每次最多 220 tokens。
+首版以文本任务和受约束的策略改写实现论文主循环。尚未接入通用工具执行、工作树修改、任意 Python 策略重写和论文的专用科学基准。模型生成的代码按文本展示。每轮最多发起 2 × 节点数 + 2 个模型请求，重试另计。API 模式每次生成最多 512 tokens，评估和策略改写每次最多 220 tokens。Codex 模式遵循 CLI 的输出限制。
 
 ## 开发与验证
 
@@ -62,7 +74,7 @@ LUMINE_PORT=8310
 uv sync --frozen
 uv run pytest -q
 uv run ruff check src tests
-uv run uvicorn --app-dir src lumine.api:app --reload --port 8310
+uv run --env-file .env uvicorn --app-dir src lumine.api:app --reload --port 8310
 ```
 
 ```bash

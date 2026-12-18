@@ -16,8 +16,4 @@ if [[ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]]; then
   exit 1
 fi
 
-# Execute the freshly updated deployment code from disk.
-if [[ ${1:-} == --external ]]; then
-  exec bash scripts/run-image.sh external
-fi
-exec bash scripts/start-local.sh
+exec bash scripts/run-image.sh

@@ -15,7 +15,7 @@ DIGEST = f"{REPO}@sha256:{'b' * 64}"
 
 @pytest.fixture
 def host(tmp_path):
-    # Prevent real Git, Docker or model downloads even if deployment logic changes.
+    # Prevent real Git, Docker or API calls even if deployment logic changes.
     (tmp_path / "scripts").mkdir()
     for path in [
         Path("deploy.sh"),
@@ -34,18 +34,18 @@ case "${0##*/} $*" in
   'git rev-parse '*) echo "$REVISION" ;;
   'docker image inspect '*RepoDigests*) echo "$DIGEST" ;;
   'docker image inspect '*revision*) echo "${LABEL:-$REVISION}" ;;
-  'docker compose config --environment') echo "LUMINE_BASE_URL=${ENDPOINT-https://provider.invalid/v1}" ;;
+  'docker compose config --environment') echo "LUMINE_BASE_URL=${ENDPOINT-https://provider.invalid/v1}"
+    echo "LUMINE_PROVIDER=${PROVIDER-api}"
+    echo "LUMINE_API_KEY=${KEY-test-key}"
+    echo "LUMINE_CODEX_TOKEN=${TOKEN-}" ;;
   'docker compose '*'pull lumine') exit "${PULL_EXIT:-0}" ;;
   'docker compose '*) ;;
-  'sha256sum '*) cat >/dev/null ;;
   *) exit 99 ;;
 esac
 """)
     stub.chmod(0o755)
-    for name in ("git", "docker", "curl", "sha256sum"):
+    for name in ("git", "docker"):
         (tmp_path / name).symlink_to(stub)
-    (tmp_path / "data/models").mkdir(parents=True)
-    (tmp_path / "data/models/qwen.gguf").touch()
     log = tmp_path / "commands"
     log.touch()
 
@@ -71,15 +71,17 @@ esac
 
 
 @pytest.mark.parametrize(
-    "args,local",
+    "args,env",
     [
-        (["deploy.sh"], True),
-        (["deploy.sh", "--external"], False),
-        (["scripts/start-local.sh"], True),
+        (["deploy.sh"], {}),
+        (["deploy.sh", "--external"], {}),
+        (["scripts/run-image.sh", "external"], {}),
+        (["scripts/run-image.sh"], {"PROVIDER": "codex", "KEY": "", "TOKEN": "a" * 64}),
     ],
 )
-def test_deploy_pulls_exact_release(host, args, local):
-    result, calls = host(*args)
+def test_deploy_pulls_exact_release(host, args, env):
+    result, calls = host(*args, **env)
+    assert "test-key" not in result.stdout + result.stderr
     assert result.returncode == 0, result.stderr
     pull = next(i for i, c in enumerate(calls) if "pull lumine" in c)
     up = next(i for i, c in enumerate(calls) if " up " in c)
@@ -87,7 +89,8 @@ def test_deploy_pulls_exact_release(host, args, local):
     assert calls[pull].endswith(f"{REPO}:sha-{REVISION}")
     assert calls[up].endswith(DIGEST)
     assert "--no-build" in calls[up] and "--pull never" in calls[up]
-    assert ("--profile local" in calls[up]) is local
+    assert "--profile" not in calls[up]
+    assert "--wait lumine " in calls[up]
     assert not any("--build" in c or " down " in c for c in calls)
 
 
@@ -95,6 +98,10 @@ def test_deploy_pulls_exact_release(host, args, local):
     "env",
     [
         {"ENDPOINT": ""},
+        {"KEY": ""},
+        {"PROVIDER": "invalid"},
+        {"PROVIDER": "codex"},
+        {"PROVIDER": "codex", "TOKEN": "too-short"},
         {"PULL_EXIT": "1"},
         {"LABEL": "wrong"},
         {"DIGEST": ""},
@@ -122,7 +129,15 @@ def test_deploy_rejects_unsynced_checkout(host, env):
     assert not any(c.startswith("docker ") for c in calls)
 
 
+def test_retired_local_mode_cannot_silently_switch_to_api(host):
+    result, calls = host("scripts/run-image.sh", "local")
+    assert result.returncode == 2
+    assert not calls
+
+
 def test_compose_has_no_build_path():
     compose = (ROOT / "compose.yaml").read_text()
     assert "build:" not in compose
     assert REPO in compose
+    assert "profiles:" not in compose
+    assert compose.count("image:") == 1

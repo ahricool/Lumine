@@ -1,7 +1,8 @@
-"""The only network boundary. Generated text is never executed."""
+"""Model transports and shared prompts. Generated text is never executed."""
 
 import json
 import os
+import re
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
@@ -22,14 +23,87 @@ class Truncated(ModelError):
     """A cut-off proposal is an evaluated failure, not a valid answer."""
 
 
+def output_schema(schema):
+    return {**schema.model_json_schema(), "additionalProperties": False}
+
+
+def codex_token_valid(token: str) -> bool:
+    return re.fullmatch(r"[0-9a-fA-F]{64}", token) is not None
+
+
 class Agent:
     def __init__(self):
-        self.url = os.getenv("LUMINE_BASE_URL", "http://127.0.0.1:8080/v1").rstrip("/")
-        self.name = os.getenv("LUMINE_MODEL", "qwen2.5-0.5b-instruct")
-        self.key = os.getenv("LUMINE_API_KEY")
+        self.provider = os.getenv("LUMINE_PROVIDER", "api")
+        if self.provider == "codex":
+            self.url = os.getenv("LUMINE_CODEX_URL", "http://127.0.0.1:8311").rstrip(
+                "/"
+            )
+            self.name = os.getenv("LUMINE_CODEX_MODEL", "gpt-6.1-sol")
+            self.key = os.getenv("LUMINE_CODEX_TOKEN", "")
+        else:
+            self.url = os.getenv("LUMINE_BASE_URL", "https://api.openai.com/v1").rstrip(
+                "/"
+            )
+            self.name = os.getenv("LUMINE_MODEL", "gpt-4.1-mini")
+            self.key = os.getenv("LUMINE_API_KEY", "")
+
+    @property
+    def config_error(self) -> str | None:
+        if self.provider not in {"api", "codex"}:
+            return "请将 .env 中的 LUMINE_PROVIDER 设置为 api 或 codex。"
+        if not self.name.strip():
+            return "请在 .env 中填写模型名称。"
+        if self.provider == "codex":
+            if not codex_token_valid(self.key):
+                return "请在 .env 中设置 64 位十六进制的 LUMINE_CODEX_TOKEN。"
+        elif not re.fullmatch(r"[!-~]+", self.key):
+            return "请在 .env 中填写 LUMINE_API_KEY 并重启服务。"
+        try:
+            url = httpx.URL(self.url)
+            if url.scheme in ("http", "https") and url.host and not url.userinfo:
+                return None
+        except httpx.InvalidURL:
+            pass
+        return "请检查 .env 中的模型服务地址。"
 
     async def chat(self, system: str, prompt: str, schema=None) -> str:
-        headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
+        if self.config_error:
+            raise ModelError(self.config_error)
+        headers = {"Authorization": f"Bearer {self.key}"}
+        if self.provider == "codex":
+            body = {
+                "model": self.name,
+                "revision": os.getenv("LUMINE_MODEL_REVISION", ""),
+                "system": system,
+                "prompt": prompt,
+                "schema_name": schema.__name__ if schema else None,
+            }
+            try:
+                async with httpx.AsyncClient(timeout=195, trust_env=False) as client:
+                    response = await client.post(
+                        self.url + "/generate", json=body, headers=headers
+                    )
+                    response.raise_for_status()
+                    output = response.json()["text"].strip()
+                    if not output:
+                        raise ModelError("Codex 没有返回内容。")
+                    return output
+            except httpx.HTTPStatusError as exc:
+                reason = {
+                    401: "请核对两端的 LUMINE_CODEX_TOKEN。",
+                    409: "请核对两端的 LUMINE_CODEX_MODEL 和 LUMINE_MODEL_REVISION。",
+                    504: "请求超时。",
+                }.get(
+                    exc.response.status_code, "请检查宿主机 Codex 登录状态和模型权限。"
+                )
+                raise ModelError(f"Codex 调用失败。{reason}") from None
+            except httpx.HTTPError:
+                raise ModelError(
+                    "无法连接 Codex，请在宿主机启动 scripts/codex-host.sh。"
+                ) from None
+            except (KeyError, AttributeError, TypeError, ValueError):
+                raise ModelError("Codex 响应格式错误。") from None
+
         body = {
             "model": self.name,
             "messages": [
@@ -45,10 +119,7 @@ class Agent:
                 "json_schema": {
                     "name": schema.__name__,
                     "strict": True,
-                    "schema": {
-                        **schema.model_json_schema(),
-                        "additionalProperties": False,
-                    },
+                    "schema": output_schema(schema),
                 },
             }
         try:

@@ -5,8 +5,12 @@ services:
     ports:
       - "127.0.0.1:${LUMINE_PORT:-8310}:8000"
     environment:
-      LUMINE_BASE_URL: ${LUMINE_BASE_URL:-http://model:8080/v1}
-      LUMINE_MODEL: ${LUMINE_MODEL:-qwen2.5-0.5b-instruct}
+      LUMINE_PROVIDER: ${LUMINE_PROVIDER:-api}
+      LUMINE_BASE_URL: ${LUMINE_BASE_URL:-https://api.openai.com/v1}
+      LUMINE_MODEL: ${LUMINE_MODEL:-gpt-4.1-mini}
+      LUMINE_CODEX_URL: http://host.docker.internal:8311
+      LUMINE_CODEX_TOKEN: ${LUMINE_CODEX_TOKEN:-}
+      LUMINE_CODEX_MODEL: ${LUMINE_CODEX_MODEL:-gpt-6.1-sol}
       LUMINE_MODEL_REVISION: ${LUMINE_MODEL_REVISION:-}
       LUMINE_API_KEY: ${LUMINE_API_KEY:-}
     volumes:
@@ -16,13 +20,5 @@ services:
       interval: 15s
       timeout: 5s
       start_period: 5s
-  model:
-    profiles: ["local"]
-    image: ghcr.io/ggml-org/llama.cpp:server@sha256:7a29ee87450829dc927eca94657029b1a62c951acadc4587c91a786b6e7a2c5a
-    command: ["-m", "/models/qwen.gguf", "--alias", "qwen2.5-0.5b-instruct", "--host", "0.0.0.0", "-c", "4096", "-np", "1", "-t", "2"]
-    volumes:
-      - ./data/models:/models:ro
-    mem_limit: 1100m
-    cpus: 2
 volumes:
   agent:

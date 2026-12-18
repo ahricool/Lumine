@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - name: Validate deployment and build the PR image
         run: |
-          docker compose --profile local config --quiet
+          docker compose --env-file .env.example config --quiet
           docker build --tag lumine:check .
       - name: Smoke test the bundled UI and API without a model
         run: |

@@ -54,10 +54,16 @@ def create_app(path: Path, agent: Agent | None = None):
             return JSONResponse({"detail": "缺少请求标记"}, status_code=403)
         return await call_next(request)
 
+    def require_model():
+        if runner.agent.config_error:
+            raise HTTPException(503, runner.agent.config_error)
+
     @app.get("/api/tasks")
     async def tasks():
         return {
             "model": runner.agent.name,
+            "provider": runner.agent.provider,
+            "config_error": runner.agent.config_error,
             "tasks": [
                 {"id": t["id"], "title": t["title"], "status": t["status"]}
                 for t in reversed(list(runner.tasks.values()))
@@ -66,6 +72,7 @@ def create_app(path: Path, agent: Agent | None = None):
 
     @app.post("/api/tasks", status_code=201)
     async def create(config: NewTask):
+        require_model()
         return runner.create(config.model_dump())
 
     @app.get("/api/tasks/{key}")
@@ -80,6 +87,7 @@ def create_app(path: Path, agent: Agent | None = None):
             raise HTTPException(409, "无法确认模型和评估版本一致，请新建任务。")
         if task["status"] in ("运行中", "排队中"):
             raise HTTPException(409, "任务已在运行")
+        require_model()
         runner.launch(task, params.rounds)
         return task
 
