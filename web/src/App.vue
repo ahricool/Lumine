@@ -70,7 +70,7 @@ const trees = computed(() => (task.value?.world ? [task.value.world, ...history.
 const world = computed(() => trees.value.find((r) => r.number === selected.value) ?? trees.value[0])
 const pool = computed(() => history.value.find((r) => r.number === selected.value) ?? latest.value)
 const stats = computed(() => [
-  { label: '完成轮次', value: history.value.length, icon: RefreshCw, color: 'violet', unit: '轮' },
+  { label: '完成轮次', value: history.value.length, icon: RefreshCw, color: 'highlight', unit: '轮' },
   {
     label: '探索节点',
     value: history.value.length * (task.value?.budget ?? 0) + (task.value?.world?.nodes.length ?? 0),

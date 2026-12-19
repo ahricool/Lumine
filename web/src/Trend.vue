@@ -57,8 +57,8 @@ const labels = computed(() =>
       <svg viewBox="0 0 100 100" preserveAspectRatio="none" width="100%" height="100%">
         <defs>
           <linearGradient id="area" x1="0" x2="0" y1="0" y2="1">
-            <stop stop-color="#8465ff" stop-opacity=".24" />
-            <stop offset="1" stop-color="#8465ff" stop-opacity=".015" />
+            <stop stop-color="var(--brand)" stop-opacity=".24" />
+            <stop offset="1" stop-color="var(--brand)" stop-opacity=".015" />
           </linearGradient>
         </defs>
         <path v-if="data.length > 1" :d="graph.line + ' L 100 100 L 0 100 Z'" fill="url(#area)" />
@@ -67,7 +67,7 @@ const labels = computed(() =>
           fill="none"
           vector-effect="non-scaling-stroke"
           stroke-width="2.6"
-          stroke="var(--purple)"
+          stroke="var(--brand)"
           stroke-linejoin="round"
         />
       </svg>
@@ -157,9 +157,9 @@ small {
   width: 11px;
   height: 11px;
   border-radius: 50%;
-  background: var(--purple);
+  background: var(--brand);
   border: 2px solid white;
-  box-shadow: 0 0 0 4px #7954ff22;
+  box-shadow: 0 0 0 4px rgb(var(--brand-rgb) / 14%);
 }
 @media (max-width: 950px) {
   .plot {
