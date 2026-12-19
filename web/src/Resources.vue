@@ -1,12 +1,40 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { Plus, Server, Bot, Copy, Pencil, Activity, X } from 'lucide-vue-next'
 import { account, request } from './account'
-import { when, fmt, tags, type HostConfig, type Spec, type Overview, type Host } from './platform'
+import {
+  when,
+  fmt,
+  tags,
+  type HostConfig,
+  type Spec,
+  type Overview,
+  type Host,
+  type Member,
+  type Config,
+} from './platform'
 
 const p = defineProps<{ data: Overview; agents: boolean }>()
 const emit = defineEmits<{ refresh: []; filter: [number, boolean, string]; open: [string] }>()
 const admin = account.value?.role === 'admin'
+const members = ref<Member[]>([])
+const access = ref('admin')
+const scope = (cfg: Config) =>
+  cfg.shared
+    ? '全体共享'
+    : cfg.users?.length
+      ? '指定用户 · ' +
+        cfg.users.map((id) => members.value.find((u) => u.id === id)?.username || '#' + id).join('、')
+      : '管理员专用'
+onMounted(async () => {
+  if (admin) {
+    try {
+      members.value = (await request('/users')).users
+    } catch (e) {
+      error.value = (e as Error).message
+    }
+  }
+})
 const dialog = ref<HTMLDialogElement>()
 const editing = ref<number>()
 const base = () => ({
@@ -21,6 +49,9 @@ const base = () => ({
 })
 const newHost = (): HostConfig => ({
   ...base(),
+  call_capacity: 1,
+  pool_capacity: 1,
+  pool: '',
   runtime: 'codex',
   transport: 'worker',
   reference: '',
@@ -103,6 +134,8 @@ function edit(id?: number, duplicate = false) {
     a.value.name += ' 副本'
     a.value.archived = false
   }
+  form.value.users = [...(form.value.users || [])]
+  access.value = form.value.shared ? 'all' : form.value.users.length ? 'some' : 'admin'
   keywords.value = form.value.tags.join('，')
   error.value = message.value = ''
   dialog.value?.showModal()
@@ -128,6 +161,16 @@ function save(config: HostConfig | Spec, id?: number) {
   })
 }
 function submit() {
+  if (access.value === 'some' && !form.value.users.length) {
+    error.value = '请至少选择一位用户'
+    return
+  }
+  form.value.shared = access.value === 'all'
+  if (access.value !== 'some') form.value.users = []
+  if (!p.agents) {
+    h.value.call_capacity = h.value.call_capacity || null
+    h.value.pool_capacity = h.value.pool_capacity || null
+  }
   form.value.tags = tags(keywords.value)
   h.value.runtime = h.value.transport === 'http' ? 'api' : 'codex'
   save(form.value, editing.value)
@@ -136,9 +179,7 @@ function probe(x: Host) {
   perform(async () => {
     const r = await request('/hosts/' + x.id + '/probe', {})
     message.value =
-      x.config.name +
-      ' · ' +
-      (r.error || (r.online ? '连接正常 · ' + (r.version || '服务已响应') : '未连接'))
+      x.config.name + ' · ' + (r.error || (r.online ? '连接正常 · ' + (r.version || '服务已响应') : '未连接'))
   })
 }
 const gb = (n?: number) => (n == null ? '—' : fmt(Math.round(n / 107374182.4) / 10) + ' GB')
@@ -179,6 +220,11 @@ const current = (id: number) =>
           {{ x.config.role || '通用助手' }} · {{ hostName(x.host_id) }} · {{ x.model }}
           {{ x.config.revision }}
         </p>
+        <p>
+          {{ data.hosts.find((h) => h.id === x.host_id)?.config.runtime }} · 预算 {{ x.config.calls }} 次 ·
+          在途 {{ x.active }} 次
+        </p>
+        <small v-if="admin">{{ scope(x.config) }}</small>
         <p v-if="x.reason" class="negative">{{ x.reason }}</p>
         <div class="row">
           <span v-for="tag in x.config.tags" class="badge">{{ tag }}</span>
@@ -257,6 +303,25 @@ const current = (id: number) =>
         <div class="row">
           <span v-for="tag in x.config.tags" class="badge">{{ tag }}</span>
         </div>
+        <p>
+          在途调用 {{ x.active }} / {{ x.call_limit }} · 账号池上限 {{ x.pool_limit }}
+          <span v-if="x.held" class="negative"> · 待核对占用 {{ x.held }}</span>
+        </p>
+        <small v-if="admin">{{ scope(x.config) }}</small>
+        <div class="resource" v-if="x.config.transport === 'worker'">
+          <p>
+            {{ x.link ? '已连接' : '未连接' }} · Worker {{ x.link?.version || '—' }} · 协议
+            {{ x.link?.protocol || '—' }}
+          </p>
+          <p>
+            心跳 {{ when(x.link?.heartbeat) }} · 执行中 {{ x.link ? fmt(x.health.active) : '—' }} ·
+            {{ fmt(x.health.latency) }} ms
+          </p>
+          <small
+            >最近执行成功 {{ when(x.last_execution) }} · 最近断线 {{ x.last_disconnect || '无记录' }}</small
+          >
+        </div>
+        <p v-if="x.health.warning" class="negative">{{ x.health.warning }}</p>
         <p class="negative" v-if="x.health.error">{{ x.health.error }}</p>
         <p v-if="x.health.unsupported">服务未提供模型目录，实际可用性待调用确认</p>
         <div v-if="x.health.os" class="facts">
@@ -269,9 +334,8 @@ const current = (id: number) =>
           >
         </div>
         <p>
-          {{ x.health.os }} {{ x.health.arch }}
-          {{ x.health.cores ? x.health.cores + ' 核 · ' : '' }} 最近连接 {{ when(x.last_success) }} ·
-          {{ fmt(x.health.latency) }} ms
+          {{ x.health.os }} {{ x.health.arch }} {{ x.health.cores ? x.health.cores + ' 核 · ' : '' }} 最近连接
+          {{ when(x.last_success) }} · {{ fmt(x.health.latency) }} ms
         </p>
         <button class="link" v-for="r in current(x.id)" @click="emit('open', r.task_id)">
           {{ r.title }}
@@ -286,9 +350,7 @@ const current = (id: number) =>
             {{ gb(x.health.disk_used) }} / {{ gb(x.health.disk) }} · GPU
             {{ x.health.gpu?.length ? x.health.gpu : '未检测到' }}
           </p>
-          <p>
-            创建 {{ when(x.created_at) }} · 更新 {{ when(x.updated_at) }} · 采集 {{ when(x.checked_at) }}
-          </p>
+          <p>创建 {{ when(x.created_at) }} · 更新 {{ when(x.updated_at) }} · 采集 {{ when(x.checked_at) }}</p>
           <p v-for="item in data.agents.filter((a) => a.host_id === x.id)">
             {{ item.config.icon }} {{ item.config.name }} · {{ item.status }} · {{ item.used }} /
             {{ item.config.capacity }}
@@ -302,10 +364,7 @@ const current = (id: number) =>
             <button :disabled="busy" @click="save({ ...x.config, enabled: !x.config.enabled }, x.id)">
               {{ x.config.enabled ? '停用' : '启用' }}
             </button>
-            <button
-              :disabled="busy"
-              @click="save({ ...x.config, maintenance: !x.config.maintenance }, x.id)"
-            >
+            <button :disabled="busy" @click="save({ ...x.config, maintenance: !x.config.maintenance }, x.id)">
               {{ x.config.maintenance ? '结束维护' : '维护' }}
             </button>
             <button :disabled="busy" @click="save({ ...x.config, accepting: !x.config.accepting }, x.id)">
@@ -381,6 +440,31 @@ const current = (id: number) =>
         <p>权限为纯文本，工具已禁用。每次调用使用独立上下文。</p>
       </template>
       <template v-else>
+        <div class="row">
+          <label
+            >主机调用并发<input
+              type="number"
+              min="1"
+              max="500"
+              placeholder="沿用默认值"
+              v-model.number="h.call_capacity"
+          /></label>
+          <label
+            >账号池调用并发<input
+              type="number"
+              min="1"
+              max="500"
+              placeholder="沿用主机限制"
+              v-model.number="h.pool_capacity"
+          /></label>
+        </div>
+        <label
+          >共享账号池名称<input
+            pattern="[A-Za-z0-9_.\-]{0,64}"
+            v-model.trim="h.pool"
+            placeholder="同一账号在多机上使用时填写相同名称"
+        /></label>
+        <small>每次生成、评分和改写都占一个名额。默认 Codex 主机还受服务端并发上限约束。</small>
         <label
           >连接方式<select :disabled="env" v-model="h.transport">
             <option value="worker">Worker · WebSocket · Codex</option>
@@ -418,6 +502,24 @@ const current = (id: number) =>
           }}
         </p>
       </template>
+      <label
+        >资源授权<select v-model="access">
+          <option value="admin">管理员专用</option>
+          <option value="some">指定用户</option>
+          <option value="all">全体共享</option>
+        </select></label
+      >
+      <div v-if="access === 'some'">
+        <label
+          class="grant-option"
+          v-for="member in members.filter((m) => m.role !== 'admin')"
+          :key="member.id"
+        >
+          <input type="checkbox" :value="member.id" v-model="form.users" />{{ member.username }} ·
+          {{ member.email }}
+        </label>
+        <small>普通用户需要同时获得主机与 Agent 授权。管理员默认可用。</small>
+      </div>
       <label>标签<input v-model="keywords" placeholder="用逗号分隔" /></label
       ><label>描述<textarea v-model="form.description" maxlength="500" /></label>
       <p class="error" v-if="error">{{ error }}</p>

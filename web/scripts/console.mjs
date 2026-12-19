@@ -8,7 +8,7 @@ const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
 try {
   for (const width of [1366, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 860 } })
-    await page.route('https://ahri.cool/**', route => route.abort())
+    await page.route('https://ahri.cool/**', (route) => route.abort())
     page.setDefaultTimeout(7500)
     const errors = []
     page.on('pageerror', (err) => errors.push(err.message))
@@ -43,47 +43,75 @@ try {
       })
       try {
         const name = '重连' + suffix
-        const task = await (await peer.post('/api/tasks', { data: {
-          title:name, goal:'SYNC', criteria:'result', mode:'direct', agent_id:1,
-        }})).json()
+        const task = await (
+          await peer.post('/api/tasks', {
+            data: {
+              title: name,
+              goal: 'SYNC',
+              criteria: 'result',
+              mode: 'direct',
+              agent_id: 1,
+            },
+          })
+        ).json()
         const path = '/api/tasks/' + task.id
-        const run = async () => assert.equal((await peer.post(path + '/run', {data:{}})).status(),202)
+        const run = async () => assert.equal((await peer.post(path + '/run', { data: {} })).status(), 202)
         const done = async () => {
-          for(let i=0;i<200;i++){
+          for (let i = 0; i < 200; i++) {
             const state = (await (await peer.get(path)).json()).state
-            if(state === 'completed') return
-            assert.ok(['assigned','starting','queued','running'].includes(state),state)
+            if (state === 'completed') return
+            assert.ok(['assigned', 'starting', 'queued', 'running'].includes(state), state)
             await page.waitForTimeout(70)
           }
           throw new Error('Run did not complete')
         }
         await run()
         await click('任务中心')
-        await page.locator('.task-list').filter({hasText:name}).click()
+        await page.locator('.task-list').filter({ hasText: name }).click()
         const select = label('切换运行')
         await select.waitFor()
         const firstText = await select.locator('option').first().innerText()
         await page.context().setOffline(true)
         await wait('实时连接中断，正在重新连接…')
         await done()
-        for(let i=0;i<(width===1366?26:6);i++){
+        for (let i = 0; i < (width === 1366 ? 26 : 6); i++) {
           await run()
           await done()
         }
-        const runs = await (await peer.get(path+'/runs?limit=100')).json()
-        const events = await (await peer.get(path+'/events?limit=200')).json()
-        assert.ok(events.length>50)
+        const runs = await (await peer.get(path + '/runs?limit=100')).json()
+        const events = await (await peer.get(path + '/events?limit=200')).json()
+        assert.ok(events.length > 50)
+        while (events.length % 200 === 0) {
+          const chunk = await (await peer.get(path + '/events?limit=200&before=' + events.at(-1).id)).json()
+          if (!chunk.length) break
+          events.push(...chunk)
+        }
         await page.context().setOffline(false)
         await wait('实时在线')
-        for(let i=0;i<60 && await select.locator('option').count()!==runs.length;i++)
+        for (let i = 0; i < 60 && (await select.locator('option').count()) !== runs.length; i++)
           await page.waitForTimeout(150)
         const options = await select.locator('option').allTextContents()
-        console.log(width,firstText,'=>', options.length,'/',runs.length)
-        assert.deepEqual(options.map(s=> Number(s.match(/#(\d+)/)[1])),runs.map(r=>r.id))
-        assert.ok(options.every(s=>s.includes('已完成')))
+        console.log(width, firstText, '=>', options.length, '/', runs.length)
+        assert.deepEqual(
+          options.map((s) => Number(s.match(/#(\d+)/)[1])),
+          runs.map((r) => r.id),
+        )
+        assert.ok(options.every((s) => s.includes('已完成')))
         await select.selectOption(String(runs.at(-1).id))
         await wait('隔离测试服务返回的文本。')
-        assert.ok((await page.locator('.timeline .event').count())>=events.length)
+        const ids = () =>
+          page.locator('[data-event-id]').evaluateAll((nodes) => nodes.map((e) => Number(e.dataset.eventId)))
+        assert.deepEqual(
+          await ids(),
+          events.map((e) => e.id),
+        )
+        await click('仅看当前 Run')
+        assert.deepEqual(
+          await ids(),
+          events.filter((e) => e.run_id === runs.at(-1).id).map((e) => e.id),
+        )
+        assert.match(await page.locator('details[open]').last().innerText(), /已提交检查点.*32 tokens/)
+        await click('显示整个任务')
         await click('总览')
       } finally {
         await peer.dispose()
@@ -145,6 +173,23 @@ try {
       await click('保存调度设置')
       await wait('已更新调度设置')
       await capture('settings')
+      await click('用户与权限')
+      await label('选择用户').selectOption('2')
+      await label('并发 Run 配额').fill('3')
+      await click('保存账号')
+      await wait('变更已保存')
+      const access = (name) =>
+        page.locator('.row.event').filter({ has: page.getByText(name, { exact: true }) })
+      const target = access('EAST-0')
+      await click('授权', target)
+      await target.getByText('缺少主机权限').waitFor()
+      await click('授权', access('EAST'))
+      await target.getByText('已授权').waitFor()
+      await capture('access')
+      await click('撤销', access('EAST'))
+      await target.getByText('缺少主机权限').waitFor()
+      await click('撤销', target)
+      await target.getByText('未授权').waitFor()
       await click('任务中心')
       await page.getByPlaceholder('搜索任务名称').fill('not-found-' + suffix)
       await wait('暂无匹配的任务')

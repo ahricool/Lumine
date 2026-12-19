@@ -10,6 +10,9 @@ export interface Config {
   users: number[]
 }
 export interface HostConfig extends Config {
+  call_capacity?: number | null
+  pool?: string
+  pool_capacity?: number | null
   runtime: 'codex' | 'api'
   transport: 'worker' | 'ssh' | 'http'
   address: string
@@ -33,6 +36,13 @@ export interface Spec extends Config {
 }
 export type Host = {
   id: number
+  call_limit: number
+  pool_limit: number
+  active: number
+  held: number
+  link?: { heartbeat: string; version: string; protocol: number }
+  last_disconnect?: string
+  last_execution?: string
   config: HostConfig
   online: boolean
   used: number
@@ -41,6 +51,8 @@ export type Host = {
   created_at: string
   updated_at: string
   health: {
+    active?: number
+    warning?: string
     os?: string
     arch?: string
     cores?: number
@@ -58,6 +70,7 @@ export type Host = {
 }
 export type Agent = {
   id: number
+  active: number
   config: Spec
   host_id: number
   used: number
@@ -84,10 +97,14 @@ export type Overview = {
   events: Activity[]
   spaces: { id: number; project: string; name: string }[]
   running: { task_id: string; title: string; agent_id: number; host_id: number }[]
+  alerts: { task_id: string; id: number; state: string; title: string; reason: string }[]
   logs: { id: number; action: string; at: string; target: number }[]
 }
 export interface Details extends Task {
   run_id?: number
+  incompatible_reason?: string
+  abandoned?: boolean
+  unresolved?: number[]
   state: string
   mode: string
   workspace_id: number
@@ -96,6 +113,10 @@ export interface Details extends Task {
   call_limit: number
 }
 export type Run = {
+  epoch: number
+  dispatch_reason: string
+  attempt: number
+  retries: number
   id: number
   state: string
   started_at: string
@@ -116,6 +137,7 @@ export type Run = {
   usage?: {
     id: number
     operation: string
+    state: string
     started_at: string
     ended_at: string
     model: string
@@ -137,6 +159,9 @@ export const tags = (v: string) =>
 export const fmt = (v?: number | null) =>
   v == null ? '—' : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 7 })
 export const kind: Record<string, string> = {
+  capacity: '等待名额',
+  call_end: '调用结束',
+  abandon: '放弃',
   created: '创建',
   queued: '排队',
   assigned: '调度',
@@ -163,4 +188,24 @@ export const kind: Record<string, string> = {
   resume: '继续',
   retry: '重试',
   run: '新一轮',
+}
+
+export interface Member {
+  id: number
+  enabled: boolean
+  username: string
+  email: string
+  role: 'user' | 'admin'
+  quota: number
+  running: number
+  calls: number
+  active: number
+}
+export type Audit = {
+  id: number
+  actor: number
+  action: string
+  target?: number
+  at: string
+  details: { before?: Partial<Config & Member>; after?: Partial<Config & Member> }
 }

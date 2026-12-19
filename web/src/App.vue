@@ -18,6 +18,7 @@ import {
 } from 'lucide-vue-next'
 import logo from './logo.svg'
 import { account, request } from './account'
+import Users from './Users.vue'
 import Profile from './Profile.vue'
 import Resources from './Resources.vue'
 import Workbench from './Workbench.vue'
@@ -70,7 +71,9 @@ const stats = computed(() => {
       icon: Bot,
       color: 'highlight',
     },
-    { label: '正在运行', value: s.running, icon: Play, color: 'mint' },
+    { label: '在途调用', value: s.active, icon: Activity, color: 'blue' },
+    { label: '结果未知', value: s.uncertain, icon: AlertTriangle, color: 'orange' },
+    { label: '运行中 Run', value: s.running, icon: Play, color: 'mint' },
     { label: '排队任务', value: s.queued, icon: Clock, color: 'orange' },
     { label: '待人工确认', value: s.waiting, icon: Hand, color: 'orange' },
     { label: '今日完成', value: s.completed, icon: CheckCircle2, color: 'mint' },
@@ -132,25 +135,34 @@ function filter(key: number, agent: boolean, state: string) {
   offset.value = 0
   go(3)
 }
+let cursor: number | undefined
 function connect() {
   if (!account.value || !data.value) return
-  const cursor = data.value.events[0]?.id ?? 0
+  cursor ??= data.value.events[0]?.id ?? 0
   stream = new EventSource('/api/stream?uid=' + account.value.uid + '&after=' + cursor)
+  const current = stream
   stream.onopen = () => {
+    if (current !== stream) return
     online.value = true
     refresh()
     signal.value++
   }
   stream.onerror = () => {
+    if (current !== stream) return
     online.value = false
     if (stream?.readyState === EventSource.CLOSED) {
       stream.close()
       stream = undefined
+      window.setTimeout(() => {
+        if (!stream && navigator.onLine && account.value) refresh()
+      }, 2000)
       return
     }
     refresh()
   }
   stream.onmessage = (e) => {
+    if (current !== stream) return
+    cursor = Number(e.lastEventId)
     const entry = JSON.parse(e.data)
     if (!update)
       update = window.setTimeout(() => {
@@ -275,7 +287,10 @@ onUnmounted(() => {
                     h.online ? '在线' : '离线'
                   }}</span
                   ><small>{{ h.config.transport.toUpperCase() }}</small
-                  ><span class="push">{{ h.used }} / {{ h.config.capacity }} Run</span>
+                  ><span class="push"
+                    >{{ h.used }} / {{ h.config.capacity }} Run · {{ h.active }} /
+                    {{ h.call_limit }} 调用</span
+                  >
                 </div>
                 <div class="track">
                   <i :style="{ width: Math.min(100, (h.used * 100) / h.config.capacity) + '%' }" />
@@ -283,26 +298,33 @@ onUnmounted(() => {
                 <small v-if="h.health.os"
                   >{{ h.health.os }} · {{ h.health.arch }}　CPU {{ fmt(h.health.cpu) }}%　内存
                   {{
-                    h.health.memory
-                      ? Math.round((100 * h.health.memory_used!) / h.health.memory) + '%'
-                      : '—'
+                    h.health.memory ? Math.round((100 * h.health.memory_used!) / h.health.memory) + '%' : '—'
                   }}</small
                 >
                 <small class="negative" v-if="h.health.error">{{ h.health.error }}</small>
               </div>
               <p v-if="!hosts.length">还没有主机</p>
               <div class="row foot">
-                <h2>用量</h2>
-                <span class="push"
-                  >{{ fmt(data.stats.tokens) }} tokens　·　$ {{ fmt(data.stats.cost) }}</span
-                >
+                <h2>累计用量</h2>
+                <span class="push">{{ fmt(data.stats.tokens) }} tokens　·　$ {{ fmt(data.stats.cost) }}</span>
               </div>
-              <small>仅统计服务已返回的用量与费用</small>
+              <p>
+                今日 {{ fmt(data.stats.today_calls) }} 次调用 · {{ fmt(data.stats.today_tokens) }} tokens · $
+                {{ fmt(data.stats.today_cost) }}
+              </p>
+              <small>仅统计服务已返回的用量与费用，今日按新加坡时间计算。</small>
+              <details class="section">
+                <summary>Agent 负载 · {{ agents.length }}</summary>
+                <button class="link resource" v-for="a in agents" @click="filter(a.id, true, '')">
+                  {{ a.config.name }} · {{ a.used }} / {{ a.config.capacity }} Run · {{ a.active }} 次在途调用
+                </button>
+              </details>
             </article>
             <article class="panel pad alerts">
               <h2>异常提醒</h2>
               <p
                 v-if="
+                  !data.alerts.length &&
                   !data.stats.failed &&
                   !data.stats.waiting &&
                   !hosts.some((h) => h.config.enabled && (!h.online || h.health.error))
@@ -311,7 +333,14 @@ onUnmounted(() => {
                 暂无异常
               </p>
               <p v-for="h in hosts.filter((h) => h.config.enabled && (!h.online || h.health.error))">
-                {{ h.config.name }} · {{ h.health.error || '尚未建立连接' }}
+                <button class="link" @click="go(1)">
+                  {{ h.config.name }} · {{ h.health.error || '尚未建立连接' }} ›
+                </button>
+              </p>
+              <p v-for="a in data.alerts" :key="a.id">
+                <button class="link" @click="open(a.task_id)">
+                  #{{ a.id }} · {{ a.title }} · {{ a.reason || data.states[a.state] }} ›
+                </button>
               </p>
               <p v-if="data.stats.failed || data.stats.waiting">
                 {{ data.stats.waiting }} 次等待确认 · 今日失败 {{ data.stats.failed }} 次
@@ -416,6 +445,12 @@ onUnmounted(() => {
           </div>
         </template>
       </template>
+      <Users
+        v-else-if="page === 5 && account?.role === 'admin'"
+        :data="data"
+        @back="go(4)"
+        @refresh="refresh"
+      />
       <template v-else>
         <h1 class="section">系统设置</h1>
         <div class="columns">
@@ -436,15 +471,11 @@ onUnmounted(() => {
                     max="500"
                     v-model.number="prefs.capacity" /></label
                 ><label
-                  >我的 Run 上限<input
-                    required
-                    type="number"
-                    min="1"
-                    max="500"
-                    v-model.number="prefs.quota"
+                  >我的 Run 上限<input required type="number" min="1" max="500" v-model.number="prefs.quota"
                 /></label>
               </div>
-              <p>并发按 Run 计数，RSI 分支沿用探索策略的并行度。</p>
+              <p>Run 并发和调用名额分别计算。RSI 分支也需要主机与账号池的调用名额。</p>
+              <p><button type="button" class="link" @click="go(5)">用户与权限</button></p>
               <button class="btn primary" :disabled="busy">保存调度设置</button>
               <p class="row">
                 <button type="button" class="link" @click="go(1)">主机与 Runtime</button

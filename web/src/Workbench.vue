@@ -53,47 +53,108 @@ const elapsed = computed(() => {
     : '—'
 })
 const space = computed(() => p.data.spaces.find((s) => s.id === task.value?.workspace_id))
-let revision = 0,
-  timer: number
+let timer: number
+const currentOnly = ref(false)
+const timeline = computed(() =>
+  currentOnly.value ? events.value.filter((e) => e.run_id === active.value?.id) : events.value,
+)
+const callStates: Record<string, string> = {
+  legacy: '旧记录',
+  reserved: '已预约，未发送',
+  sent: '已发送',
+  running: '执行中',
+  received: '已收到，待保存',
+  committed: '已提交检查点',
+  cancelled: '未发送或已确认终止',
+  failed: '明确失败',
+  unknown: '结果未知，待核对',
+  confirmed: '已核对并授权再次执行',
+  abandoned: '已核对并放弃',
+}
+const uncertain = computed(() => task.value?.unresolved?.length)
+// Page by key, including the last known Run so its final receipt replaces the stale copy.
+async function pages<T extends { id: number }>(type: string, size: number, after: number, initial: boolean) {
+  const changes: T[] = []
+  let before = ''
+  while (true) {
+    const rows: T[] = await request(path + '/' + type + '?after=' + after + '&limit=' + size + before)
+    changes.push(...rows)
+    if (initial || rows.length < size) break
+    before = '&before=' + rows.at(-1)!.id
+  }
+  return changes
+}
+function merge<T extends { id: number }>(old: T[], fresh: T[]) {
+  return [...new Map([...old, ...fresh].map((x) => [x.id, x])).values()].sort((a, b) => b.id - a.id)
+}
+let refreshing = false,
+  pending = false,
+  paging = false
 async function load() {
-  const ticket = ++revision
+  if (refreshing) {
+    pending = true
+    return
+  }
+  refreshing = true
   try {
-    const [t, r, e] = await Promise.all([
-      request(path + '?known_rounds=' + (task.value?.history?.length ?? -1)),
-      request(path + '/runs' + (runs.value.length ? '?limit=1' : '')),
-      request(path + '/events'),
-    ])
-    if (ticket !== revision) return
-    task.value = { ...t, history: t.history ?? task.value?.history ?? [] }
-    if (!runs.value.length) hasRuns.value = r.length === 25
-    if (!events.value.length) hasEvents.value = e.length === 50
-    runs.value = [...r, ...runs.value.filter((x) => r.length && x.id < r.at(-1).id)]
-    if (e.length === 50 && events.value[0] && events.value[0].id < e.at(-1).id) {
-      hasEvents.value = true
-      events.value = e
-    } else events.value = [...e, ...events.value.filter((x) => e.length && x.id < e.at(-1).id)]
+    do {
+      pending = false
+      const firstRuns = !runs.value.length,
+        firstEvents = !events.value.length
+      const [t, r, e] = await Promise.all([
+        request(path + '?known_rounds=' + (task.value?.history?.length ?? -1)),
+        pages<Run>('runs', 25, Math.max(0, (runs.value[0]?.id ?? 0) - 1), firstRuns),
+        pages<Activity>('events', 50, events.value[0]?.id ?? 0, firstEvents),
+      ])
+      task.value = { ...t, history: t.history ?? task.value?.history ?? [] }
+      if (firstRuns) hasRuns.value = r.length === 25
+      if (firstEvents) hasEvents.value = e.length === 50
+      runs.value = merge(runs.value, r)
+      events.value = merge(events.value, e)
+    } while (pending)
   } catch (e) {
     error.value = (e as Error).message
+  } finally {
+    refreshing = false
   }
 }
 async function older(type: 'runs' | 'events') {
-  const list = type === 'runs' ? runs : events
+  if (paging) return
+  paging = true
   try {
-    const result = await request(path + '/' + type + '?before=' + list.value.at(-1)?.id)
-    if (type === 'runs') hasRuns.value = result.length === 25
-    else hasEvents.value = result.length === 50
-    list.value = [...list.value, ...result]
+    const before = (type === 'runs' ? runs : events).value.at(-1)?.id
+    const result = await request(path + '/' + type + '?before=' + before)
+    if (type === 'runs') {
+      hasRuns.value = result.length === 25
+      runs.value = merge(result as Run[], runs.value)
+    } else {
+      hasEvents.value = result.length === 50
+      events.value = merge(result as Activity[], events.value)
+    }
   } catch (e) {
     error.value = (e as Error).message
+  } finally {
+    paging = false
   }
 }
 async function act(action: string) {
   if (busy.value) return
-  if (action === 'confirm' && !confirm('上次调用可能已经执行。已核对结果并同意从检查点再次调用？')) return
+  if (
+    ['confirm', 'abandon'].includes(action) &&
+    !confirm(
+      '请先确认远端进程已停止并核对结果。' +
+        (action === 'confirm' ? '再次执行可能重复计费。确认授权？' : '放弃后此任务不可重试。确认释放名额？'),
+    )
+  )
+    return
   busy.value = true
   error.value = ''
   try {
-    await request(path + '/' + action, { rounds: rounds.value, expected: task.value?.run_id })
+    await request(path + '/' + action, {
+      rounds: rounds.value,
+      expected: task.value?.run_id,
+      call_ids: task.value?.unresolved,
+    })
     selected.value = 0
     emit('refresh')
     await load()
@@ -119,8 +180,15 @@ watch(() => p.signal, load)
       <h1>{{ task.title }}</h1>
       <span class="badge" :class="{ ok: task.state === 'completed' }">{{ task.status }}</span>
       <div class="row push">
+        <template v-if="uncertain">
+          <button class="btn primary" :disabled="busy || task.compatible === false" @click="act('confirm')">
+            核对后重试
+          </button>
+          <button class="btn" :disabled="busy" @click="act('abandon')">核对后放弃</button>
+        </template>
         <template
-          v-if="
+          v-else-if="
+            !task.abandoned &&
             [
               'pending',
               'completed',
@@ -158,7 +226,9 @@ watch(() => p.signal, load)
         </button>
         <button
           class="btn"
-          v-if="!['completed', 'failed', 'timeout', 'cancelled', 'cancelling'].includes(task.state)"
+          v-if="
+            !uncertain && !['completed', 'failed', 'timeout', 'cancelled', 'cancelling'].includes(task.state)
+          "
           :disabled="busy"
           @click="act('cancel')"
         >
@@ -166,7 +236,13 @@ watch(() => p.signal, load)
         </button>
       </div>
     </div>
-    <p v-if="task.compatible === false" class="error">模型或评估版本不兼容，可查看历史。</p>
+    <p v-if="task.compatible === false" class="error">{{ task.incompatible_reason }}</p>
+    <p v-if="uncertain" class="error">
+      运行 #{{ task.run_id }} 的调用 #{{
+        task.unresolved?.join('、#')
+      }}
+      结果未知，可能已计费。请先在执行机或服务商处核对是否已停止。
+    </p>
     <p v-if="task.error" class="error">{{ task.error }}</p>
     <article class="panel pad">
       <div class="row">
@@ -203,6 +279,11 @@ watch(() => p.signal, load)
               </option></select
             ><button class="link" v-if="hasRuns" @click="older('runs')">更多</button>
           </div>
+          <p>
+            Run #{{ active.id }} · {{ data.states[active.state] }} · 执行版本 {{ active.epoch }} · 第
+            {{ active.attempt }} 次运行 · 重试 {{ active.retries }} 次
+          </p>
+          <p>{{ active.dispatch_reason }}</p>
           <p>{{ active.reason }}</p>
           <template v-if="active.snapshot">
             <div class="facts">
@@ -233,11 +314,12 @@ watch(() => p.signal, load)
           <p v-else class="muted">本次运行暂无产物</p>
           <details open v-if="active.usage?.length">
             <summary>模型调用记录</summary>
-            <div class="event" v-for="u in active.usage">
+            <div class="event" v-for="u in active.usage" :key="u.id">
               <small>{{ when(u.started_at) }}</small>
               <div>
-                {{ operations[u.operation] }} · {{ u.model || '未报告' }} · {{ fmt(u.tokens) }} tokens · $
-                {{ fmt(u.cost_usd) }} {{ !u.ended_at ? '未收到回执' : '' }}
+                调用 #{{ u.id }} · {{ callStates[u.state] }} · {{ operations[u.operation] }} ·
+                {{ u.model || '未报告' }} · {{ fmt(u.tokens) }} tokens · $ {{ fmt(u.cost_usd) }}
+                {{ !u.ended_at ? '未收到回执' : '' }}
               </div>
             </div>
           </details>
@@ -245,9 +327,14 @@ watch(() => p.signal, load)
         <article class="panel empty" v-else>点击「开始运行」进入调度队列</article>
       </div>
       <article class="panel pad">
-        <h2>实时事件 · 最近优先</h2>
+        <div class="row">
+          <h2>实时事件 · {{ currentOnly ? '运行 #' + active?.id : '整个任务' }}</h2>
+          <button v-if="active" class="link push" @click="currentOnly = !currentOnly">
+            {{ currentOnly ? '显示整个任务' : '仅看当前 Run' }}
+          </button>
+        </div>
         <div class="timeline">
-          <div v-for="e in events" :key="e.id" class="event">
+          <div v-for="e in timeline" :key="e.id" :data-event-id="e.id" class="event">
             <small
               >{{ when(e.at) }} · {{ e.run_id ? '#' + e.run_id : '' }} {{ kind[e.kind] || e.kind }}</small
             >

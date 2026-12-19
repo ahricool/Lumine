@@ -1064,3 +1064,18 @@ nav {
     padding-block: 8px;
   }
 }
+.grant-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.grant-option input[type=checkbox] {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--brand);
+}
+details .resource.link {
+  display: block;
+  width: 100%;
+  text-align: left;
+}
