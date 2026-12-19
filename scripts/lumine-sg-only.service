@@ -1,0 +1,13 @@
+[Unit]
+Description=Allow Lumine only from the SG gateway over Tailscale
+After=nftables.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f /etc/lumine/sg-only.nft
+ExecReload=/usr/sbin/nft -f /etc/lumine/sg-only.nft
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

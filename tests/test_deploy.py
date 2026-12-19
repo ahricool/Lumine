@@ -19,6 +19,7 @@ def host(tmp_path):
     (tmp_path / "scripts").mkdir()
     for path in [
         Path("deploy.sh"),
+        Path("scripts/network.py"),
         *[p.relative_to(ROOT) for p in (ROOT / "scripts").glob("*.sh")],
     ]:
         shutil.copy(ROOT / path, tmp_path / path)
@@ -35,6 +36,8 @@ case "${0##*/} $*" in
   'git rev-parse '*) echo "$REVISION" ;;
   'docker image inspect '*RepoDigests*) echo "$DIGEST" ;;
   'docker image inspect '*revision*) echo "${LABEL:-$REVISION}" ;;
+  'docker compose config --format json') test "${NETWORK_EXIT:-0}" = 0 || exit 1
+    echo '{"x-lumine-network":{"bind":"127.0.0.1","port":"8310","sg":""}}' ;;
   'docker compose run '*alembic*) exit "${MIGRATE_EXIT:-0}" ;;
   'docker compose pull postgres') exit "${DB_PULL_EXIT:-0}" ;;
   'docker compose up '*postgres) exit "${DB_UP_EXIT:-0}" ;;
@@ -106,6 +109,7 @@ def test_deploy_pulls_exact_release(host, args):
     "env",
     [
         {"CONFIG_EXIT": "1"},
+        {"NETWORK_EXIT": "1"},
         {"PULL_EXIT": "1"},
         {"LABEL": "wrong"},
         {"DIGEST": ""},

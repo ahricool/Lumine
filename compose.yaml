@@ -1,3 +1,8 @@
+x-lumine-network:
+  bind: "${LUMINE_BIND_IP:-127.0.0.1}"
+  port: "${LUMINE_PORT:-8310}"
+  sg: "${LUMINE_SG_IP:-}"
+
 services:
   postgres:
     image: postgres:19-alpine
@@ -19,7 +24,7 @@ services:
     image: ${LUMINE_IMAGE:-ghcr.io/ahricool/lumine:main}
     pull_policy: always
     ports:
-      - "127.0.0.1:${LUMINE_PORT:-8310}:8000"
+      - "${LUMINE_BIND_IP:-127.0.0.1}:${LUMINE_PORT:-8310}:8000"
     environment:
       PGHOST: postgres
       PGDATABASE: lumine
