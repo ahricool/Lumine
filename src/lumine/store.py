@@ -1,30 +1,39 @@
-import json
-import sqlite3
-from contextlib import closing
+"""PostgreSQL checkpoints for the single-process task runner."""
+
 from pathlib import Path
+
+import psycopg
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from psycopg.types.json import Json
 
 
 class Store:
-    """Single-process service. Checkpoint one task atomically after each stage."""
+    def __init__(self, dsn: str = ""):
+        self.dsn = dsn
+        config = Config(Path(__file__).resolve().parents[2] / "alembic.ini")
+        head = ScriptDirectory.from_config(config).get_current_head()
+        try:
+            with self.connect() as db:
+                versions = db.execute(
+                    "SELECT version_num FROM alembic_version"
+                ).fetchall()
+        except psycopg.errors.UndefinedTable:
+            versions = []
+        if versions != [(head,)]:
+            raise RuntimeError("数据库版本不匹配，请先运行 alembic upgrade head。")
 
-    def __init__(self, path: Path):
-        self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(path)) as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL)"
-            )
+    def connect(self):
+        return psycopg.connect(self.dsn, connect_timeout=4)
 
     def load(self):
-        with closing(sqlite3.connect(self.path)) as db:
-            return {
-                k: json.loads(body)
-                for k, body in db.execute("SELECT id,body FROM tasks ORDER BY rowid")
-            }
+        with self.connect() as db:
+            return dict(db.execute("SELECT id, body FROM tasks ORDER BY seq"))
 
     def save(self, task):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self.connect() as db:
             db.execute(
-                "INSERT INTO tasks VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-                (task["id"], json.dumps(task, ensure_ascii=False)),
+                """INSERT INTO tasks (id, body) VALUES (%s, %s)
+                   ON CONFLICT (id) DO UPDATE SET body = excluded.body""",
+                (task["id"], Json(task)),
             )

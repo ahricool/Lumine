@@ -44,6 +44,7 @@ import {
 const tabs = ['运行概览', '迭代记录', '回放池', '任务详情']
 const entries = ref<Entry[]>([])
 const model = ref('')
+const configError = ref('')
 const task = ref<Task>()
 const id = ref('')
 const tab = ref(0)
@@ -106,7 +107,8 @@ async function load() {
     const list = await api('')
     if (current !== revision) return
     entries.value = list.tasks
-    model.value = list.model
+    model.value = `${list.provider === 'codex' ? '宿主机 Codex' : '外部 API'} · ${list.model}`
+    configError.value = list.config_error ?? ''
     if (!entries.value.some((t) => t.id === id.value)) id.value = entries.value[0]?.id ?? ''
     const state = id.value ? await api('/' + id.value) : undefined
     if (current !== revision) return
@@ -214,6 +216,7 @@ onUnmounted(() => clearInterval(timer))
     </div>
   </header>
   <main class="wrap">
+    <p v-if="configError" class="error"><CircleAlert :size="17" />{{ configError }}</p>
     <div v-if="error || task?.error" class="error">
       <CircleAlert :size="17" />{{ error || task?.error
       }}<button
@@ -250,7 +253,7 @@ onUnmounted(() => clearInterval(timer))
             <select :disabled="task.compatible === false" v-model.number="rounds" aria-label="运行轮数">
               <option v-for="i in 10" :value="i">{{ i }} 轮</option>
             </select>
-            <button class="btn primary" @click="act('run')" :disabled="busy || task.compatible === false">
+            <button class="btn primary" @click="act('run')" :disabled="busy || !!configError || task.compatible === false">
               <Play fill="currentColor" :size="14" />{{ task.world ? '继续运行' : '开始运行' }}
             </button>
           </template>
@@ -455,6 +458,7 @@ onUnmounted(() => clearInterval(timer))
       <div v-if="error" class="error">{{ error }}</div>
       <form v-if="dialog === '新建任务'" @submit.prevent="act('create')">
         <p class="inline"><Bot :size="17" />{{ model }}</p>
+        <p v-if="configError" class="error">{{ configError }}</p>
         <label
           >任务名称<input v-model.trim="form.title" required maxlength="60" placeholder="为任务起一个名字"
         /></label>
@@ -498,7 +502,7 @@ onUnmounted(() => clearInterval(timer))
           >
         </div>
         <p>创建后可选择运行轮数。每轮最多 {{ form.budget * 2 + 2 }} 次模型调用。</p>
-        <button class="btn primary" :disabled="busy">创建任务</button>
+        <button class="btn primary" :disabled="busy || !!configError">创建任务</button>
       </form>
       <template v-if="dialog === '使用指南'">
         <p>新建任务并设置验收标准。选择轮数后点击开始运行，关闭浏览器也会继续。点击任务名可切换任务。</p>

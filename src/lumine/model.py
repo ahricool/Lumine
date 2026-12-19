@@ -1,9 +1,11 @@
-"""The only network boundary. Generated text is never executed."""
+"""Model transports and shared prompts. Generated text is never executed."""
 
 import json
 import os
+import re
 
 import httpx
+from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError
 
 from .engine import DIRECTIONS, Policy
@@ -22,14 +24,60 @@ class Truncated(ModelError):
     """A cut-off proposal is an evaluated failure, not a valid answer."""
 
 
+def output_schema(schema):
+    return {**schema.model_json_schema(), "additionalProperties": False}
+
+
 class Agent:
     def __init__(self):
-        self.url = os.getenv("LUMINE_BASE_URL", "http://127.0.0.1:8080/v1").rstrip("/")
-        self.name = os.getenv("LUMINE_MODEL", "qwen2.5-0.5b-instruct")
-        self.key = os.getenv("LUMINE_API_KEY")
+        if env_file := os.getenv("LUMINE_ENV_FILE"):
+            load_dotenv(env_file, interpolate=False)
+        self.provider = os.getenv("LUMINE_PROVIDER", "api")
+        if self.provider == "codex":
+            from .codex_ssh import CodexSSH
+
+            self.ssh = CodexSSH()
+            self.url = self.ssh.identity
+            self.name = os.getenv("LUMINE_CODEX_MODEL", "gpt-6.1-sol")
+        else:
+            self.url = os.getenv("LUMINE_BASE_URL", "https://api.openai.com/v1").rstrip(
+                "/"
+            )
+            self.name = os.getenv("LUMINE_MODEL", "gpt-4.1-mini")
+            self.key = os.getenv("LUMINE_API_KEY", "")
+
+    @property
+    def config_error(self) -> str | None:
+        if self.provider not in {"api", "codex"}:
+            return "请将 .env 中的 LUMINE_PROVIDER 设置为 api 或 codex。"
+        if not self.name.strip():
+            return "请在 .env 中填写模型名称。"
+        if self.provider == "codex":
+            return self.ssh.config_error
+        if not re.fullmatch(r"[!-~]+", self.key):
+            return "请在 .env 中填写 LUMINE_API_KEY 并重启服务。"
+        try:
+            url = httpx.URL(self.url)
+            if url.scheme in ("http", "https") and url.host and not url.userinfo:
+                return None
+        except httpx.InvalidURL:
+            pass
+        return "请检查 .env 中的模型服务地址。"
 
     async def chat(self, system: str, prompt: str, schema=None) -> str:
-        headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
+        if self.config_error:
+            raise ModelError(self.config_error)
+        if self.provider == "codex":
+            try:
+                return await self.ssh.chat(
+                    self.name,
+                    f"只处理以下文本，不使用任何工具。{system}\n\n{prompt}",
+                    output_schema(schema) if schema else None,
+                )
+            except ValueError as exc:
+                raise ModelError(str(exc)) from None
+
+        headers = {"Authorization": f"Bearer {self.key}"}
         body = {
             "model": self.name,
             "messages": [
@@ -45,10 +93,7 @@ class Agent:
                 "json_schema": {
                     "name": schema.__name__,
                     "strict": True,
-                    "schema": {
-                        **schema.model_json_schema(),
-                        "additionalProperties": False,
-                    },
+                    "schema": output_schema(schema),
                 },
             }
         try:

@@ -15,13 +15,14 @@ DIGEST = f"{REPO}@sha256:{'b' * 64}"
 
 @pytest.fixture
 def host(tmp_path):
-    # Prevent real Git, Docker or model downloads even if deployment logic changes.
+    # Prevent real Git, Docker or API calls even if deployment logic changes.
     (tmp_path / "scripts").mkdir()
     for path in [
         Path("deploy.sh"),
         *[p.relative_to(ROOT) for p in (ROOT / "scripts").glob("*.sh")],
     ]:
         shutil.copy(ROOT / path, tmp_path / path)
+    (tmp_path / ".env").touch()
     stub = tmp_path / "stub"
     stub.write_text("""#!/usr/bin/env bash
 set -eu
@@ -34,18 +35,18 @@ case "${0##*/} $*" in
   'git rev-parse '*) echo "$REVISION" ;;
   'docker image inspect '*RepoDigests*) echo "$DIGEST" ;;
   'docker image inspect '*revision*) echo "${LABEL:-$REVISION}" ;;
-  'docker compose config --environment') echo "LUMINE_BASE_URL=${ENDPOINT-https://provider.invalid/v1}" ;;
+  'docker compose run '*alembic*) exit "${MIGRATE_EXIT:-0}" ;;
+  'docker compose pull postgres') exit "${DB_PULL_EXIT:-0}" ;;
+  'docker compose up '*postgres) exit "${DB_UP_EXIT:-0}" ;;
+  'docker compose run '*) exit "${CONFIG_EXIT:-0}" ;;
   'docker compose '*'pull lumine') exit "${PULL_EXIT:-0}" ;;
   'docker compose '*) ;;
-  'sha256sum '*) cat >/dev/null ;;
   *) exit 99 ;;
 esac
 """)
     stub.chmod(0o755)
-    for name in ("git", "docker", "curl", "sha256sum"):
+    for name in ("git", "docker"):
         (tmp_path / name).symlink_to(stub)
-    (tmp_path / "data/models").mkdir(parents=True)
-    (tmp_path / "data/models/qwen.gguf").touch()
     log = tmp_path / "commands"
     log.touch()
 
@@ -71,30 +72,40 @@ esac
 
 
 @pytest.mark.parametrize(
-    "args,local",
+    "args",
     [
-        (["deploy.sh"], True),
-        (["deploy.sh", "--external"], False),
-        (["scripts/start-local.sh"], True),
+        ["deploy.sh"],
+        ["deploy.sh", "--external"],
+        ["scripts/run-image.sh", "external"],
+        ["scripts/run-image.sh"],
     ],
 )
-def test_deploy_pulls_exact_release(host, args, local):
+def test_deploy_pulls_exact_release(host, args):
     result, calls = host(*args)
     assert result.returncode == 0, result.stderr
     pull = next(i for i, c in enumerate(calls) if "pull lumine" in c)
-    up = next(i for i, c in enumerate(calls) if " up " in c)
-    assert pull < up
+    db = next(i for i, c in enumerate(calls) if "--wait postgres " in c)
+    up = next(i for i, c in enumerate(calls) if "--wait lumine " in c)
+    assert any("pull postgres" in c for c in calls[:db])
+    assert "--force-recreate" not in calls[db]
+    assert "--no-deps" in calls[up]
+    assert ".venv/bin/alembic upgrade head" in "\n".join(calls[db:up])
+    check = next(i for i, c in enumerate(calls) if "compose run " in c)
+    assert pull < check < db < up
+    assert "--pull never" in calls[check] and "--rm" in calls[check]
+    assert "Agent().config_error" in "\n".join(calls[check:up])
     assert calls[pull].endswith(f"{REPO}:sha-{REVISION}")
     assert calls[up].endswith(DIGEST)
     assert "--no-build" in calls[up] and "--pull never" in calls[up]
-    assert ("--profile local" in calls[up]) is local
+    assert "--profile" not in calls[up]
+    assert "--wait lumine " in calls[up]
     assert not any("--build" in c or " down " in c for c in calls)
 
 
 @pytest.mark.parametrize(
     "env",
     [
-        {"ENDPOINT": ""},
+        {"CONFIG_EXIT": "1"},
         {"PULL_EXIT": "1"},
         {"LABEL": "wrong"},
         {"DIGEST": ""},
@@ -122,7 +133,28 @@ def test_deploy_rejects_unsynced_checkout(host, env):
     assert not any(c.startswith("docker ") for c in calls)
 
 
+def test_retired_local_mode_cannot_silently_switch_to_api(host):
+    result, calls = host("scripts/run-image.sh", "local")
+    assert result.returncode == 2
+    assert not calls
+
+
 def test_compose_has_no_build_path():
     compose = (ROOT / "compose.yaml").read_text()
     assert "build:" not in compose
     assert REPO in compose
+    assert "profiles:" not in compose
+    assert "image: postgres:19-alpine" in compose
+    assert "condition: service_healthy" in compose
+    assert "pgdata:/var/lib/postgresql" in compose
+    assert "ports:" not in compose.split("  lumine:")[0]
+    assert "./.env:/app/.env:ro" in compose
+    assert "LLM_CLI_SSH_PASSWORD" not in compose
+    assert "LUMINE_API_KEY" not in compose
+
+
+@pytest.mark.parametrize("failure", ["DB_PULL_EXIT", "DB_UP_EXIT", "MIGRATE_EXIT"])
+def test_database_failure_does_not_replace_app(host, failure):
+    result, calls = host("deploy.sh", **{failure: "1"})
+    assert result.returncode != 0
+    assert not any("--wait lumine " in c or " down " in c for c in calls)

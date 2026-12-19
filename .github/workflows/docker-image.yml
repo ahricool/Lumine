@@ -2,7 +2,6 @@ name: Lumine Docker image
 
 on:
   pull_request:
-    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
@@ -25,17 +24,32 @@ jobs:
           persist-credentials: false
       - name: Validate deployment and build the PR image
         run: |
-          docker compose --profile local config --quiet
+          cp .env.example .env
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          POSTGRES_PASSWORD=validate docker compose config --quiet
           docker build --tag lumine:check .
-      - name: Smoke test the bundled UI and API without a model
+      - name: Smoke test the bundled UI, API and PostgreSQL without a model
+        env:
+          LUMINE_IMAGE: lumine:check
         run: |
-          docker run --rm --network none -i lumine:check .venv/bin/python - <<'PY'
+          trap 'docker compose down -v' EXIT
+          docker compose up -d --wait postgres
+          docker compose run --rm --no-deps --pull never -T lumine .venv/bin/alembic upgrade head
+          docker compose run --rm --no-deps --pull never -T lumine .venv/bin/python - <<'PY'
+          import getpass
           from fastapi.testclient import TestClient
           from lumine.api import app
+          from lumine.codex_ssh import COMMAND
+          from lumine.store import Store
+          assert getpass.getuser() and COMMAND.startswith("exec python3")
           with TestClient(app) as client:
+              assert client.get("/api/health").status_code == 200
               assert client.get("/api/tasks").json()["tasks"] == []
               assert 'id="app"' in client.get("/").text
+          Store().save({"id": "smoke", "title": "check", "status": "待运行"})
           PY
+          docker compose up -d --no-deps --pull never --wait --wait-timeout 60 lumine
+          curl -fsS http://127.0.0.1:8310/api/tasks | python3 -c 'import json, sys; assert json.load(sys.stdin)["tasks"][0]["id"] == "smoke"'
 
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

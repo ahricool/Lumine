@@ -6,6 +6,8 @@ import os
 import time
 from uuid import uuid4
 
+import psycopg
+
 from .engine import finish, frozen, plan, rank, start
 from .model import Agent, ModelError, Truncated
 from .store import Store
@@ -36,6 +38,9 @@ class Runner:
             os.getenv("LUMINE_MODEL_REVISION", ""),
             os.getenv("DRSI_REPLAY_PARALLELISM_PENALTY", "0.05"),
         ]
+        # Keep existing API signatures stable while separating Codex runs.
+        if self.agent.provider == "codex":
+            settings.append("codex")
         return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
 
     def compatible(self, task: dict) -> bool:
@@ -60,8 +65,11 @@ class Runner:
         return task
 
     def launch(self, task, rounds):
-        task.update(status="排队中", remaining=rounds, error=None, stage="等待执行")
-        self.store.save(task)
+        queued = dict(
+            task, status="排队中", remaining=rounds, error=None, stage="等待执行"
+        )
+        self.store.save(queued)
+        task.update(queued)
         self.jobs[task["id"]] = asyncio.create_task(self.run(task))
 
     async def pause(self, task):
@@ -70,7 +78,18 @@ class Runner:
             job.cancel()
             await asyncio.gather(job, return_exceptions=True)
             task.update(status="已暂停", stage="已保存进度")
+            self._save_result(task)
+
+    def _save_result(self, task):
+        try:
             self.store.save(task)
+        except psycopg.Error:
+            task.update(
+                status="失败",
+                stage="保存失败",
+                error="数据库暂不可用，最新进度未保存。",
+            )
+            raise
 
     async def run(self, task):
         try:
@@ -84,8 +103,11 @@ class Runner:
         except Exception:
             logger.exception("Task failed: %s", task["id"])
             task.update(status="失败", error="内部错误，请查看服务日志。")
-        finally:
-            self.store.save(task)
+        # Cancelled jobs are saved by pause() after their status is updated.
+        try:
+            self._save_result(task)
+        except psycopg.Error:
+            logger.error("Failed to save task %s", task["id"])
 
     async def attempt(self, task, node):
         world = task["world"]

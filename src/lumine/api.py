@@ -1,8 +1,8 @@
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
+import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -29,11 +29,11 @@ class Run(BaseModel):
     rounds: int = Field(default=1, ge=1, le=10)
 
 
-def create_app(path: Path, agent: Agent | None = None):
+def create_app(dsn: str = "", agent: Agent | None = None):
     @asynccontextmanager
     async def lifespan(app):
         nonlocal runner
-        runner = Runner(Store(path), agent or Agent())
+        runner = Runner(Store(dsn), agent or Agent())
         try:
             yield
         finally:
@@ -54,10 +54,26 @@ def create_app(path: Path, agent: Agent | None = None):
             return JSONResponse({"detail": "缺少请求标记"}, status_code=403)
         return await call_next(request)
 
+    def require_model():
+        if runner.agent.config_error:
+            raise HTTPException(503, runner.agent.config_error)
+
+    @app.exception_handler(psycopg.Error)
+    async def database_error(request: Request, exc: psycopg.Error):
+        return JSONResponse({"detail": "数据库暂不可用，请稍后重试。"}, status_code=503)
+
+    @app.get("/api/health")
+    def health():
+        with runner.store.connect() as db:
+            db.execute("SELECT seq, id, body FROM tasks LIMIT 0")
+        return {"status": "ok"}
+
     @app.get("/api/tasks")
     async def tasks():
         return {
             "model": runner.agent.name,
+            "provider": runner.agent.provider,
+            "config_error": runner.agent.config_error,
             "tasks": [
                 {"id": t["id"], "title": t["title"], "status": t["status"]}
                 for t in reversed(list(runner.tasks.values()))
@@ -66,6 +82,7 @@ def create_app(path: Path, agent: Agent | None = None):
 
     @app.post("/api/tasks", status_code=201)
     async def create(config: NewTask):
+        require_model()
         return runner.create(config.model_dump())
 
     @app.get("/api/tasks/{key}")
@@ -80,6 +97,7 @@ def create_app(path: Path, agent: Agent | None = None):
             raise HTTPException(409, "无法确认模型和评估版本一致，请新建任务。")
         if task["status"] in ("运行中", "排队中"):
             raise HTTPException(409, "任务已在运行")
+        require_model()
         runner.launch(task, params.rounds)
         return task
 
@@ -95,4 +113,4 @@ def create_app(path: Path, agent: Agent | None = None):
     return app
 
 
-app = create_app(Path(os.getenv("LUMINE_DB", "data/agent.db")))
+app = create_app()

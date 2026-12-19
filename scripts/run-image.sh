@@ -2,23 +2,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-compose=(docker compose)
-services=(lumine)
-case "${1:-}" in
-  local)
-    compose+=(--profile local)
-    services+=(model)
-    ;;
-  external)
-    # Validate the Compose environment (including .env) without logging its contents.
-    if ! "${compose[@]}" config --environment | grep -E '^LUMINE_BASE_URL=https?://[^[:space:]]+' >/dev/null; then
-      echo "外部模型部署需要在 .env 或环境中配置 LUMINE_BASE_URL。" >&2
-      exit 1
-    fi
-    ;;
-  *) echo "Usage: bash scripts/run-image.sh local|external" >&2; exit 2 ;;
-esac
+# Older deploy.sh versions pass "external" after updating the checkout.
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != external ) ]]; then
+  echo "Usage: bash scripts/run-image.sh [external]，请在 .env 中配置 LUMINE_PROVIDER。" >&2
+  exit 2
+fi
 
+if [[ ! -f .env ]]; then
+  echo "请先复制 .env.example 为 .env 并填写配置。" >&2
+  exit 1
+fi
+if [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]]; then
+  LOCAL_SSH_HOST_KEY=$(cat /etc/ssh/ssh_host_ed25519_key.pub)
+  export LOCAL_SSH_HOST_KEY
+fi
+
+compose=(docker compose)
 revision=$(git rev-parse HEAD)
 repository=ghcr.io/ahricool/lumine
 export LUMINE_IMAGE="$repository:sha-$revision"
@@ -44,9 +43,15 @@ if [[ "$label" != "$revision" ]]; then
   exit 1
 fi
 export LUMINE_IMAGE="$pinned"
-if [[ "$1" == local ]]; then
-  "${compose[@]}" pull --policy missing model
-fi
-"${compose[@]}" up -d --no-build --pull never --wait "${services[@]}"
+# Check the mounted .env with the verified image before replacing the app.
+"${compose[@]}" run --rm --no-deps --pull never -T lumine .venv/bin/python -c '
+from lumine.model import Agent
+raise SystemExit(Agent().config_error)
+'
+"${compose[@]}" pull postgres
+"${compose[@]}" up -d --no-build --pull never --wait postgres
+# A failed migration must leave the running application in place.
+"${compose[@]}" run --rm --no-deps --pull never -T lumine .venv/bin/alembic upgrade head
+"${compose[@]}" up -d --no-deps --no-build --pull never --force-recreate --wait lumine
 echo "已部署 $LUMINE_IMAGE"
 "${compose[@]}" port lumine 8000
