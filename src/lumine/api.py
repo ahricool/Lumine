@@ -191,9 +191,10 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     @app.get("/api/tasks/{key}")
     def state(key: str, user: User, known_rounds: int | None = None):
         task = runner.store.get(key, user["uid"])
+        reason = runner.incompatibility(task)
         if known_rounds == len(task.get("history", [])):
             task.pop("history", None)
-        return scrub({**task, "compatible": runner.compatible(task)})
+        return scrub({**task, "compatible": not reason, "incompatible_reason": reason})
 
     @app.post("/api/tasks/{key}/{action}", status_code=202)
     async def control(

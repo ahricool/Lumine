@@ -77,6 +77,24 @@ STATES = {
 ACTIVE = ("assigned", "starting", "running", "pausing", "cancelling")
 
 
+def codex_identity(task):
+    # 0002 checkpoints predate actual_model. Only a recorded CLI provider
+    # together with a concrete, consistent name is evidence of model identity.
+    model = task.get("model")
+    provider = task.get("codex_provider")
+    if (
+        isinstance(model, str)
+        and model.strip()
+        and not any(c.isspace() for c in model)
+        and model not in {"默认模型", "待分配", "未知", "未报告"}
+        and isinstance(provider, str)
+        and provider.strip()
+        and task.get("actual_model", model) == model
+    ):
+        return model
+    return None
+
+
 def fetch(db, key, uid=None, lock=False):
     row = db.execute(
         "SELECT body,owner_id FROM tasks WHERE id=%s"
@@ -87,6 +105,8 @@ def fetch(db, key, uid=None, lock=False):
     if not row:
         raise KeyError(key)
     task = dict(row["body"], owner_id=row["owner_id"])
+    if model := codex_identity(task):
+        task.setdefault("actual_model", model)
     last = db.execute(
         "SELECT id,state,reason,calls FROM task_runs WHERE task_id=%s ORDER BY id DESC LIMIT 1",
         (key,),

@@ -89,8 +89,8 @@ class Scheduler:
                 expected is not None and task.get("run_id") != expected
             ):
                 raise ValueError("任务状态已变化，请刷新")
-            if not self.runner.compatible(task):
-                raise ValueError("模型或评估版本不兼容")
+            if reason := self.runner.incompatibility(task):
+                raise ValueError(reason)
             user = db.execute(
                 "SELECT id,role FROM users WHERE id=%s", (uid,)
             ).fetchone()

@@ -13,7 +13,7 @@ from .model import Agent, ModelError, Truncated
 from .resources import defaults, digest, scrub, seed
 from .runtime import fingerprint
 from .scheduler import Lost, Scheduler, authorize
-from .store import event
+from .store import codex_identity, event
 
 logger = logging.getLogger(__name__)
 EVALUATION_VERSION = 1
@@ -52,7 +52,25 @@ class Runner:
             legacy,
         )
 
+    def incompatibility(self, task):
+        prior = (
+            task.get("history")
+            or (task.get("world") or {}).get("nodes")
+            or any("answer" in n for n in (task.get("world") or {}).get("pending", []))
+        )
+        if (
+            "codex_provider" in task
+            or (prior and not task.get("strategy") and self.agent.provider == "codex")
+        ) and not codex_identity(task):
+            return "无法确认历史 Codex 模型与提供商身份，仅可查看历史"
+        if not self._signature_matches(task):
+            return "模型或评估版本不兼容"
+        return None
+
     def compatible(self, task):
+        return not self.incompatibility(task)
+
+    def _signature_matches(self, task):
         if not task.get("signature"):
             return False
         if task.get("strategy"):
