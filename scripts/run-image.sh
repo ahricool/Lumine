@@ -46,7 +46,10 @@ export LUMINE_IMAGE="$pinned"
 # Check the mounted .env with the verified image before replacing the app.
 "${compose[@]}" run --rm --no-deps --pull never -T lumine .venv/bin/python -c '
 from lumine.model import Agent
-raise SystemExit(Agent().config_error)
+import os
+error = Agent().config_error
+if os.getenv("LUMINE_ALLOW_UNCONFIGURED_DEFAULT", "false").lower() != "true":
+    raise SystemExit(error)
 '
 # Preflight the optional SG route before touching the database.
 python3 scripts/network.py

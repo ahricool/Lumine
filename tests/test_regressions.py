@@ -1,12 +1,13 @@
 """Reproduced against 3fbc159 before introducing the durable scheduler."""
+
 import asyncio
 
 import psycopg
 import pytest
+from test_runner import PARAMS, Fake
 
 from lumine.runner import Runner
 from lumine.store import Store
-from test_runner import Fake, PARAMS
 
 
 class Gate(Fake):
@@ -26,7 +27,7 @@ async def settle(agent, n):
     for _ in range(50):
         if len(agent.order) >= n:
             break
-        await asyncio.sleep(.02)
+        await asyncio.sleep(0.02)
 
 
 def test_parallel_independent_tasks(dsn):
@@ -37,6 +38,7 @@ def test_parallel_independent_tasks(dsn):
             runner.launch(runner.create(PARAMS, uid=1), 1)
         await settle(agent, 2)
         assert len(set(agent.order)) == 2
+
     asyncio.run(check())
 
 
@@ -50,6 +52,7 @@ def test_second_startup_leaves_owner_intact(dsn):
         agent.release.set()
         await asyncio.sleep(0)
         assert Runner(Store(dsn), agent).tasks[task["id"]]["status"] == "运行中"
+
     asyncio.run(check())
 
 
@@ -69,6 +72,7 @@ def test_double_start_is_rejected(dsn):
         assert agent.order == [task["id"]]
         with pytest.raises(ValueError):
             b.launch(copy, 1)
+
     asyncio.run(check())
 
 
@@ -87,7 +91,9 @@ def test_waiting_user_gets_next_free_slot(dsn):
         agent = Gate()
         runner = Runner(Store(dsn), agent)
         with psycopg.connect(dsn) as db:
-            db.execute("insert into users(email,username,role) values('b@x','B','user')")
+            db.execute(
+                "insert into users(email,username,role) values('b@x','B','user')"
+            )
         for _ in range(4):
             runner.launch(runner.create(PARAMS, uid=1), 1)
         await settle(agent, 2)
@@ -98,4 +104,5 @@ def test_waiting_user_gets_next_free_slot(dsn):
         agent.release.set()
         await asyncio.gather(*list(runner.jobs.values()))
         assert agent.order[before] == second["id"]
+
     asyncio.run(check())

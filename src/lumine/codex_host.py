@@ -40,6 +40,8 @@ def main(timeout=180):
         "--output-last-message",
         "answer.txt",
     ]
+    if request.get("model"):
+        args.extend(["--model", request["model"]])
     for feature in (
         "shell_tool",
         "unified_exec",
@@ -51,7 +53,9 @@ def main(timeout=180):
         "memories",
     ):
         args.extend(["--disable", feature])
-    with tempfile.TemporaryDirectory(prefix="lumine-") as work:
+    with tempfile.TemporaryDirectory(
+        prefix="lumine-", dir=request.get("directory")
+    ) as work:
         # User config supplies the model. Disable configured MCP tools for this call.
         servers = subprocess.check_output(
             [args[0], "mcp", "list", "--json", "--disable=plugins", "--disable=apps"],

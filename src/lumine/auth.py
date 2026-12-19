@@ -145,7 +145,9 @@ def lookup(request: Request, body: Email):
     if not user:
         request.app.state.sessions.attempt(request)
         raise HTTPException(401, "邮箱未注册")
-    return {"ok": True, "needsPasswordSetup": user[0]}
+    if user[0]:
+        raise HTTPException(403, "请联系管理员初始化密码")
+    return {"ok": True, "needsPasswordSetup": False}
 
 
 def new_hash(password, confirm):
@@ -170,20 +172,13 @@ def login(request: Request, response: Response, body: Login):
             raise HTTPException(401, "邮箱或密码错误")
         uid, stored, version = row
         if stored is None:
-            hashed = new_hash(body.password, body.passwordConfirm)
-            if not db.execute(
-                "UPDATE users SET password_hash=%s WHERE id=%s AND password_hash IS NULL",
-                (hashed, uid),
-            ).rowcount:
-                raise HTTPException(409, "密码已设置，请重新登录")
+            raise HTTPException(403, "请联系管理员初始化密码")
         elif body.passwordConfirm is not None:
             # A retried setup request must never double as a login.
             raise HTTPException(409, "密码已设置，请重新登录")
         elif not matches(body.password, stored):
             raise HTTPException(401, "邮箱或密码错误")
     sessions.clear(ip)
-    if stored is None:
-        return {"ok": True, "requiresRelogin": True}
     sessions.issue(request, response, uid, version)
     return {"ok": True}
 

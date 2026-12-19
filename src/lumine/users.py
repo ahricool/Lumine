@@ -52,7 +52,7 @@ def main():
                 (email, username, args.role),
             ).rowcount:
                 parser.error("邮箱已注册")
-        print("已添加用户，首次登录时设置密码。")
+        print("已添加用户，请用 set_password 初始化密码。")
     else:
         password = getpass.getpass("新密码：").strip()
         if password != getpass.getpass("确认密码：").strip():

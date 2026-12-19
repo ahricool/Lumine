@@ -51,7 +51,10 @@ jobs:
               creds = {"email": email, "password": os.environ["SMOKE_PASSWORD"]}
               client.headers["X-Lumine"] = "agent"
               login = "/api/v1/auth/login"
-              assert client.post(login, json={**creds, "passwordConfirm": creds["password"]}).json()["requiresRelogin"]
+              assert client.post(login, json={**creds, "passwordConfirm": creds["password"]}).status_code == 403
+              from lumine.users import hash_password
+              with Store().connect() as db:
+                  db.execute("UPDATE users SET password_hash=%s WHERE id=%s", (hash_password(creds["password"]),uid))
               assert client.post(login, json=creds).is_success
               assert client.get("/api/tasks").json()["tasks"] == []
               assert 'id="app"' in client.get("/").text

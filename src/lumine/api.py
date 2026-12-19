@@ -1,23 +1,37 @@
+import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import bridge, console
 from .auth import Sessions, User, router
 from .model import Agent
+from .resources import Strategy, Tags, scrub
 from .runner import Runner
-from .store import Store
+from .store import STATES, Store
 
 
 class NewTask(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    mode: Literal["direct", "rsi"] = "rsi"
+    strategy: Strategy | None = None
+    host_id: int | None = Field(None, gt=0)
+    agent_id: int | None = Field(None, gt=0)
+    workspace_id: int | None = Field(None, gt=0)
+    priority: int = Field(0, ge=-10, le=10)
+    seconds: int = Field(3600, ge=1, le=86400)
+    call_limit: int = Field(200, ge=1, le=10000)
+    runtime: Literal["api", "codex"] | None = None
+    model_filter: str = Field("", max_length=150)
+    tags: Tags = []
     title: str = Field(min_length=1, max_length=60)
     goal: str = Field(min_length=1, max_length=4000)
     criteria: str = Field(min_length=1, max_length=1000)
@@ -29,6 +43,7 @@ class NewTask(BaseModel):
 
 
 class Run(BaseModel):
+    expected: int | None = None
     rounds: int = Field(default=1, ge=1, le=10)
 
 
@@ -38,22 +53,39 @@ def create_app(dsn: str = "", agent: Agent | None = None):
         nonlocal runner
         runner = Runner(Store(dsn), agent or Agent())
         app.state.store = runner.store
+        app.state.runner = runner
+        runner.start()
+        inventory = (
+            asyncio.create_task(runner.inventory.poll()) if agent is None else None
+        )
         app.state.sessions = Sessions()
         try:
             yield
         finally:
-            for task in runner.tasks.values():
-                await runner.pause(task)
+            if inventory:
+                inventory.cancel()
+                await asyncio.gather(inventory, return_exceptions=True)
+            await runner.close()
 
     runner: Runner = None
     app = FastAPI(title="Lumine", lifespan=lifespan)
 
     app.include_router(router)
 
-    def get(key, user):
-        if key not in runner.tasks or runner.tasks[key]["owner_id"] != user["uid"]:
-            raise HTTPException(404, "任务不存在")
-        return runner.tasks[key]
+    app.include_router(console.router)
+    app.include_router(bridge.router)
+
+    @app.exception_handler(KeyError)
+    async def missing(request, exc):
+        return JSONResponse({"detail": "任务不存在"}, status_code=404)
+
+    @app.exception_handler(PermissionError)
+    async def denied(request, exc):
+        return JSONResponse({"detail": "资源不可用"}, status_code=403)
+
+    @app.exception_handler(ValueError)
+    async def conflict(request, exc):
+        return JSONResponse({"detail": scrub(str(exc))}, status_code=409)
 
     @app.middleware("http")
     async def local_writes(request: Request, call_next):
@@ -74,9 +106,9 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
         # FastAPI's default error includes submitted input, potentially a password.
-        if request.url.path.startswith("/api/v1/auth/"):
-            return JSONResponse({"detail": "请检查账号信息和填写内容。"}, status_code=422)
-        return await request_validation_exception_handler(request, exc)
+        return JSONResponse(
+            {"detail": "请检查填写内容、字段长度和预算范围。"}, status_code=422
+        )
 
     @app.exception_handler(psycopg.Error)
     async def database_error(request: Request, exc: psycopg.Error):
@@ -89,44 +121,107 @@ def create_app(dsn: str = "", agent: Agent | None = None):
         return {"status": "ok"}
 
     @app.get("/api/tasks")
-    async def tasks(user: User):
-        return {
-            "model": runner.agent.name,
-            "provider": runner.agent.provider,
-            "config_error": runner.agent.config_error,
-            "tasks": [
-                {"id": t["id"], "title": t["title"], "status": t["status"]}
-                for t in reversed(runner.tasks.values())
-                if t["owner_id"] == user["uid"]
-            ],
-        }
+    def tasks(
+        user: User,
+        state: str = "",
+        host: int | None = None,
+        agent: int | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        offset: int = 0,
+        limit: int = 30,
+        order: Literal["asc", "desc"] = "desc",
+        q: str = "",
+    ):
+        conditions = ["t.owner_id=%s"]
+        params = [user["uid"]]
+        for value, clause in (
+            (host, "coalesce(r.host_id,(t.body->>'host_id')::int)=%s"),
+            (agent, "coalesce(r.agent_id,(t.body->>'agent_id')::int)=%s"),
+            (since, "t.created_at>=%s"),
+            (until, "t.created_at<%s"),
+            (q, "t.body->>'title' ilike %s"),
+        ):
+            if value:
+                conditions.append(clause)
+                params.append(
+                    "%" + value + "%" if clause.endswith("ilike %s") else value
+                )
+        if state:
+            conditions.append(
+                "(r.state=%s OR (r.state IS NULL AND t.body->>'status'=%s))"
+            )
+            params.extend([state, STATES.get(state, state)])
+        limit = max(1, min(100, limit))
+        with runner.store.session() as db:
+            rows = db.execute(
+                f"""SELECT t.id,t.created_at,t.body->>'title' title,t.body->>'status' status,
+                coalesce(t.body->>'mode','rsi') mode,r.state,r.host_id,r.agent_id,r.reason,r.id run_id
+                FROM tasks t LEFT JOIN LATERAL(SELECT * FROM task_runs WHERE task_id=t.id ORDER BY id DESC LIMIT 1) r ON true
+                WHERE {" AND ".join(conditions)} ORDER BY t.seq {order} LIMIT %s OFFSET %s""",
+                [*params, limit + 1, max(0, offset)],
+            ).fetchall()
+        for row in rows:
+            row["status"] = STATES.get(row["state"], row["status"])
+        return scrub(
+            {
+                "model": runner.agent.name,
+                "provider": runner.agent.provider,
+                "config_error": runner.agent.config_error,
+                "tasks": rows[:limit],
+                "more": len(rows) > limit,
+            }
+        )
 
     @app.post("/api/tasks", status_code=201)
-    async def create(config: NewTask, user: User):
-        require_model()
-        return runner.create(config.model_dump(), uid=user["uid"])
+    def create(config: NewTask, user: User):
+        if not config.strategy and (
+            config.agent_id
+            or config.host_id
+            or config.runtime
+            or config.tags
+            or config.workspace_id
+            or config.mode == "direct"
+        ):
+            config.strategy = "load"
+        if not config.strategy:
+            require_model()
+        return scrub(runner.create(config.model_dump(), uid=user["uid"]))
 
     @app.get("/api/tasks/{key}")
-    async def state(key: str, user: User):
-        task = get(key, user)
-        return {**task, "compatible": runner.compatible(task)}
+    def state(key: str, user: User, known_rounds: int | None = None):
+        task = runner.store.get(key, user["uid"])
+        if known_rounds == len(task.get("history", [])):
+            task.pop("history", None)
+        return scrub({**task, "compatible": runner.compatible(task)})
 
-    @app.post("/api/tasks/{key}/run", status_code=202)
-    async def run(key: str, params: Run, user: User):
-        task = get(key, user)
-        if not runner.compatible(task):
-            raise HTTPException(409, "无法确认模型和评估版本一致，请新建任务。")
-        if task["status"] in ("运行中", "排队中"):
-            raise HTTPException(409, "任务已在运行")
-        require_model()
-        runner.launch(task, params.rounds)
-        return task
-
-    @app.post("/api/tasks/{key}/pause")
-    async def pause(key: str, user: User):
-        task = get(key, user)
-        await runner.pause(task)
-        return task
+    @app.post("/api/tasks/{key}/{action}", status_code=202)
+    async def control(
+        key: str,
+        action: Literal["run", "resume", "retry", "confirm", "pause", "cancel"],
+        user: User,
+        params: Run | None = None,
+    ):
+        uid = user["uid"]
+        params = params or Run()
+        if action in ("pause", "cancel"):
+            task = await asyncio.to_thread(
+                runner.queue.control, key, uid, action, params.expected
+            )
+            for _ in range(20):
+                if task["state"] not in ("pausing", "cancelling"):
+                    break
+                await asyncio.sleep(0.08)
+                task = await asyncio.to_thread(runner.store.get, key, uid)
+            return scrub(task)
+        task = await asyncio.to_thread(runner.store.get, key, uid)
+        if not task.get("strategy"):
+            require_model()
+        return scrub(
+            await asyncio.to_thread(
+                runner.queue.enqueue, key, uid, params.rounds, action, params.expected
+            )
+        )
 
     static = Path("web/dist")
     if static.is_dir():

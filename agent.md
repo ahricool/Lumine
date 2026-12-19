@@ -1,6 +1,6 @@
 # Lumine · 通用递归自我改进 Agent
 
-Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算，Agent 自主探索、评估、从探索历史学习，再用改进后的策略继续工作。核心参考 https://github.com/google-research/dream-rsi 和 https://www.dream-rsi.com/ 。
+Lumine 是支持多主机、多 Agent 的自托管浏览器应用。平台配置、迁移、运行恢复和验证见 [PLATFORM.md](PLATFORM.md)。用户给出任务、成功标准和预算，Agent 自主探索、评估、从探索历史学习，再用改进后的策略继续工作。核心参考 https://github.com/google-research/dream-rsi 和 https://www.dream-rsi.com/ 。
 
 ## 开发约定
 
@@ -21,10 +21,10 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 
 - 首次使用执行 `cp -n .env.example .env` 和 `chmod 600 .env`，用 `openssl rand -hex 32` 生成 `POSTGRES_PASSWORD`。初始化后修改密码需同步更新数据库角色和配置。凭据、用户任务和模型输出不得写进本文件或提交到 Git。
 - `LUMINE_PROVIDER=api` 使用外部 Chat Completions 服务，填写 `LUMINE_API_KEY`。服务需支持 JSON Schema 结构化输出。切换同名模型版本时更新 `LUMINE_MODEL_REVISION`，历史签名不匹配的任务仅可查看。
-- `.env` 中的 `LUMINE_CODEX_CONCURRENCY` 控制单个应用进程同时执行的 Codex 调用数，默认为 1。修改为其他正整数后重启 Lumine 生效。超出上限的请求在建立 SSH 连接前排队。外部 API 和搜索策略的分支宽度保持不变。
+- `LUMINE_CODEX_CONCURRENCY` 初始化默认 Codex 主机与 Agent 的 Run 并发。后续用控制台调整。分支并行度由 RSI 策略决定。
 - `LUMINE_PROVIDER=codex` 通过 `host.docker.internal:22` 调用宿主机已登录的 Codex，使用 `.env` 中的 `LLM_CLI_SSH_USERNAME` 和 `LLM_CLI_SSH_PASSWORD`。宿主机需开启 SSH，安装 python3 并确认 `LLM_CLI_CODEX_PATH`。部署脚本读取本机 SSH 主机公钥，直接使用 Compose 或远程主机时需配置 `LUMINE_SSH_HOST_KEY`。两种模型方式不自动切换。
-- Codex 模式使用 SSH 登录用户保存的默认模型。切换默认值后直接新建任务即可，无需重启。首次成功调用会记录 CLI 报告的模型和提供商。后续调用若发现切换，丢弃该次结果并停止任务。恢复原设置后可继续。旧版显式指定模型的任务保留为只读。Linux 部署时确认 `LLM_CLI_SSH_HOST` 能从容器访问宿主机，可使用 Docker 网桥网关地址。
-- 应用只读挂载 `.env`。默认单进程、多用户，在 http://127.0.0.1:8310 访问。写请求需 `X-Lumine: agent`，任务接口还需登录。关闭浏览器不会停止任务。
+- Codex 模式使用 SSH 登录用户保存的默认模型。切换默认值后直接新建任务即可，无需重启。首次成功调用会记录 CLI 报告的模型和提供商。后续调用若发现切换，丢弃该次结果并停止任务。恢复原设置后可继续。无法核对旧版模型签名的任务保留为只读。Linux 部署时确认 `LLM_CLI_SSH_HOST` 能从容器访问宿主机，可使用 Docker 网桥网关地址。
+- 应用只读挂载 `.env`。默认一个控制中心进程，支持多实例，在 http://127.0.0.1:8310 访问。写请求需 `X-Lumine: agent`，任务接口还需登录。关闭浏览器不会停止任务。
 - [GitHub Actions](.github/workflows/docker-image.yml) 在 PR 上构建并验证镜像，仅在 main 推送或手动运行时发布多架构镜像。部署前暂停任务，确认目标提交已发布，在干净的 main 执行 `bash deploy.sh`。脚本快进后拉取完整提交对应的镜像，核验 OCI revision，以固定摘要检查配置、等待数据库就绪、执行迁移，成功后才替换应用。私有镜像需要先登录 GHCR。
 
 ### US 与 SG 网关
@@ -45,8 +45,8 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 
 ## 用户与登录
 
-- 参照 FA 预建账号，使用邮箱登录，不开放注册。迁移 `0002_users` 创建相同邮箱和昵称的 Ahri 管理员，将旧任务归给该账号。后续迁移和启动不会重置密码。Lumine 独立保存用户、密码和会话，不连接 FA 数据库。管理员和普通用户只能查看、运行、暂停自己的任务。模型配置与执行队列由各账号共用。
-- 未设密账号按 FA 流程输入邮箱、设置并确认至少 6 位的密码，再重新登录。此流程没有邮箱验证，知道预建邮箱的人可以抢先设密。公网首次上线建议在发布新应用端口前，用已迁移数据库和新版镜像执行 `docker compose run --rm --no-deps lumine .venv/bin/python -m lumine.users set_password --email <管理员邮箱>`，交互输入密码。旧版匿名服务在迁移前应停止写入。
+- 参照 FA 预建账号，使用邮箱登录，不开放注册。迁移 `0002_users` 创建相同邮箱和昵称的 Ahri 管理员，将旧任务归给该账号。后续迁移和启动不会重置密码。Lumine 独立保存用户、密码和会话，不连接 FA 数据库。管理员和普通用户只能查看、运行、暂停自己的任务。本阶段以单管理员为主要使用方式。旧账号继续使用共享的默认资源，新资源默认仅管理员可用。
+- 网页禁止首次设密。管理员必须先用服务端 CLI 的 set_password 初始化账号，已有密码和会话版本在迁移时保持不变。
 - 运行中使用 `docker compose exec lumine .venv/bin/python -m lumine.users add_user --email <邮箱> --username <昵称> --role user` 添加用户。角色支持 `user` 和 `admin`。使用同一入口的 `set_password --email <邮箱>` 重置密码，旧会话随之失效。个人资料支持昵称、性别、头像和修改密码，邮箱和角色不可自改。
 - `.env` 中用 `openssl rand -hex 32` 单独生成 `SECRET_KEY`，留空时重启需要重新登录。会话使用 180 天的 HttpOnly Cookie。与 FA 一样按来源地址限制 5 分钟内连续 5 次登录失败。仅在可信反代后启用 `TRUST_X_FORWARDED_FOR=true`，读取最后一跳提供的来源地址。
 - 登录页用不可交互的 iframe 嵌入 `https://ahri.cool/` 的 Three.js 场景。表单和登录请求留在 Lumine，登录成功后卸载 iframe。场景依赖外站和浏览器 WebGL，背景加载不阻塞登录。
@@ -55,7 +55,7 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 
 参考[论文公式 1](https://arxiv.org/pdf/2609.14858)、[项目说明](https://www.dream-rsi.com/)及 [Google Research 实现](https://github.com/google-research/dream-rsi/tree/8ec35bd2538220517ce1bfca4282db21b8c518db)。uv 锁定上游 Apache-2.0 包。搜索循环与任务管理位于 src/lumine。
 
-1. **探索**　runner.py 按策略分批调用模型。三个分支分别尝试直接求解、替代思路、反思改进，每条最多三层，每轮共 3 至 9 次尝试。分支首个节点可参考历史最佳答案，后续节点获得同一分支的父答案和反馈。一次可连续执行 1 至 10 轮。
+1. **探索**　execution.py 按策略分批调用模型。三个分支分别尝试直接求解、替代思路、反思改进，每条最多三层，每轮共 3 至 9 次尝试。分支首个节点可参考历史最佳答案，后续节点获得同一分支的父答案和反馈。一次可连续执行 1 至 10 轮。
 2. **固定评估**　model.py 用独立的模型请求按标准给出 0 至 100 分和反馈。可选的必含词按大小写精确匹配，字符上限按去掉首尾空白后的 Unicode 码点计数。违反规则或输出截断时综合分为零，保留记录但不参与最佳答案选择。整轮无合格答案时沿用历史最佳，没有历史最佳则从任务目标重新探索。模型、规则和任务在循环内保持不变。历史最佳答案仅在严格提升时替换。
 3. **冻结探索树**　engine.py 把实际执行的尝试转换为上游 RawTrace 和 TraceStore。回放使用官方 TraceEnv 的合法动作与 probe_batch，先访问父节点，再揭示子节点，无法访问未探索的结果。
 4. **离线学习**　模型读取本轮观测、已有版本的回放得分和预算曲线，连续提出两版策略。策略限制为搜索模式、起始分支和并行宽度。均衡模式优先浅层，纵深模式优先继续已有分支，高分模式优先最近得分高的分支，未打开分支初始优先值取 70。在线与离线共用 choose。
@@ -82,6 +82,13 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 
 - 2026-12-19 全局字体改用与 cool 的 LXWG 选项相同的 [LXGW WenKai Mono Regular v1.530](https://github.com/lxgw/LxgwWenKai/releases/tag/v1.530)。沿用 cool 的 WOFF2 分片方案，登录用字放入基础分片，其余界面用字和高频汉字集中在常用分片。Vite 为文件名添加内容哈希，浏览器按 `unicode-range` 加载。保留 [OFL 许可](web/public/fonts/lxgw-wenkai-mono-OFL.txt)。普通构建使用已提交的分片。需更新时，在仓库根目录运行 `uv run web/scripts/build_webfonts.py /path/to/LXGWWenKaiMono-Regular.ttf /path/to/unicode.json`，第二个文件来自 `@fontsource/noto-sans-sc@5.3.0`。
 - 72 项测试、Ruff、前端和 Docker 构建通过。镜像含许可与 90 个分片，构建产物保留原字体的 46,946 个码点及 24 条变体映射。Playwright 在 1366 和 390 像素宽度下模拟账号与任务，登录页字体为 111,116 字节，示例控制台为 266,200 字节，输入 U+30EDE 后仅追加一个分片。阻断字体请求后可用系统字体进入密码步骤。实际流量随内容和缓存变化。
+
+## 2026-12-20 控制中心
+
+- 以 main 的 `3fbc159` 为开发基线，保留既有 Docker、用户、FA 品牌粉、花朵、霞鹜文楷和 DREAM-RSI。沿用 12 月 19 日已验证的 US 仅允许 SG 经 Tailscale 转发的架构。旧部署记录中的公网直连与网页首次设密流程已停用。未连接或变更生产服务器。
+- 先在原版用五项回归测试复现串行执行、启动误暂停、重复执行、物理主机混入模型签名及用户排队不公平。平台运行状态统一通过数据库查询。禁止根据进程内 jobs 或历史 JSON 决定执行权。新增执行路径必须在有效租约下登记调用并提交检查点，未知结果不得自动重放。
+- 新主机优先安装出站 WebSocket Worker。服务端只保存凭据引用，运行身份、资源选择和任务上下文分离。任何扩展均不得把模型输出解释为命令。原 SSH 与 API 路径继续可用。
+- 在隔离 PostgreSQL 19、双 SSH 服务、双控制中心和双 Worker 上验证。测试 CLI 和 HTTP 模型服务是替身，另用本机已登录的真实 Codex 做了一次独立文本验证。测试不证明跨物理主机网络、生产 WSS 反代或真实外部 API 兼容性。详见平台说明。
 
 ## 后续方向
 

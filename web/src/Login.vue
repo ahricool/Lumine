@@ -1,26 +1,24 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import { ArrowLeft, ArrowRight, Eye, EyeOff, Mail } from 'lucide-vue-next'
-import { ApiError, auth } from './account'
+import { auth } from './account'
 import logo from './logo.svg'
 
 const props = defineProps<{ onLogin: () => Promise<void> }>()
-const step = ref<'email' | 'setup' | 'password'>('email')
+const step = ref<'email' | 'password'>('email')
 const email = ref('')
 const password = ref('')
-const confirm = ref('')
+
 const busy = ref(false)
 const visible = ref(false)
 const message = ref('')
 const error = ref('')
 const first = ref<HTMLInputElement>()
-const heading = computed(
-  () => ({ email: '用户登录', setup: '设置登录密码', password: '输入密码' })[step.value],
-)
+const heading = computed(() => ({ email: '用户登录', password: '输入密码' })[step.value])
 
 function changeStep(next: typeof step.value) {
   step.value = next
-  password.value = confirm.value = message.value = error.value = ''
+  password.value = message.value = error.value = ''
   visible.value = false
   nextTick(() => first.value?.focus())
 }
@@ -31,23 +29,13 @@ async function submit() {
   error.value = message.value = ''
   try {
     if (step.value === 'email') {
-      const result = await auth('lookup', { email: email.value })
-      changeStep(result.needsPasswordSetup ? 'setup' : 'password')
+      await auth('lookup', { email: email.value })
+      changeStep('password')
     } else {
-      const result = await auth('login', {
-        email: email.value,
-        password: password.value,
-        passwordConfirm: step.value === 'setup' ? confirm.value : undefined,
-      })
-      if (result.requiresRelogin) {
-        changeStep('password')
-        message.value = '密码已设置，请重新输入密码登录。'
-      } else {
-        await props.onLogin()
-      }
+      await auth('login', { email: email.value, password: password.value })
+      await props.onLogin()
     }
   } catch (e) {
-    if (step.value === 'setup' && e instanceof ApiError && e.status === 409) changeStep('password')
     error.value = (e as Error).message
   } finally {
     busy.value = false
@@ -84,38 +72,31 @@ async function submit() {
       <template v-else>
         <input type="hidden" name="email" autocomplete="username" :value="email" />
         <label
-          >{{ step === 'setup' ? '新密码' : '登录密码' }}
+          >登录密码
           <span class="control">
             <input
               ref="first"
               v-model="password"
               :type="visible ? 'text' : 'password'"
-              :autocomplete="step === 'setup' ? 'new-password' : 'current-password'"
-              :placeholder="step === 'setup' ? '至少 6 个字符' : '请输入密码'"
+              autocomplete="current-password"
+              placeholder="请输入密码"
               required
               :readonly="busy"
             />
-            <button type="button" :aria-label="visible ? '隐藏密码' : '显示密码'" @click="visible = !visible">
+            <button
+              type="button"
+              :aria-label="visible ? '隐藏密码' : '显示密码'"
+              @click="visible = !visible"
+            >
               <component :is="visible ? EyeOff : Eye" :size="18" />
             </button>
           </span>
-        </label>
-        <label v-if="step === 'setup'"
-          >确认密码
-          <input
-            v-model="confirm"
-            :type="visible ? 'text' : 'password'"
-            autocomplete="new-password"
-            placeholder="请再次输入密码"
-            required
-            :readonly="busy"
-          />
         </label>
       </template>
       <p v-if="error" class="failure" role="alert">{{ error }}</p>
       <p v-if="message" class="success" role="status">{{ message }}</p>
       <button class="btn primary" :disabled="busy">
-        {{ busy ? '请稍候…' : step === 'email' ? '下一步' : step === 'setup' ? '设置密码' : '登录' }}
+        {{ busy ? '请稍候…' : step === 'email' ? '下一步' : '登录' }}
         <ArrowRight v-if="!busy" :size="16" />
       </button>
       <button

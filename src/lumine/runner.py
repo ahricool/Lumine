@@ -1,185 +1,216 @@
+"""Lifecycle of local workers. PostgreSQL owns the queue, including after restart."""
+
 import asyncio
-import hashlib
-import json
 import logging
-import os
-import time
 from uuid import uuid4
 
 import psycopg
+from psycopg.types.json import Json
 
-from .engine import finish, frozen, plan, rank, start
+from .execution import Execution
+from .inventory import Inventory
 from .model import Agent, ModelError, Truncated
-from .store import Store
+from .resources import defaults, digest, scrub, seed
+from .runtime import fingerprint
+from .scheduler import Lost, Scheduler, authorize
+from .store import event
 
 logger = logging.getLogger(__name__)
-
-# Bump when changing task semantics, prompts, eligibility or replay scoring.
 EVALUATION_VERSION = 1
 
 
 class Runner:
-    def __init__(self, store: Store, agent: Agent):
+    def __init__(self, store, agent):
         self.store = store
         self.agent = agent
-        self.tasks = store.load()
         self.jobs = {}
-        self.slot = asyncio.Lock()
-        for task in self.tasks.values():
-            if task["status"] in ("运行中", "排队中"):
-                task.update(status="已暂停", stage="服务重启，等待继续")
-                self.store.save(task)
+        self.running = set()
+        self.queue = Scheduler(self)
+        self.inventory = Inventory(store, agent)
+        self.background = None
+        seed(store, agent)
+        # Explicitly injected test/embedded adapters implement their own availability.
+        if not isinstance(agent, Agent):
+            with store.connect() as db:
+                db.execute("""update hosts set health='{"online":true}',checked_at=now()
+                    where config->>'reference'='ENV'""")
 
-    def signature(self) -> str:
-        settings = [
+    @property
+    def tasks(self):
+        class Lookup:
+            def __getitem__(_, key):
+                return self.store.get(key)
+
+        return Lookup()
+
+    def signature(self, client=None, spec=None, task=None, legacy=False):
+        return fingerprint(
+            client or self.agent,
+            spec or defaults(self.agent)[1],
+            task or {},
             EVALUATION_VERSION,
-            self.agent.name,
-            self.agent.url,
-            os.getenv("LUMINE_MODEL_REVISION", ""),
-            os.getenv("DRSI_REPLAY_PARALLELISM_PENALTY", "0.05"),
-        ]
-        # Keep existing API signatures stable while separating Codex runs.
-        if self.agent.provider == "codex":
-            settings.append("codex")
-        return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+            legacy,
+        )
 
-    def compatible(self, task: dict) -> bool:
-        return task.get("signature") == self.signature()
+    def compatible(self, task):
+        if not task.get("signature"):
+            return False
+        if task.get("strategy"):
+            return task["signature"] == digest([EVALUATION_VERSION, task.get("mode")])
+        if task.get("pin") and hasattr(self.agent, "ssh"):
+            ssh = self.agent.ssh
+            pin = task["pin"]
+            if pin[0] == digest([ssh.host, ssh.port]) and pin[1] != digest(
+                ssh.host_key
+            ):
+                return False
+        return task["signature"] in (
+            self.signature(task=task),
+            self.signature(legacy=True),
+        )
 
-    def create(self, params: dict, *, uid: int):
-        task = {
-            **params,
-            "owner_id": uid,
-            "id": uuid4().hex,
-            "model": self.agent.name,
-            "signature": self.signature(),
-            "status": "待运行",
-            "stage": "等待开始",
-            "remaining": 0,
-            "history": [],
-            "world": None,
-            "error": None,
-            "calls": 0,
-        }
-        self.store.save(task)
-        self.tasks[task["id"]] = task
+    def create(self, params, *, uid):
+        task = dict(
+            scrub(params),
+            owner_id=uid,
+            id=uuid4().hex,
+            model=self.agent.name,
+            status="待运行",
+            stage="等待开始",
+            remaining=0,
+            history=[],
+            world=None,
+            error=None,
+            calls=0,
+        )
+        if task.get("strategy"):
+            task["signature"] = digest([EVALUATION_VERSION, task.get("mode")])
+            task["model"] = task.get("model_filter") or "待分配"
+        else:
+            task["signature"] = self.signature(task=task)
+            if hasattr(self.agent, "ssh"):
+                ssh = self.agent.ssh
+                task["pin"] = [digest([ssh.host, ssh.port]), digest(ssh.host_key)]
+        with self.store.session() as db:
+            user = db.execute(
+                "SELECT id,role FROM users WHERE id=%s", (uid,)
+            ).fetchone()
+            authorize(db, user, task)
+            db.execute(
+                "INSERT INTO tasks(id,owner_id,body) VALUES(%s,%s,%s)",
+                (
+                    task["id"],
+                    uid,
+                    Json({k: v for k, v in task.items() if k != "owner_id"}),
+                ),
+            )
+            event(db, {"task_id": task["id"], "owner_id": uid}, "created", "创建任务")
         return task
 
+    def start(self):
+        if not self.background:
+            self.background = asyncio.create_task(self.dispatch())
+
+    async def close(self):
+        if self.background:
+            self.background.cancel()
+            await asyncio.gather(self.background, return_exceptions=True)
+        for job in list(self.running):
+            job.cancel()
+        await asyncio.gather(*self.running, return_exceptions=True)
+
     def launch(self, task, rounds):
-        queued = dict(
-            task, status="排队中", remaining=rounds, error=None, stage="等待执行"
-        )
-        self.store.save(queued)
-        task.update(queued)
-        self.jobs[task["id"]] = asyncio.create_task(self.run(task))
+        task.update(self.queue.enqueue(task["id"], task["owner_id"], rounds))
+        self.start()
+        self.jobs[task["id"]] = asyncio.create_task(self.wait(task))
+
+    async def wait(self, task):
+        while True:
+            await asyncio.sleep(0.05)
+            current = await asyncio.to_thread(self.store.get, task["id"])
+            task.update(current)
+            if current["state"] not in (
+                "assigned",
+                "running",
+                "starting",
+                "queued",
+                "pausing",
+                "cancelling",
+            ):
+                return
 
     async def pause(self, task):
-        job = self.jobs.get(task["id"])
-        if job and not job.done():
-            job.cancel()
-            await asyncio.gather(job, return_exceptions=True)
-            task.update(status="已暂停", stage="已保存进度")
-            self._save_result(task)
-
-    def _save_result(self, task):
         try:
-            self.store.save(task)
+            task.update(self.queue.control(task["id"], task["owner_id"], "pause"))
+            if task["state"] == "pausing":
+                await self.wait(task)
         except psycopg.Error:
-            task.update(
-                status="失败",
-                stage="保存失败",
-                error="数据库暂不可用，最新进度未保存。",
-            )
+            task.update(status="失败", stage="保存失败")
             raise
 
-    async def run(self, task):
-        try:
-            async with self.slot:
-                task["status"] = "运行中"
-                while task["remaining"]:
-                    await self.cycle(task)
-                task.update(status="已完成", stage="本次预算已用完")
-        except ModelError as exc:
-            task.update(status="失败", error=str(exc))
-        except Exception:
-            logger.exception("Task failed: %s", task["id"])
-            task.update(status="失败", error="内部错误，请查看服务日志。")
-        # Cancelled jobs are saved by pause() after their status is updated.
-        try:
-            self._save_result(task)
-        except psycopg.Error:
-            logger.error("Failed to save task %s", task["id"])
-
-    async def attempt(self, task, node):
-        world = task["world"]
-        branch = node["branch"]
-        parent = next(
-            (n for n in reversed(world["nodes"]) if n["branch"] == branch),
-            world["best"],
-        )
-        if "answer" not in node:
-            task["calls"] += 1
+    async def dispatch(self):
+        while True:
             try:
-                node["answer"] = await self.agent.propose(task, branch, parent)
-            except Truncated as exc:
-                note = "生成达到长度限制，答案被截断。请缩短输出。"
-                node.update(
-                    answer=str(exc),
-                    score=0,
-                    issues=[note],
-                    feedback=note,
-                    truncated=True,
-                )
-            self.store.save(task)
-        if "score" not in node:
-            task["calls"] += 1
-            review = await self.agent.evaluate(task, node["answer"])
-            answer = node["answer"]
-            issues = [
-                f"缺少「{word}」"
-                for word in task.get("required", [])
-                if word not in answer
-            ]
-            if task.get("max_chars") and len(answer) > task["max_chars"]:
-                issues.append(f"共 {len(answer)} 字符，限制 {task['max_chars']} 字符")
-            feedback = "；".join([*issues, review.feedback])
-            node.update(
-                model_score=review.score,
-                issues=issues,
-                feedback=feedback,
-                score=review.score if not issues else 0,
-            )
-            self.store.save(task)
+                assignment = await asyncio.to_thread(self.queue.claim)
+                if assignment:
+                    job = asyncio.create_task(self.execute(assignment))
+                    self.running.add(job)
+                    job.add_done_callback(self.running.discard)
+                    continue
+            except Exception as exc:  # noqa: BLE001 - never lose the scheduler loop
+                logger.error("调度失败 %s", type(exc).__name__)
+            await asyncio.sleep(0.25)
 
-    async def cycle(self, task):
-        history = task["history"]
-        if task["world"] is None:
-            task["world"] = start(history[-1] if history else None)
-        world = task["world"]
-        while len(world["nodes"]) < task["budget"]:
-            task["stage"] = "在线探索"
-            batch = world.setdefault("pending", plan(world, task["budget"]))
-            results = await asyncio.gather(
-                *(self.attempt(task, n) for n in batch), return_exceptions=True
+    async def watch(self, row):
+        while True:
+            await asyncio.sleep(0.6)
+            state = await asyncio.to_thread(self.queue.pulse, row)
+            if state != "running":
+                return state
+
+    async def execute(self, item):
+        lease = item.row
+        state, reason = "interrupted", "服务停止，确认后可继续"
+        jobs = []
+        try:
+            if not await asyncio.to_thread(self.queue.begin, lease):
+                return
+            job = asyncio.create_task(Execution(self.queue, item).run())
+            watch = asyncio.create_task(self.watch(lease))
+            jobs = [job, watch]
+            done, _ = await asyncio.wait(
+                jobs, timeout=item.seconds, return_when=asyncio.FIRST_COMPLETED
             )
-            for result in results:
-                if isinstance(result, Exception):
-                    raise result
-            world["nodes"].extend(world.pop("pending"))
-            self.store.save(task)
-        task["stage"] = "离线学习"
-        pool = [frozen(w) for w in [*history, world]]
-        if "rankings" not in world:
-            world["rankings"] = [rank(world["policy"], pool)]
-        # Each revision receives the score and trajectory of earlier proposals.
-        while len(world["rankings"]) < 3:
-            task["calls"] += 1
-            proposed = await self.agent.rewrite(task)
-            world["rankings"].append(rank(proposed, pool))
-            self.store.save(task)
-        finish(world)
-        world["time"] = time.time()
-        history.append(world)
-        task["remaining"] -= 1
-        task["world"] = None
-        self.store.save(task)
+            if watch in done:
+                if watch.result() == "offline":
+                    state, reason = "interrupted", "主机离线"
+            elif job in done:
+                job.result()
+                state, reason = "completed", "本次预算已完成"
+            else:
+                state, reason = "timeout", "任务执行超时"
+        except Lost:
+            pass
+        except Truncated:
+            state, reason = "failed", "模型输出被截断"
+        except ModelError as exc:
+            state, reason = "failed", scrub(str(exc))
+            if any(
+                k in reason
+                for k in ("连接失败", "请求超时", "不可达", "Worker", "执行失败")
+            ):
+                state = "waiting"
+        except Exception as exc:  # noqa: BLE001 - isolate failures, never log input
+            logger.error("执行异常 %s", type(exc).__name__)
+            state, reason = "waiting", "执行异常，结果未知，请核对后继续"
+        finally:
+            for j in jobs:
+                j.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            await item.runtime.close()
+            try:
+                await asyncio.to_thread(
+                    self.queue.finish, lease, state, reason, item.task
+                )
+            except (Lost, psycopg.Error):
+                pass
