@@ -14,6 +14,7 @@
 !web/package.json
 !web/pnpm-lock.yaml
 !web/src
+!web/public/fonts/lxgw-wenkai-mono-OFL.txt
 !web/index.html
 !web/*.ts
 !web/tsconfig.json

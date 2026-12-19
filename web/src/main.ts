@@ -1,5 +1,5 @@
 import { createApp } from 'vue'
-import '@fontsource-variable/inter'
+import './assets/fonts/wenkai/wenkai.css'
 import App from './Session.vue'
 import './style.css'
 
