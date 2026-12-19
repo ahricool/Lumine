@@ -157,3 +157,48 @@ def test_crash_preserves_queue_checkpoint_and_cursor(dsn):
                     line for line in stream.iter_lines() if line.startswith("id:")
                 )
                 assert int(next_id.split(":")[1]) == chunk[-2]["id"]
+
+
+def test_worker_lost_between_cancel_and_ack(dsn):
+    import psycopg
+
+    with lab(dsn, port(), 2) as (c, workers, _):
+        for _ in range(100):
+            if any(
+                h["online"] and h["id"] == 2
+                for h in c.get("/api/overview").json()["hosts"]
+            ):
+                break
+            time.sleep(0.1)
+        key = c.post(
+            "/api/tasks",
+            json={
+                "agent_id": 2,
+                "mode": "direct",
+                "title": "stop",
+                "goal": "SLOW",
+                "criteria": "test",
+            },
+        ).json()["id"]
+        path = "/api/tasks/" + key
+        c.post(path + "/run", json={}).raise_for_status()
+        with psycopg.connect(dsn, autocommit=True) as db:
+            for _ in range(200):
+                if db.execute("select 1 from worker_requests where sent").fetchone():
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("missing dispatch")
+            db.execute(
+                "update task_runs set state='cancelling' where task_id=%s", (key,)
+            )
+            workers[0].kill()
+            workers[0].wait(timeout=5)
+        for _ in range(100):
+            task = c.get(path).json()
+            if task["state"] not in ("running", "cancelling"):
+                break
+            time.sleep(0.1)
+        assert task["state"] == "waiting" and task["unresolved"]
+        assert c.post(path + "/retry", json={}).status_code == 409
+        assert not c.get("/api/overview").json()["hosts"][1]["online"]

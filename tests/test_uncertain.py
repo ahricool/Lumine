@@ -104,3 +104,25 @@ def test_response_checkpoint_rollback(dsn, monkeypatch):
     runner.queue.control(key, 1, "cancel")
     with pytest.raises(ValueError):
         runner.queue.enqueue(key, 1, 1, "run")
+
+
+def test_result_lost_after_remote_execution(dsn, monkeypatch):
+    from test_upgrade_calls import codex, online
+    from lumine.codex_ssh import CodexSSH
+
+    runner = Runner(Store(dsn), codex(monkeypatch))
+    online(runner.store)
+    executed = []
+
+    async def invoke(self, *args):
+        executed.append(True)
+        raise ConnectionResetError()
+
+    monkeypatch.setattr(CodexSSH, "invoke", invoke)
+    key = runner.create(dict(PARAMS, strategy="load", mode="direct"), uid=1)["id"]
+    runner.queue.enqueue(key, 1, 1)
+    asyncio.run(runner.execute(runner.queue.claim()))
+    assert executed == [True]
+    task = runner.store.get(key)
+    assert task["state"] == "waiting" and task["unresolved"]
+    assert not runner.queue.claim()
