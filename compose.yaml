@@ -1,19 +1,40 @@
 services:
+  postgres:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: lumine
+      POSTGRES_DB: lumine
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "lumine", "-d", "lumine"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
   lumine:
+    depends_on:
+      postgres:
+        condition: service_healthy
     image: ${LUMINE_IMAGE:-ghcr.io/ahricool/lumine:main}
     pull_policy: always
     ports:
       - "127.0.0.1:${LUMINE_PORT:-8310}:8000"
     environment:
+      PGHOST: postgres
+      PGDATABASE: lumine
+      PGUSER: lumine
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       LUMINE_ENV_FILE: /app/.env
       LUMINE_SSH_HOST_KEY: ${LUMINE_SSH_HOST_KEY:-${LOCAL_SSH_HOST_KEY:-}}
     volumes:
       - ./.env:/app/.env:ro
-      - agent:/app/data
+      - agent:/app/data:ro
     healthcheck:
       test: ["CMD", ".venv/bin/python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/tasks',timeout=3)"]
       interval: 15s
       timeout: 5s
       start_period: 5s
 volumes:
+  pgdata:
   agent:

@@ -46,10 +46,10 @@ class Fake:
         return dict(INITIAL, first=1, width=len(world["rankings"]))
 
 
-def test_loop_with_checkpoints(tmp_path):
+def test_loop_with_checkpoints(dsn):
     async def check():
         agent = Fake()
-        store = Store(tmp_path / "db")
+        store = Store(dsn)
         runner = Runner(store, agent)
         task = runner.create(PARAMS)
         agent.fail = True
@@ -81,11 +81,11 @@ def test_loop_with_checkpoints(tmp_path):
     asyncio.run(check())
 
 
-def test_api_guard_pause_and_isolation(tmp_path):
+def test_api_guard_pause_and_isolation(dsn):
     async def check():
         agent = Fake()
         agent.block = True
-        app = create_app(tmp_path / "db", agent)
+        app = create_app(dsn, agent)
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
@@ -110,11 +110,11 @@ def test_api_guard_pause_and_isolation(tmp_path):
     asyncio.run(check())
 
 
-def test_same_name_different_provider_cannot_resume(tmp_path):
+def test_same_name_different_provider_cannot_resume(dsn):
     async def check():
         agent = Fake()
         agent.url = "https://first.invalid/v1"
-        app = create_app(tmp_path / "db", agent)
+        app = create_app(dsn, agent)
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
@@ -134,9 +134,9 @@ def test_same_name_different_provider_cannot_resume(tmp_path):
     asyncio.run(check())
 
 
-def test_config_isolation_across_restart(tmp_path, monkeypatch):
+def test_config_isolation_across_restart(dsn, monkeypatch):
     monkeypatch.delenv("LUMINE_MODEL_REVISION", raising=False)
-    store = Store(tmp_path / "db")
+    store = Store(dsn)
     runner = Runner(store, Fake())
     task = runner.create(PARAMS)
     restored = Runner(store, Fake())

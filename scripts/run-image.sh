@@ -48,6 +48,14 @@ export LUMINE_IMAGE="$pinned"
 from lumine.model import Agent
 raise SystemExit(Agent().config_error)
 '
-"${compose[@]}" up -d --no-build --pull never --force-recreate --wait lumine
+"${compose[@]}" pull postgres
+"${compose[@]}" up -d --no-build --pull never --wait postgres
+# Check actual database authentication before replacing the running application.
+"${compose[@]}" run --rm --no-deps --pull never -T lumine .venv/bin/python -c '
+import psycopg
+with psycopg.connect(connect_timeout=4) as db:
+    db.execute("SELECT 1")
+'
+"${compose[@]}" up -d --no-deps --no-build --pull never --force-recreate --wait lumine
 echo "已部署 $LUMINE_IMAGE"
 "${compose[@]}" port lumine 8000

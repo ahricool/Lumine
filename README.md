@@ -4,14 +4,16 @@
 
 ## 快速启动
 
-Lumine 只部署应用容器，不下载或托管模型。先准备 Git、Docker Compose v2 和 Bash，首次配置时在仓库根目录执行
+Docker Compose 启动 Lumine 和 PostgreSQL 19 两个服务，模型由外部 API 或宿主机 Codex 提供。先准备 Git、Docker Compose v2 和 Bash，首次配置时在仓库根目录执行
 
 ```bash
 cp -n .env.example .env
 chmod 600 .env
 ```
 
-在 `.env` 中选择一种调用方式。修改后重新启动相关服务。任务内容、候选和反馈会发送到所选模型服务，可能消耗额度。两种方式之间不会自动切换。
+先运行 `openssl rand -hex 32`，将结果填入 `.env` 的 `POSTGRES_PASSWORD`。首次初始化后请保留这个密码。修改已有数据库密码时，需要同时更新数据库角色和配置文件。
+
+在 `.env` 中选择一种模型调用方式。修改后重新启动相关服务。任务内容、候选和反馈会发送到所选模型服务，可能消耗额度。两种方式之间不会自动切换。
 
 ### 方式一　外部 API
 
@@ -44,16 +46,22 @@ bash deploy.sh
 打开[控制台](http://127.0.0.1:8310)，点击「新建任务」。例如要求用一句话向小学生解释云为什么是白色，标准为准确、易懂，限定 80 字符，必含“光”和“水滴”。创建后选择轮数并点击「开始运行」。点击任务名切换任务，点击树节点查看答案和改进建议。
 
 - 关闭浏览器后任务继续运行。暂停时取消未完成的客户端请求，外部服务可能仍在计算。继续运行时所选轮数包含当前未完成轮。
-- 执行 `docker compose down` 停止应用。SQLite 数据保存在命名卷 agent 中。重启后中断的任务显示为暂停。
+- 执行 `docker compose down` 停止应用。PostgreSQL 数据保存在命名卷 `pgdata` 中。请勿使用 `down -v`，它会删除数据卷。重启后中断的任务显示为暂停。
 - 任务绑定调用方式、服务地址、模型名称、版本和评估配置。同名模型更新时请修改 `LUMINE_MODEL_REVISION`。不匹配的历史只能查看，继续探索请新建任务。缺少凭据时仍可查看历史。
 - 默认单进程、单用户，一次只运行一个任务。应用只监听本机，未实现登录和访问隔离。任务与输出以明文保存在本机。不要将应用对公网开放或提交 `.env`。
 
+## 数据库与升级
+
+使用 [PostgreSQL 官方镜像](https://hub.docker.com/_/postgres) `postgres:19-alpine`，跟随 19 系列的小版本更新。[官方版本政策](https://www.postgresql.org/support/versioning/)为每个大版本提供五年支持。数据库只在 Compose 网络内提供服务，默认库名和用户均为 `lumine`。应用等待数据库健康后启动。
+
+升级前先暂停任务，备份旧的 `agent` 卷并保留原 Compose 项目名。首次创建 PostgreSQL 的 `tasks` 表时，应用从只读挂载的 `agent` 卷中读取 `agent.db`，按原顺序导入全部任务。建表和导入在同一事务中完成，失败时回滚。表已存在时不再导入。SQLite 文件保留，后续写入只使用 PostgreSQL。
+
 ## 镜像构建与部署
 
-[GitHub Actions](.github/workflows/docker-image.yml) 在 PR 中构建镜像，使用无网络容器检查首页和任务 API。PR 无镜像发布权限。推送至 main 或在 main 手动运行工作流时，Buildx 将包含 Vue 前端和 Python 后端的 linux/amd64 与 linux/arm64 镜像发布到 `ghcr.io/ahricool/lumine`，同时写入 `main`、`latest`、`sha-<短提交号>` 和 `sha-<完整提交号>` 标签。工作流使用仓库的 GITHUB_TOKEN。
+[GitHub Actions](.github/workflows/docker-image.yml) 在 PR 中构建镜像，在临时 PostgreSQL 实例上检查首页、任务 API 和重启后的数据读取。PR 无镜像发布权限。推送至 main 或在 main 手动运行工作流时，Buildx 将包含 Vue 前端和 Python 后端的 linux/amd64 与 linux/arm64 镜像发布到 `ghcr.io/ahricool/lumine`，同时写入 `main`、`latest`、`sha-<短提交号>` 和 `sha-<完整提交号>` 标签。工作流使用仓库的 GITHUB_TOKEN。
 
 - `bash deploy.sh` 快进到 origin/main，兼容旧的 `--external` 参数。已有最新代码时可用 `bash scripts/run-image.sh` 跳过 Git 更新。
-- 两个入口都先拉取完整提交号对应的镜像，核验 OCI revision，再用固定摘要的镜像检查挂载的配置，检查通过后替换应用并等待健康检查。校验失败时不会替换运行中的容器。部署不在本机构建镜像，也不会回退到 latest。
+- 两个入口都先拉取完整提交号对应的镜像，核验 OCI revision，再用固定摘要的镜像检查挂载的配置，检查通过后拉取数据库镜像、等待就绪、验证数据库连接，然后替换应用并等待健康检查。校验失败时不会替换运行中的容器。部署不在本机构建镜像，也不会回退到 latest。
 - 若包为私有，先为部署机配置具有包读取权限的 GHCR 登录。直接执行 `docker compose up` 默认拉取 main 浮动标签，正式部署请使用上述脚本。
 
 ## 与 DREAM-RSI 的对应关系
@@ -70,12 +78,13 @@ bash deploy.sh
 
 ## 开发与验证
 
-后端用 Python 3.13、uv、FastAPI 和 SQLite。前端用 Vue 3、TypeScript、Vite 与 pnpm。Docker 通过多阶段构建把前端打包到同一服务中。分开开发时在两个终端依次执行以下命令，后端需设置可从宿主机访问的模型地址。若 Docker 占用 8310，请先停掉应用容器。
+后端用 Python 3.13、uv、FastAPI 和 PostgreSQL 19。前端用 Vue 3、TypeScript、Vite 与 pnpm。Docker 通过多阶段构建把前端打包到同一服务中。测试通过 Docker 启动临时 PostgreSQL 19，使用随机的本机端口和独立测试库，结束后删除测试容器。分开开发时，后端通过标准 `PGHOST`、`PGPORT`、`PGDATABASE`、`PGUSER` 和 `PGPASSWORD` 环境变量连接独立开发库。若 Docker 占用 8310，请先停掉应用容器。
 
 ```bash
 uv sync --frozen
 uv run pytest -q
 uv run ruff check src tests
+# 已在本机启动独立开发库并配置连接变量时
 uv run --env-file .env uvicorn --app-dir src lumine.api:app --reload --port 8310
 ```
 

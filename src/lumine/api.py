@@ -29,11 +29,11 @@ class Run(BaseModel):
     rounds: int = Field(default=1, ge=1, le=10)
 
 
-def create_app(path: Path, agent: Agent | None = None):
+def create_app(dsn: str = "", agent: Agent | None = None, *, legacy: Path | None = None):
     @asynccontextmanager
     async def lifespan(app):
         nonlocal runner
-        runner = Runner(Store(path), agent or Agent())
+        runner = Runner(Store(dsn, legacy), agent or Agent())
         try:
             yield
         finally:
@@ -103,4 +103,4 @@ def create_app(path: Path, agent: Agent | None = None):
     return app
 
 
-app = create_app(Path(os.getenv("LUMINE_DB", "data/agent.db")))
+app = create_app(legacy=Path(os.getenv("LUMINE_DB", "data/agent.db")))

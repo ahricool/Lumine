@@ -17,11 +17,10 @@ def clean_env(monkeypatch):
             monkeypatch.delenv(name)
 
 
-def test_missing_key_blocks_new_work_but_preserves_history(tmp_path):
+def test_missing_key_blocks_new_work_but_preserves_history(dsn):
     async def check():
-        path = tmp_path / "agent.db"
-        old = Runner(Store(path), Agent()).create({"title": "original"})
-        app = create_app(path)
+        old = Runner(Store(dsn), Agent()).create({"title": "original"})
+        app = create_app(dsn)
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
@@ -38,7 +37,7 @@ def test_missing_key_blocks_new_work_but_preserves_history(tmp_path):
             params = {"title": "a", "goal": "b", "criteria": "c"}
             response = await client.post("/api/tasks", json=params)
             assert response.status_code == 503
-            assert list(Store(path).load().values()) == [old]
+            assert list(Store(dsn).load().values()) == [old]
 
     asyncio.run(check())
 

@@ -50,7 +50,7 @@ async def run_command(channel):
         channel.exit(status)
 
 
-def test_ssh_auth_schema_and_pause(tmp_path, monkeypatch):
+def test_ssh_auth_schema_and_pause(tmp_path, monkeypatch, dsn):
     pid = tmp_path / "pid"
     cli = tmp_path / "codex with spaces"
     cli.write_text(f"""#!{sys.executable}
@@ -93,7 +93,7 @@ Path("answer.txt").write_text("ok")
                 await Agent().chat("sys", "secret prompt")
             monkeypatch.setenv("LLM_CLI_SSH_PASSWORD", "test-password")
             agent = Agent()
-            runner = Runner(Store(tmp_path / "db"), agent)
+            runner = Runner(Store(dsn), agent)
             task = runner.create({"title": "ssh"})
             assert "test-password" not in agent.url
             assert "test-password" not in json.dumps(task)
