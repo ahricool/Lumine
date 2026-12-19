@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -85,17 +86,47 @@ def stop(p):
 
 
 @contextmanager
-def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
+def lab(dsn, webport, replicas=1, real_cli=None, *, password=None, tls=False):
     http = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     http.lock = threading.Lock()
     http.active = {}
     http.peaks = {}
     http.peak = http.calls = 0
     threading.Thread(target=http.serve_forever, daemon=True).start()
-    root = f"http://127.0.0.1:{webport}"
+    scheme = "https" if tls else "http"
+    worker_scheme = "wss" if tls else "ws"
+    root = f"{scheme}://127.0.0.1:{webport}"
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         stack.callback(http.server_close)
         stack.callback(http.shutdown)
+        tls_args = []
+        verify = True
+        if tls:
+            cert, key = str(Path(tmp) / "test.crt"), str(Path(tmp) / "test.key")
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=localhost",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1",
+                    "-keyout",
+                    key,
+                    "-out",
+                    cert,
+                ],
+                check=True,
+                stderr=subprocess.DEVNULL,
+            )
+            tls_args = ["--ssl-certfile", cert, "--ssl-keyfile", key]
+            verify = ssl.create_default_context(cafile=cert)
         cli = Path(tmp) / "codex"
         fake_cli(cli)
         auth = {
@@ -115,7 +146,11 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
             for k, v in conninfo_to_dict(dsn).items()
         }
         env = {
-            **os.environ,
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("LUMINE_", "LLM_CLI_", "PG"))
+            },
             **pg,
             "PYTHONPATH": "src",
             "LUMINE_PROVIDER": "api",
@@ -154,6 +189,7 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
                     "--no-access-log",
                     "--log-level",
                     "warning",
+                    *tls_args,
                 ],
                 env=env,
             )
@@ -162,6 +198,7 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
         client = stack.enter_context(
             httpx.Client(
                 base_url=root,
+                verify=verify,
                 headers={"X-Lumine": "agent"},
                 trust_env=False,
                 timeout=10,
@@ -170,7 +207,7 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
         for _, addr in servers:
             for _ in range(200):
                 try:
-                    if client.get(f"http://127.0.0.1:{addr}/api/health").is_success:
+                    if client.get(f"{scheme}://127.0.0.1:{addr}/api/health").is_success:
                         break
                 except httpx.HTTPError:
                     pass
@@ -205,10 +242,12 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
                 for k, v in os.environ.items()
                 if not k.startswith(("LUMINE_", "PG"))
             }
+            if tls:
+                wenv["SSL_CERT_FILE"] = cert
             wenv.update(
                 LUMINE_WORKER_TOKEN=env[f"LUMINE_RESOURCE_{name}_TOKEN"],
                 LLM_CLI_CODEX_PATH=str(real_cli or cli),
-                LUMINE_WORKER_URL=f"ws://127.0.0.1:{servers[-1][1]}/api/worker/{key}",
+                LUMINE_WORKER_URL=f"{worker_scheme}://127.0.0.1:{servers[-1][1]}/api/worker/{key}",
             )
             worker = subprocess.Popen(
                 [sys.executable, "src/lumine/worker.py"], env=wenv

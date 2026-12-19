@@ -426,3 +426,61 @@ def test_worker_does_not_claim_failed_on_wrapper_crash(monkeypatch, tmp_path):
         "started",
         "unknown",
     ]
+
+
+def test_local_wss_reconnect_after_controller_restart(dsn):
+    import psycopg
+
+    with (
+        lab(dsn, port(), tls=True) as (c, workers, servers),
+        psycopg.connect(dsn, autocommit=True) as db,
+    ):
+
+        def sessions():
+            return set(
+                db.execute(
+                    "SELECT session FROM worker_links WHERE protocol=2"
+                ).fetchall()
+            )
+
+        def ready(old):
+            for _ in range(200):
+                current = sessions()
+                if len(current) == 2 and current.isdisjoint(old):
+                    try:
+                        if (
+                            sum(
+                                h["online"] and bool(h["link"])
+                                for h in c.get("/api/overview").json()["hosts"]
+                            )
+                            == 2
+                        ):
+                            return current
+                    except (ValueError, KeyError):
+                        pass
+                time.sleep(0.1)
+            raise AssertionError("workers did not reconnect over WSS")
+
+        before = ready(set())
+        stop(servers[0][0])
+        c.restart(servers[0][0])
+        ready(before)
+        assert all(w.poll() is None for w in workers)
+        assert c.post("/api/hosts/2/probe").json()["online"]
+        key = c.post(
+            "/api/tasks",
+            json={
+                "title": "encrypted loopback",
+                "goal": "test",
+                "criteria": "ok",
+                "mode": "direct",
+                "agent_id": 2,
+            },
+        ).json()["id"]
+        path = "/api/tasks/" + key
+        c.post(path + "/run", json={}).raise_for_status()
+        for _ in range(100):
+            if c.get(path).json()["state"] == "completed":
+                break
+            time.sleep(0.1)
+        assert c.get(path + "/runs").json()[0]["actual_model"] == "test-cli"
