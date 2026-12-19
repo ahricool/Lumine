@@ -21,7 +21,7 @@ Lumine 是支持多主机、多 Agent 的自托管浏览器应用。平台配置
 
 - 首次使用执行 `cp -n .env.example .env` 和 `chmod 600 .env`，用 `openssl rand -hex 32` 生成 `POSTGRES_PASSWORD`。初始化后修改密码需同步更新数据库角色和配置。凭据、用户任务和模型输出不得写进本文件或提交到 Git。
 - `LUMINE_PROVIDER=api` 使用外部 Chat Completions 服务，填写 `LUMINE_API_KEY`。服务需支持 JSON Schema 结构化输出。切换同名模型版本时更新 `LUMINE_MODEL_REVISION`，历史签名不匹配的任务仅可查看。
-- `LUMINE_CODEX_CONCURRENCY` 初始化默认 Codex 主机与 Agent 的 Run 并发。后续用控制台调整。分支并行度由 RSI 策略决定。
+- `LUMINE_CODEX_CONCURRENCY` 是默认 SSH Codex 跨实例的实际调用硬上限。`LUMINE_DEFAULT_RUN_CAPACITY` 仅初始化该主机及 Agent 的 Run 容量。所有适配器调用均须先取得主机、账号池和凭据的共享名额。RSI 仅决定期望分支宽度。
 - `LUMINE_PROVIDER=codex` 通过 `host.docker.internal:22` 调用宿主机已登录的 Codex，使用 `.env` 中的 `LLM_CLI_SSH_USERNAME` 和 `LLM_CLI_SSH_PASSWORD`。宿主机需开启 SSH，安装 python3 并确认 `LLM_CLI_CODEX_PATH`。部署脚本读取本机 SSH 主机公钥，直接使用 Compose 或远程主机时需配置 `LUMINE_SSH_HOST_KEY`。两种模型方式不自动切换。
 - Codex 模式使用 SSH 登录用户保存的默认模型。切换默认值后直接新建任务即可，无需重启。首次成功调用会记录 CLI 报告的模型和提供商。后续调用若发现切换，丢弃该次结果并停止任务。恢复原设置后可继续。无法核对旧版模型签名的任务保留为只读。Linux 部署时确认 `LLM_CLI_SSH_HOST` 能从容器访问宿主机，可使用 Docker 网桥网关地址。
 - 应用只读挂载 `.env`。默认一个控制中心进程，支持多实例，在 http://127.0.0.1:8310 访问。写请求需 `X-Lumine: agent`，任务接口还需登录。关闭浏览器不会停止任务。
@@ -45,7 +45,7 @@ Lumine 是支持多主机、多 Agent 的自托管浏览器应用。平台配置
 
 ## 用户与登录
 
-- 参照 FA 预建账号，使用邮箱登录，不开放注册。迁移 `0002_users` 创建相同邮箱和昵称的 Ahri 管理员，将旧任务归给该账号。后续迁移和启动不会重置密码。Lumine 独立保存用户、密码和会话，不连接 FA 数据库。管理员和普通用户只能查看、运行、暂停自己的任务。本阶段以单管理员为主要使用方式。旧账号继续使用共享的默认资源，新资源默认仅管理员可用。
+- 参照 FA 预建账号，使用邮箱登录，不开放注册。迁移 `0002_users` 创建相同邮箱和昵称的 Ahri 管理员，将旧任务归给该账号。后续迁移和启动不会重置密码。Lumine 独立保存用户、密码和会话，不连接 FA 数据库。管理员和普通用户只能查看、运行、暂停自己的任务。在「设置 → 用户与权限」按账号管理角色、启停、配额和授权。旧账号继续使用共享的默认资源，新资源默认仅管理员可用。
 - 网页禁止首次设密。管理员必须先用服务端 CLI 的 set_password 初始化账号，已有密码和会话版本在迁移时保持不变。
 - 运行中使用 `docker compose exec lumine .venv/bin/python -m lumine.users add_user --email <邮箱> --username <昵称> --role user` 添加用户。角色支持 `user` 和 `admin`。使用同一入口的 `set_password --email <邮箱>` 重置密码，旧会话随之失效。个人资料支持昵称、性别、头像和修改密码，邮箱和角色不可自改。
 - `.env` 中用 `openssl rand -hex 32` 单独生成 `SECRET_KEY`，留空时重启需要重新登录。会话使用 180 天的 HttpOnly Cookie。与 FA 一样按来源地址限制 5 分钟内连续 5 次登录失败。仅在可信反代后启用 `TRUST_X_FORWARDED_FOR=true`，读取最后一跳提供的来源地址。
@@ -89,6 +89,13 @@ Lumine 是支持多主机、多 Agent 的自托管浏览器应用。平台配置
 - 先在原版用五项回归测试复现串行执行、启动误暂停、重复执行、物理主机混入模型签名及用户排队不公平。平台运行状态统一通过数据库查询。禁止根据进程内 jobs 或历史 JSON 决定执行权。新增执行路径必须在有效租约下登记调用并提交检查点，未知结果不得自动重放。
 - 新主机优先安装出站 WebSocket Worker。服务端只保存凭据引用，运行身份、资源选择和任务上下文分离。任何扩展均不得把模型输出解释为命令。原 SSH 与 API 路径继续可用。
 - 在隔离 PostgreSQL 19、双 SSH 服务、双控制中心和双 Worker 上验证。测试 CLI 和 HTTP 模型服务是替身，另用本机已登录的真实 Codex 做了一次独立文本验证。测试不证明跨物理主机网络、生产 WSS 反代或真实外部 API 兼容性。详见平台说明。
+
+## PR #12 可靠性复查
+
+- 基线 `d292266`。先复现旧版 Codex 身份丢失、实际调用越限、未知结果绕过、Worker 断线与浏览器断线历史缺口。数据库升级到 `0004_reliability`。服务端兼容读取有可靠身份的旧检查点，不能恢复时保留查看入口。
+- 调度按账号公平选择，入队、领取与恢复需要检查授权。遵守 Run 行先于任务行的加锁顺序。Worker 的请求、开始及终态回执必须绑定同一连接、请求、调用、Run 和执行版本。跨进程通知仅用于唤醒，数据库行和事件游标决定状态。
+- 发送成功与检查点提交是两个持久化边界。外部结果未知时，停止自动重放，保留仍可能在运行的调用名额。取消 Run 不会清除这项事实。人工确认锁定原 Run 和完整调用 ID 集合，执行后写入审计。
+- 操作手册见 [PLATFORM.md](PLATFORM.md)，复查、隔离验证与压力测试见 [RELIABILITY.md](RELIABILITY.md)。最新代码未在生产系统运行。PR 上运行后端、迁移、浏览器、镜像与 Compose 检查，只有 main 满足发布条件后才发布镜像。
 
 ## 后续方向
 

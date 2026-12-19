@@ -1,0 +1,19 @@
+[Unit]
+Description=Lumine outbound Worker v2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lumine
+WorkingDirectory=/opt/lumine
+Environment=PATH=/home/lumine/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/uv run --env-file /etc/lumine/worker.env /opt/lumine/worker.py
+Restart=on-failure
+RestartSec=8
+KillMode=mixed
+TimeoutStopSec=20
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
