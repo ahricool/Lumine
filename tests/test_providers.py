@@ -109,3 +109,60 @@ def test_mounted_credentials_are_literal(tmp_path, monkeypatch):
     assert not agent.config_error
     assert agent.ssh.password == "test ${HOME} #$"
     assert agent.ssh.port == "22" and agent.ssh.host == "host.docker.internal"
+
+
+@pytest.mark.parametrize(
+    ("config", "limit"), [("", 1), ("LUMINE_CODEX_CONCURRENCY=2", 2)]
+)
+def test_codex_concurrency_from_env(tmp_path, monkeypatch, config, limit):
+    from unittest.mock import AsyncMock, MagicMock
+
+    import asyncssh
+
+    key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    env = tmp_path / ".env"
+    env.write_text(
+        "LUMINE_PROVIDER=codex\nLLM_CLI_SSH_USERNAME=user\nLLM_CLI_SSH_PASSWORD=test\n"
+        f"LUMINE_SSH_HOST_KEY={key.strip()}\n{config}\n"
+    )
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setenv("LUMINE_ENV_FILE", str(env))
+    agent = Agent()
+    assert not agent.config_error
+
+    async def check():
+        release = asyncio.Event()
+
+        async def wait_for_process():
+            await release.wait()
+            raise OSError("connection failed")
+
+        connect = MagicMock()
+        connection = MagicMock()
+        process = MagicMock(wait=AsyncMock(side_effect=wait_for_process))
+        connect.return_value.__aenter__.return_value = connection
+        connection.create_process.return_value.__aenter__.return_value = process
+        monkeypatch.setattr(asyncssh, "connect", connect)
+        async with asyncio.timeout(3):
+            jobs = [asyncio.create_task(agent.chat("sys", str(i))) for i in range(4)]
+            await asyncio.sleep(0)
+            assert connect.call_count == process.wait.await_count == limit
+            jobs[-1].cancel()  # Waiting for a slot
+            jobs[0].cancel()  # Holding a slot
+            release.set()
+            results = await asyncio.gather(*jobs, return_exceptions=True)
+            assert connect.call_count == process.wait.await_count == 3
+            assert isinstance(results[0], asyncio.CancelledError)
+            assert isinstance(results[-1], asyncio.CancelledError)
+            assert all(isinstance(exc, ModelError) for exc in results[1:-1])
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "bad"])
+def test_invalid_codex_concurrency_only_affects_codex(monkeypatch, value):
+    monkeypatch.setenv("LUMINE_CODEX_CONCURRENCY", value)
+    monkeypatch.setenv("LUMINE_API_KEY", "test")
+    assert Agent().config_error is None
+    monkeypatch.setenv("LUMINE_PROVIDER", "codex")
+    assert "LUMINE_CODEX_CONCURRENCY" in Agent().config_error

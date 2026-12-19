@@ -138,7 +138,8 @@ def test_remote_timeout_stops_cli(tmp_path):
         [
             sys.executable,
             "-c",
-            "from lumine.codex_host import main; raise SystemExit(main(0.4))",
+            # Allow the child to start and record its PID even on a busy test host.
+            "from lumine.codex_host import main; raise SystemExit(main(2))",
         ],
         env={**os.environ, "PYTHONPATH": "src"},
         stdin=subprocess.PIPE,
@@ -146,6 +147,6 @@ def test_remote_timeout_stops_cli(tmp_path):
     ) as proc:
         proc.stdin.write(json.dumps(payload) + "\n")
         proc.stdin.flush()
-        assert proc.wait(timeout=4) == 124
+        assert proc.wait(timeout=8) == 124
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid.read_text()), 0)

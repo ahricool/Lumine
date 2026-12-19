@@ -15,6 +15,11 @@ COMMAND = "exec python3 -I -c " + shlex.quote(
 
 class CodexSSH:
     def __init__(self):
+        try:
+            limit = int(os.getenv("LUMINE_CODEX_CONCURRENCY") or "1")
+        except ValueError:
+            limit = 0
+        self._slots = asyncio.Semaphore(limit) if limit > 0 else None
         self.host = os.getenv("LLM_CLI_SSH_HOST", "host.docker.internal")
         self.port = os.getenv("LLM_CLI_SSH_PORT", "22")
         self.username = os.getenv("LLM_CLI_SSH_USERNAME", "")
@@ -27,6 +32,8 @@ class CodexSSH:
 
     @property
     def config_error(self):
+        if self._slots is None:
+            return "请将 .env 中的 LUMINE_CODEX_CONCURRENCY 设置为正整数。"
         if not self.username.strip() or not self.password:
             return "请在 .env 中填写 LLM_CLI_SSH_USERNAME 和 LLM_CLI_SSH_PASSWORD。"
         if (
@@ -53,6 +60,7 @@ class CodexSSH:
         }
         try:
             async with (
+                self._slots,  # Waiting for capacity must not consume the SSH timeout.
                 asyncio.timeout(195),
                 asyncssh.connect(
                     self.host,
