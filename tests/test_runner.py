@@ -1,6 +1,8 @@
 import asyncio
 
 import httpx
+import psycopg
+import pytest
 
 from lumine.api import create_app
 from lumine.engine import INITIAL
@@ -147,3 +149,59 @@ def test_config_isolation_across_restart(dsn, monkeypatch):
     monkeypatch.delenv("LUMINE_MODEL_REVISION")
     monkeypatch.setattr("lumine.runner.EVALUATION_VERSION", 2)
     assert not restored.compatible(task)
+
+
+def test_launch_can_retry_after_database_recovery(dsn):
+    async def check():
+        agent = Fake()
+        agent.block = True
+        app = create_app(dsn, agent)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://test",
+                headers={"X-Lumine": "agent"},
+            ) as client,
+        ):
+            task = (await client.post("/api/tasks", json=PARAMS)).json()
+            path = "/api/tasks/" + task["id"]
+            with psycopg.connect(dsn, autocommit=True) as db:
+                db.execute("ALTER TABLE tasks RENAME TO unavailable")
+                blocked = await client.post(path + "/run", json={})
+                status = (await client.get(path)).json()["status"]
+                health = await client.get("/api/health")
+                db.execute("ALTER TABLE unavailable RENAME TO tasks")
+            result = await client.post(path + "/run", json={})
+            assert (blocked.status_code, status, result.status_code) == (
+                503,
+                "待运行",
+                202,
+            )
+            assert health.status_code == 503
+            assert (await client.get("/api/health")).status_code == 200
+            await client.post(path + "/pause")
+
+    asyncio.run(check())
+
+
+def test_failed_pause_does_not_claim_progress_was_saved(dsn):
+    async def check():
+        agent = Fake()
+        agent.block = True
+        runner = Runner(Store(dsn), agent)
+        task = runner.create(PARAMS)
+        runner.launch(task, 1)
+        await asyncio.sleep(0)
+        with psycopg.connect(dsn, autocommit=True) as db:
+            db.execute("ALTER TABLE tasks RENAME TO unavailable")
+            with pytest.raises(psycopg.Error):
+                await runner.pause(task)
+            assert task["stage"] == "保存失败"
+            assert task["status"] == "失败"
+            db.execute("ALTER TABLE unavailable RENAME TO tasks")
+        runner.launch(task, 1)
+        await runner.pause(task)
+        assert runner.store.load()[task["id"]]["status"] == "已暂停"
+
+    asyncio.run(check())

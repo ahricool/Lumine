@@ -4,41 +4,74 @@ from contextlib import closing
 
 import psycopg
 import pytest
+from alembic import command
 
 from lumine.store import Store
 
 
-def test_migration_preserves_order_and_only_runs_once(dsn, tmp_path):
+def write_legacy(path, rows):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+        db.executemany("INSERT INTO tasks VALUES (?,?)", rows)
+
+
+def test_migration_preserves_order_and_only_runs_once(empty_dsn, migration, tmp_path):
     legacy = tmp_path / "agent.db"
     tasks = [
-        {"id": "z", "history": [{"score": 0}], "answer": "中文\n☀️"},
-        {"id": "a", "status": "已暂停", "world": {"pending": [{"step": 2}]}},
+        {
+            "id": "z",
+            "title": "首个",
+            "status": "已完成",
+            "history": [{"score": 0}],
+            "answer": "中文\n☀️",
+        },
+        {
+            "id": "a",
+            "title": "第二个",
+            "status": "已暂停",
+            "world": {"pending": [{"step": 2}]},
+        },
     ]
-    with closing(sqlite3.connect(legacy)) as db, db:
-        db.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
-        db.executemany(
-            "INSERT INTO tasks VALUES (?,?)", [(t["id"], json.dumps(t)) for t in tasks]
-        )
+    write_legacy(legacy, [(t["id"], json.dumps(t)) for t in tasks])
     before = legacy.read_bytes()
-    store = Store(dsn, legacy)
+    command.upgrade(migration, "head")
+    store = Store(empty_dsn)
     assert list(store.load().values()) == tasks
     tasks[0]["answer"] = "updated"
     store.save(tasks[0])
-    tasks.append({"id": "b", "history": []})
+    tasks.append({"id": "b", "title": "新任务", "status": "待运行", "history": []})
     store.save(tasks[-1])
-    assert list(Store(dsn, legacy).load().values()) == tasks
+    command.upgrade(migration, "head")
+    with pytest.raises(RuntimeError, match="拒绝删除"):
+        command.downgrade(migration, "base")
+    assert list(Store(empty_dsn).load().values()) == tasks
     assert legacy.read_bytes() == before
 
 
-def test_failed_import_is_atomic(dsn, tmp_path):
+@pytest.mark.parametrize(
+    "bad", ["not-json", '{"id":"bad"}', '{"id":"other","title":"t","status":"待运行"}']
+)
+def test_failed_import_is_atomic_and_retryable(empty_dsn, migration, tmp_path, bad):
     legacy = tmp_path / "agent.db"
-    with closing(sqlite3.connect(legacy)) as db, db:
-        db.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
-        db.executemany(
-            "INSERT INTO tasks VALUES (?,?)",
-            [("ok", '{"id":"ok"}'), ("bad", "not-json")],
-        )
+    valid = {"id": "ok", "title": "test", "status": "待运行"}
+    write_legacy(legacy, [("ok", json.dumps(valid)), ("bad", bad)])
     with pytest.raises(ValueError):
-        Store(dsn, legacy)
-    with psycopg.connect(dsn) as pg:
-        assert pg.execute("SELECT to_regclass('tasks')").fetchone()[0] is None
+        command.upgrade(migration, "head")
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute("SELECT to_regclass('tasks')").fetchone()[0] is None
+    with closing(sqlite3.connect(legacy)) as db, db:
+        db.execute("DELETE FROM tasks WHERE id = 'bad'")
+    command.upgrade(migration, "head")
+    assert Store(empty_dsn).load() == {"ok": valid}
+
+
+def test_store_requires_current_schema(empty_dsn, migration):
+    with pytest.raises(RuntimeError, match="alembic upgrade head"):
+        Store(empty_dsn)
+    command.upgrade(migration, "head")
+    assert Store(empty_dsn).load() == {}
+    command.downgrade(migration, "base")
+    with pytest.raises(RuntimeError, match="alembic upgrade head"):
+        Store(empty_dsn)
+    command.upgrade(migration, "head")
+    assert Store(empty_dsn).load() == {}

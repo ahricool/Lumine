@@ -8,6 +8,8 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from alembic import command
+from alembic.config import Config
 from psycopg.conninfo import make_conninfo
 
 
@@ -59,10 +61,24 @@ def postgres():
 
 
 @pytest.fixture
-def dsn(postgres):
+def empty_dsn(postgres):
     name = "test_" + uuid4().hex
     with psycopg.connect(postgres, autocommit=True) as db:
         db.execute(
             psycopg.sql.SQL("CREATE DATABASE {}").format(psycopg.sql.Identifier(name))
         )
     return make_conninfo(postgres, dbname=name)
+
+
+@pytest.fixture
+def migration(empty_dsn, tmp_path, monkeypatch):
+    monkeypatch.setenv("LUMINE_DB", str(tmp_path / "agent.db"))
+    config = Config("alembic.ini")
+    config.attributes["dsn"] = empty_dsn
+    return config
+
+
+@pytest.fixture
+def dsn(empty_dsn, migration):
+    command.upgrade(migration, "head")
+    return empty_dsn

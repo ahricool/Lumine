@@ -50,12 +50,8 @@ raise SystemExit(Agent().config_error)
 '
 "${compose[@]}" pull postgres
 "${compose[@]}" up -d --no-build --pull never --wait postgres
-# Check actual database authentication before replacing the running application.
-"${compose[@]}" run --rm --no-deps --pull never -T lumine .venv/bin/python -c '
-import psycopg
-with psycopg.connect(connect_timeout=4) as db:
-    db.execute("SELECT 1")
-'
+# A failed migration must leave the running application in place.
+"${compose[@]}" run --rm --no-deps --pull never -T lumine .venv/bin/alembic upgrade head
 "${compose[@]}" up -d --no-deps --no-build --pull never --force-recreate --wait lumine
 echo "已部署 $LUMINE_IMAGE"
 "${compose[@]}" port lumine 8000

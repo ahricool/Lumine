@@ -31,7 +31,7 @@ services:
       - ./.env:/app/.env:ro
       - agent:/app/data:ro
     healthcheck:
-      test: ["CMD", ".venv/bin/python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/tasks',timeout=3)"]
+      test: ["CMD", ".venv/bin/python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/health',timeout=3)"]
       interval: 15s
       timeout: 5s
       start_period: 5s

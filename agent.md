@@ -4,9 +4,9 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 
 ## 开发约定
 
-- 先读 README 和现有实现，每轮选择一个有失败样例和验收条件的小改进。保持 Python 3.13 + uv + FastAPI、Vue 3 + TypeScript + Vite、Docker Compose 可运行。
+- README.md 只保留项目标题。将长期有效的开发约定、架构决策和验证记录维护在 agent.md，AGENTS.md 是指向本文件的链接。先读现有实现，每轮选择一个有失败样例和验收条件的小改进。保持 Python 3.13 + uv + FastAPI、Vue 3 + TypeScript + Vite、Docker Compose 可运行。
 - 通用核心不绑定业务领域。任务内容由用户提供。将模型调用、评估、搜索、持久化、界面分开，新增工具走显式授权的适配器。
-- 先复现，再修改。运行 uv run pytest 和 uv run ruff check src tests，前端在 web 下运行 pnpm build。交互优先通过 Playwright MCP 验证。记录实际结果、局限与下一步。
+- 先复现，再修改。运行 uv run pytest 和 uv run ruff check src tests migrations，前端在 web 下运行 pnpm build。交互优先通过 Playwright MCP 验证。记录实际结果、局限与下一步。
 - 不把测试替身当作在线 Agent。没有模型时明确报告，不能伪造输出、分数或历史。凭据仅放在服务端，模型输出是数据，不执行其中的命令。
 
 ## 每轮 Agent 工作
@@ -16,6 +16,38 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 3. 用已完成的探索树离线比较不同搜索策略。只能沿父子顺序读取已观测结果。回放不调用模型，不产生外部副作用。
 4. 现行策略参与同池比较，平分保留。把选出的策略和最佳答案传入下一轮。达到预算或收到暂停信号后停止。异常可见，可从最后一个已评估节点恢复。
 5. 不混用不同任务、模型或评估版本的历史。不降低标准或删掉失败记录来制造提升。
+
+## 配置与部署
+
+- 首次使用执行 `cp -n .env.example .env` 和 `chmod 600 .env`，用 `openssl rand -hex 32` 生成 `POSTGRES_PASSWORD`。初始化后修改密码需同步更新数据库角色和配置。凭据、用户任务和模型输出不得写进本文件或提交到 Git。
+- `LUMINE_PROVIDER=api` 使用外部 Chat Completions 服务，填写 `LUMINE_API_KEY`。服务需支持 JSON Schema 结构化输出。切换同名模型版本时更新 `LUMINE_MODEL_REVISION`，历史签名不匹配的任务仅可查看。
+- `LUMINE_PROVIDER=codex` 通过 `host.docker.internal:22` 调用宿主机已登录的 Codex，使用 `.env` 中的 `LLM_CLI_SSH_USERNAME` 和 `LLM_CLI_SSH_PASSWORD`。宿主机需开启 SSH，安装 python3 并确认 `LLM_CLI_CODEX_PATH`。部署脚本读取本机 SSH 主机公钥，直接使用 Compose 或远程主机时需配置 `LUMINE_SSH_HOST_KEY`。两种模型方式不自动切换。
+- 应用只读挂载 `.env`。默认单进程、单用户，在 http://127.0.0.1:8310 访问。写请求需 `X-Lumine: agent`，应用没有用户认证，请勿对公网开放。关闭浏览器不会停止任务。
+- [GitHub Actions](.github/workflows/docker-image.yml) 在 PR 上构建并验证镜像，仅在 main 推送或手动运行时发布多架构镜像。部署前暂停任务，确认目标提交已发布，在干净的 main 执行 `bash deploy.sh`。脚本快进后拉取完整提交对应的镜像，核验 OCI revision，以固定摘要检查配置、等待数据库就绪、执行迁移，成功后才替换应用。私有镜像需要先登录 GHCR。
+
+## PostgreSQL 与 Alembic
+
+- Docker Compose 使用 `postgres:19-alpine`，仅在内部网络开放。数据库和用户均为 `lumine`，数据卷 `pgdata` 挂载在 `/var/lib/postgresql`。用 `docker compose down` 停止服务并保留数据卷。
+- 升级旧版前先暂停任务并备份 `agent` 卷，沿用原 Compose 项目名。迁移 `0001_tasks` 从只读挂载的 `/app/data/agent.db` 按原顺序导入任务。建表、导入和版本更新在同一事务中执行。导入失败时修复源数据后重试。后续启动不会重复导入。非空任务表禁止降级删除。
+- 变更表结构先运行 `uv run alembic revision -m "说明"`，在 `migrations/versions/` 编写升级、降级和测试。迁移读取标准 `PGHOST`、`PGPORT`、`PGDATABASE`、`PGUSER`、`PGPASSWORD`。本地开发请连接独立数据库，首次迁移前检查 `LUMINE_DB` 指向的旧文件，默认路径为 `data/agent.db`。
+- 容器启动时执行 `alembic upgrade head`。应用只检查版本并读写任务，健康检查 `/api/health` 查询任务表。Alembic 管理数据库结构，PostgreSQL 保存任务历史。
+- 开发环境运行 `uv sync --frozen`、`uv run alembic upgrade head`、`uv run --env-file .env uvicorn --app-dir src lumine.api:app --reload --port 8310`。前端在 web 目录执行 `pnpm install --frozen-lockfile` 和 `pnpm dev`。测试通过 Docker 启动临时 PostgreSQL，每个测试库独立，结束后移除临时容器。
+
+## 与 DREAM-RSI 的对应关系
+
+参考[论文公式 1](https://arxiv.org/pdf/2609.14858)、[项目说明](https://www.dream-rsi.com/)及 [Google Research 实现](https://github.com/google-research/dream-rsi/tree/8ec35bd2538220517ce1bfca4282db21b8c518db)。uv 锁定上游 Apache-2.0 包。搜索循环与任务管理位于 src/lumine。
+
+1. **探索**　runner.py 按策略分批调用模型。三个分支分别尝试直接求解、替代思路、反思改进，每条最多三层，每轮共 3 至 9 次尝试。分支首个节点可参考历史最佳答案，后续节点获得同一分支的父答案和反馈。一次可连续执行 1 至 10 轮。
+2. **固定评估**　model.py 用独立的模型请求按标准给出 0 至 100 分和反馈。可选的必含词按大小写精确匹配，字符上限按去掉首尾空白后的 Unicode 码点计数。违反规则或输出截断时综合分为零，保留记录但不参与最佳答案选择。整轮无合格答案时沿用历史最佳，没有历史最佳则从任务目标重新探索。模型、规则和任务在循环内保持不变。历史最佳答案仅在严格提升时替换。
+3. **冻结探索树**　engine.py 把实际执行的尝试转换为上游 RawTrace 和 TraceStore。回放使用官方 TraceEnv 的合法动作与 probe_batch，先访问父节点，再揭示子节点，无法访问未探索的结果。
+4. **离线学习**　模型读取本轮观测、已有版本的回放得分和预算曲线，连续提出两版策略。策略限制为搜索模式、起始分支和并行宽度。均衡模式优先浅层，纵深模式优先继续已有分支，高分模式优先最近得分高的分支，未打开分支初始优先值取 70。在线与离线共用 choose。
+5. **评分与更新**　每个策略在全部同任务历史树上按 0、0.25、0.5、0.75、1 五档偏好回放。首版将偏好线性映射到 1 至本树节点总数的预算。调用上游 _pareto_summary 计算归一化质量与成本曲线面积，扣除串行开销。默认惩罚系数 0.05，全零树不计入均值。回放无需调用模型。选取同池最高分策略，平分保留较早的版本。不同轮的历史池不同，趋势可能下降。
+
+首版以文本任务和受约束的策略改写实现论文主循环。尚未接入通用工具执行、工作树修改、任意 Python 策略重写和论文的专用科学基准。模型生成的代码按文本展示。每轮最多发起 2 × 节点数 + 2 个模型请求，重试另计。API 模式每次生成最多 512 tokens，评估和策略改写每次最多 220 tokens。Codex 模式遵循 CLI 的输出限制。
+
+## 验证记录
+
+- 2026-12-19 在隔离的 PostgreSQL 19 上验证了首个 Alembic 迁移。两个并发的 `upgrade head` 只导入一次只读 SQLite 样本。损坏记录触发事务回滚，修复后可以重新导入。任务排队或暂停时写入失败会明确报错，数据库恢复后可以重试。本次使用测试数据，未迁移生产库或调用在线模型。
 
 ## 后续方向
 

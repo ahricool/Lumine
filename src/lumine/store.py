@@ -1,42 +1,27 @@
 """PostgreSQL checkpoints for the single-process task runner."""
 
-import json
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 
 import psycopg
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from psycopg.types.json import Json
 
 
 class Store:
-    def __init__(self, dsn: str = "", legacy: Path | None = None):
+    def __init__(self, dsn: str = ""):
         self.dsn = dsn
-        with self.connect() as db:
-            # Creation and the one-time import commit together. Never replay old
-            # SQLite snapshots over newer PostgreSQL checkpoints on restart.
-            if db.execute("SELECT to_regclass('tasks')").fetchone()[0] is None:
-                db.execute(
-                    """CREATE TABLE tasks (
-                        seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                        id text UNIQUE NOT NULL,
-                        body json NOT NULL
-                    )"""
-                )
-                if legacy and legacy.is_file():
-                    uri = legacy.resolve().as_uri() + "?mode=ro"
-                    with closing(sqlite3.connect(uri, uri=True)) as source:
-                        for key, body in source.execute(
-                            "SELECT id, body FROM tasks ORDER BY rowid"
-                        ):
-                            if json.loads(body)["id"] != key:
-                                raise ValueError(
-                                    "旧数据库中的任务 ID 不匹配，导入已中止。"
-                                )
-                            db.execute(
-                                "INSERT INTO tasks (id, body) VALUES (%s, %s)",
-                                (key, body),
-                            )
+        config = Config(Path(__file__).resolve().parents[2] / "alembic.ini")
+        head = ScriptDirectory.from_config(config).get_current_head()
+        try:
+            with self.connect() as db:
+                versions = db.execute(
+                    "SELECT version_num FROM alembic_version"
+                ).fetchall()
+        except psycopg.errors.UndefinedTable:
+            versions = []
+        if versions != [(head,)]:
+            raise RuntimeError("数据库版本不匹配，请先运行 alembic upgrade head。")
 
     def connect(self):
         return psycopg.connect(self.dsn, connect_timeout=4)
