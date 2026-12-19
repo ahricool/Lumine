@@ -48,6 +48,10 @@ export LUMINE_IMAGE="$pinned"
 from lumine.model import Agent
 raise SystemExit(Agent().config_error)
 '
-"${compose[@]}" up -d --no-build --pull never --force-recreate --wait lumine
+"${compose[@]}" pull postgres
+"${compose[@]}" up -d --no-build --pull never --wait postgres
+# A failed migration must leave the running application in place.
+"${compose[@]}" run --rm --no-deps --pull never -T lumine .venv/bin/alembic upgrade head
+"${compose[@]}" up -d --no-deps --no-build --pull never --force-recreate --wait lumine
 echo "已部署 $LUMINE_IMAGE"
 "${compose[@]}" port lumine 8000

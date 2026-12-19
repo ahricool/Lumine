@@ -2,6 +2,12 @@
 !src
 !src/lumine
 !src/lumine/*.py
+!alembic.ini
+!migrations
+!migrations/*.py
+!migrations/*.mako
+!migrations/versions
+!migrations/versions/*.py
 !pyproject.toml
 !uv.lock
 !web

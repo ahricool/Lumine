@@ -1,8 +1,8 @@
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
+import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -29,11 +29,11 @@ class Run(BaseModel):
     rounds: int = Field(default=1, ge=1, le=10)
 
 
-def create_app(path: Path, agent: Agent | None = None):
+def create_app(dsn: str = "", agent: Agent | None = None):
     @asynccontextmanager
     async def lifespan(app):
         nonlocal runner
-        runner = Runner(Store(path), agent or Agent())
+        runner = Runner(Store(dsn), agent or Agent())
         try:
             yield
         finally:
@@ -57,6 +57,16 @@ def create_app(path: Path, agent: Agent | None = None):
     def require_model():
         if runner.agent.config_error:
             raise HTTPException(503, runner.agent.config_error)
+
+    @app.exception_handler(psycopg.Error)
+    async def database_error(request: Request, exc: psycopg.Error):
+        return JSONResponse({"detail": "数据库暂不可用，请稍后重试。"}, status_code=503)
+
+    @app.get("/api/health")
+    def health():
+        with runner.store.connect() as db:
+            db.execute("SELECT seq, id, body FROM tasks LIMIT 0")
+        return {"status": "ok"}
 
     @app.get("/api/tasks")
     async def tasks():
@@ -103,4 +113,4 @@ def create_app(path: Path, agent: Agent | None = None):
     return app
 
 
-app = create_app(Path(os.getenv("LUMINE_DB", "data/agent.db")))
+app = create_app()
