@@ -80,6 +80,9 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 
 - 2026-12-19 主题沿用 FA 浅色模式的品牌粉 `rgb(186, 33, 84)`，在 `web/src/style.css` 的 `--brand-rgb` 统一设置。Playwright 在本地构建上使用模拟账号与任务，验证登录页和个人资料的焦点、导航、主按钮、探索树最佳路径及评分曲线。1366 和 390 像素宽度下控制台的强调色与 FA 一致，成功和零分标记保留原色。未调用模型或变更线上数据。
 
+- 2026-12-19 全局字体改用与 cool 的 LXWG 选项相同的 [LXGW WenKai Mono Regular v1.530](https://github.com/lxgw/LxgwWenKai/releases/tag/v1.530)。沿用 cool 的 WOFF2 分片方案，登录用字放入基础分片，其余界面用字和高频汉字集中在常用分片。Vite 为文件名添加内容哈希，浏览器按 `unicode-range` 加载。保留 [OFL 许可](web/public/fonts/lxgw-wenkai-mono-OFL.txt)。普通构建使用已提交的分片。需更新时，在仓库根目录运行 `uv run web/scripts/build_webfonts.py /path/to/LXGWWenKaiMono-Regular.ttf /path/to/unicode.json`，第二个文件来自 `@fontsource/noto-sans-sc@5.3.0`。
+- 72 项测试、Ruff、前端和 Docker 构建通过。镜像含许可与 90 个分片，构建产物保留原字体的 46,946 个码点及 24 条变体映射。Playwright 在 1366 和 390 像素宽度下模拟账号与任务，登录页字体为 111,116 字节，示例控制台为 266,200 字节，输入 U+30EDE 后仅追加一个分片。阻断字体请求后可用系统字体进入密码步骤。实际流量随内容和缓存变化。
+
 ## 后续方向
 
 先稳定可观测的通用任务循环，再扩展策略表达能力、可插拔的确定性评估器和隔离工具执行。持续限制调用预算、文件权限与网络边界。

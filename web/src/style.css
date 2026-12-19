@@ -1,5 +1,5 @@
 :root {
-  font-family: 'Inter Variable', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-family: 'LXGW WenKai Mono', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   color: #1b2137;
   background: #f6f7fb;
   font-size: 14px;
@@ -11,7 +11,7 @@
   --brand-hover: color-mix(in srgb, var(--brand) 95%, black);
   accent-color: var(--brand);
   --line: #e5e8f1;
-  font-synthesis: none;
+  font-synthesis: weight;
   -webkit-font-smoothing: antialiased;
 }
 ::selection {
