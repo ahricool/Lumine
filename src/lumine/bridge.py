@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 from .resources import scrub
 from .runtime import receipt
 from .signals import notify
+from .transport import DeliveryUnknown
 
 router = APIRouter()
 
@@ -83,7 +84,7 @@ class WorkerChannel:
                 "SELECT response FROM worker_requests WHERE id=%s", (key,)
             ).fetchone()
             if not row:
-                raise ValueError("Worker 已断线，结果未知")
+                raise DeliveryUnknown("Worker 已断线，结果未知")
             return row["response"]
 
     def cancel(self, key):
@@ -117,7 +118,7 @@ class WorkerChannel:
                             receipt.get().cancelled = True
                             raise ValueError("Worker 已确认终止")
                         if result.get("unknown"):
-                            raise ValueError("Worker 结果未知")
+                            raise DeliveryUnknown("Worker 结果未知")
                         if result.get("error"):
                             raise ValueError("Worker 执行失败，请检查本地 CLI")
                         return result["output"]
@@ -135,7 +136,7 @@ class WorkerChannel:
                         receipt.get().cancelled = bool(result.get("cancelled"))
             raise
         except TimeoutError:
-            raise ValueError("Worker 请求超时") from None
+            raise DeliveryUnknown("Worker 请求超时") from None
         finally:
             await asyncio.to_thread(self.receive, key, True)
 

@@ -144,3 +144,110 @@ def test_cannot_abandon_or_confirm_unexpired_run(dsn):
     assert runner.store.get(key)["abandoned"]
     with pytest.raises(ValueError):
         runner.queue.enqueue(key, 1, 1, "retry")
+
+
+def test_gateway_timeout_is_not_proof_of_remote_failure(dsn, monkeypatch):
+    import secrets
+
+    import httpx
+    from test_upgrade_calls import online
+
+    from lumine.model import Agent
+
+    runner = Runner(
+        Store(dsn), Agent(api=("http://127.0.0.1/v1", "model", secrets.token_hex(16)))
+    )
+    online(runner.store)
+
+    async def timeout(self, url, **kwargs):
+        return httpx.Response(504, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", timeout)
+    key = runner.create(dict(PARAMS, strategy="load", mode="direct"), uid=1)["id"]
+    runner.queue.enqueue(key, 1, 1)
+    asyncio.run(runner.execute(runner.queue.claim()))
+    task = runner.store.get(key)
+    assert task["state"] == "waiting" and task["unresolved"]
+    with pytest.raises(ValueError):
+        runner.queue.enqueue(key, 1, 1, "retry")
+
+
+def test_idle_pool_member_still_limits_the_account(dsn):
+    from psycopg.types.json import Jsonb
+
+    from lumine.calls import reserve
+    from lumine.resources import Host
+
+    runner = Runner(Store(dsn), Fake())
+    cfg = Host(
+        name="peer",
+        reference="PEER",
+        runtime="api",
+        transport="http",
+        pool="group",
+        pool_capacity=1,
+    )
+    with runner.store.connect() as db:
+        db.execute("insert into hosts(config) values(%s)", (Jsonb(cfg.model_dump()),))
+        db.execute(
+            """update hosts set config=config||'{"pool":"group","pool_capacity":4}' where id=1"""
+        )
+    key = runner.create(PARAMS, uid=1)["id"]
+    runner.queue.enqueue(key, 1, 1)
+    assignment = runner.queue.claim()
+    runner.queue.begin(assignment.row)
+    with runner.queue.fenced(assignment.row) as (db, row):
+        assert reserve(db, row, "propose", runner.agent)
+        assert reserve(db, row, "propose", runner.agent) is None
+
+
+@pytest.mark.parametrize(
+    "action,target", [("pause", "paused"), ("cancel", "cancelled")]
+)
+def test_stop_while_unknown_call_holds_last_permit(dsn, action, target):
+    from lumine.calls import mark_sent, reserve
+
+    runner = Runner(Store(dsn), Fake())
+    queue = runner.queue
+    with runner.store.connect() as db:
+        db.execute("""update hosts set config=config||'{"call_capacity":1}'""")
+
+    def start():
+        key = runner.create(PARAMS, uid=1)["id"]
+        queue.enqueue(key, 1, 1)
+        return key, queue.claim()
+
+    key, original = start()
+    assert queue.begin(original.row)
+    with queue.fenced(original.row) as (db, row):
+        usage = reserve(db, row, "propose", runner.agent)
+        mark_sent(db, row, usage)
+    expire(runner)
+    assert runner.store.get(key)["unresolved"] == [usage]
+
+    async def attempt():
+        other, lease = start()
+        job = asyncio.create_task(runner.execute(lease))
+        async with asyncio.timeout(5):
+            while True:
+                with runner.store.connect() as db:
+                    if db.execute(
+                        "select 1 from run_events where task_id=%s and kind='capacity'",
+                        (other,),
+                    ).fetchone():
+                        break
+                await asyncio.sleep(0.05)
+            queue.control(other, 1, action)
+            await job
+        assert runner.store.get(other)["state"] == target
+        with runner.store.connect() as db:
+            assert db.execute("select state,stopped from usage_records").fetchall() == [
+                ("unknown", False)
+            ]
+        queue.enqueue(key, 1, 1, "abandon", original.row["id"], [usage])
+        with runner.store.connect() as db:
+            assert db.execute("select state,stopped from usage_records").fetchall() == [
+                ("abandoned", True)
+            ]
+
+    asyncio.run(attempt())

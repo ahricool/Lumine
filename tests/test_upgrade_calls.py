@@ -198,3 +198,70 @@ def test_legacy_actual_peak_across_runners(dsn, monkeypatch):
         assert db.execute(
             "SELECT count(*),sum(calls) FROM task_runs WHERE state='completed'"
         ).fetchone() == (5, 12)
+
+
+@pytest.mark.parametrize("state", ["cancelled", "queued"])
+def test_0003_pending_delivery_is_not_redispatched(empty_dsn, migration, state):
+    from psycopg.types.json import Jsonb
+
+    from lumine.resources import defaults
+
+    command.upgrade(migration, "0003_platform")
+    agent = Fake()
+    old = legacy(agent, agent.name)
+    h, a = defaults(agent)
+    for k in ("call_capacity", "pool_capacity", "pool"):
+        h.pop(k)
+    h["capacity"] = 5
+    h["tags"] = ["old"]
+    req = dict.fromkeys(
+        (
+            "strategy",
+            "tags",
+            "host_id",
+            "agent_id",
+            "workspace_id",
+            "runtime",
+            "seconds",
+            "call_limit",
+            "model_filter",
+            "mode",
+        )
+    )
+    req["agent_id"] = 1
+    snap = {"host": h, "agent": a, "calls": 5, "seconds": 300}
+    with psycopg.connect(empty_dsn) as db:
+        db.execute(
+            "INSERT INTO tasks(id,owner_id,body) VALUES('old',1,%s)", (Json(old),)
+        )
+        db.execute("INSERT INTO hosts(config) VALUES (%s)", (Jsonb(h),))
+        db.execute("INSERT INTO agents(host_id,config) VALUES (1,%s)", (Jsonb(a),))
+        db.execute("UPDATE scheduler_settings SET default_agent=1")
+        db.execute(
+            """INSERT INTO task_runs(task_id,owner_id,state,requirements,priority,host_id,agent_id,snapshot,inflight,calls,epoch,ended_at)
+           VALUES('old',1,%s,%s,0,1,1,%s,1,2,3,CASE WHEN %s THEN now() END)""",
+            (state, Jsonb(req), Jsonb(snap), state == "cancelled"),
+        )
+        db.execute(
+            "INSERT INTO run_allocations(run_id,epoch,host_id,agent_id,snapshot) VALUES(1,3,1,1,%s)",
+            (Jsonb(snap),),
+        )
+        db.execute(
+            "INSERT INTO usage_records(run_id,operation,model,ended_at,tokens) VALUES(1,'evaluate','old',now(),32),(1,'propose',NULL,NULL,NULL)"
+        )
+    command.upgrade(migration, "head")
+    store = Store(empty_dsn)
+    runner = Runner(store, agent)
+    assert store.get("old")["unresolved"] == [2]
+    assert not runner.queue.claim()
+    assert store.get("old")["state"] in ("waiting", "cancelled")
+    with pytest.raises(ValueError):
+        runner.queue.enqueue("old", 1, 1, "retry")
+    with store.connect() as db:
+        assert db.execute("SELECT config FROM hosts").fetchone() == (h,)
+        assert db.execute("SELECT config FROM agents").fetchone() == (a,)
+        assert db.execute("SELECT epoch,snapshot FROM run_allocations").fetchone() == (
+            3,
+            snap,
+        )
+        assert db.execute("SELECT sum(tokens) FROM usage_records").fetchone() == (32,)

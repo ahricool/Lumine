@@ -8,7 +8,7 @@ from pathlib import Path
 
 import asyncssh
 
-from .transport import SSHTransport
+from .transport import DeliveryUnknown, SSHTransport
 
 COMMAND = "exec python3 -I -c " + shlex.quote(
     Path(__file__).with_name("codex_host.py").read_text()
@@ -77,11 +77,17 @@ class CodexSSH(SSHTransport):
         except asyncssh.PermissionDenied:
             raise ValueError("SSH 登录失败，请检查用户名和密码。") from None
         except (asyncssh.Error, OSError, ValueError):
-            raise ValueError("SSH 连接失败或请求超时，请检查宿主机远程登录。") from None
-        if result.exit_status is None or result.exit_status < 0:
-            raise ValueError("SSH 会话中断，执行结果未知。")
+            raise DeliveryUnknown(
+                "SSH 连接失败或请求超时，请检查宿主机远程登录。"
+            ) from None
+        if (
+            result.exit_status is None
+            or result.exit_status < 0
+            or result.exit_status in (125, 130)
+        ):
+            raise DeliveryUnknown("SSH 会话中断，执行结果未知。")
         if result.exit_status == 124:
-            raise ValueError("Codex 请求超时。")
+            raise DeliveryUnknown("Codex 请求超时。")
         if result.exit_status == 65:
             raise ValueError("无法确认宿主机 Codex 使用的模型，请检查 CLI 版本。")
         if result.exit_status != 0:
@@ -93,7 +99,7 @@ class CodexSSH(SSHTransport):
         except ValueError:
             response = None
         if not isinstance(response, list) or len(response) != 3:
-            raise ValueError("Codex 返回格式异常。")
+            raise DeliveryUnknown("Codex 返回格式异常。")
         model, provider, answer = response
         if not all(isinstance(v, str) and v.strip() for v in (model, provider)):
             raise ValueError("无法确认宿主机 Codex 使用的模型。")

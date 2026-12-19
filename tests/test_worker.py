@@ -147,10 +147,25 @@ def test_crash_preserves_queue_checkpoint_and_cursor(dsn):
             assert c.post(first + "/run", json={}).status_code == 409
             assert c.post(first + "/confirm", json={}).status_code == 409
             pending = c.get(first).json()
-            assert c.post(
-                first + "/confirm",
-                json={"expected": pending["run_id"], "call_ids": pending["unresolved"]},
-            ).is_success
+            from concurrent.futures import ThreadPoolExecutor
+
+            def confirm(_):
+                with httpx.Client(
+                    base_url=c.base_url,
+                    cookies=c.cookies,
+                    headers={"X-Lumine": "agent"},
+                    trust_env=False,
+                ) as browser:
+                    return browser.post(
+                        first + "/confirm",
+                        json={
+                            "expected": pending["run_id"],
+                            "call_ids": pending["unresolved"],
+                        },
+                    ).status_code
+
+            with ThreadPoolExecutor(2) as pool:
+                assert sorted(pool.map(confirm, range(2))) == [202, 409]
             for _ in range(150):
                 if c.get(first).json()["state"] == "completed":
                     break
@@ -250,6 +265,39 @@ def test_superseded_worker_cannot_refresh_or_reply(dsn, monkeypatch):
         )
         assert db.execute("select health->>'version' from hosts").fetchone() == ("new",)
     assert old.outgoing() is None
+    with store.connect() as db:
+        db.execute("insert into tasks(id,owner_id,body) values('link',1,'{}')")
+        db.execute(
+            """insert into task_runs(task_id,owner_id,state,requirements,priority,host_id,epoch,expires,worker)
+            values('link',1,'running','{}',0,%s,2,now()+interval '1 minute','replica')""",
+            (host,),
+        )
+        db.execute(
+            "insert into usage_records(run_id,operation,state) values(1,'direct','sent')"
+        )
+        db.execute(
+            "insert into worker_requests(session,run_id,epoch,call_id,sent) values(%s,1,2,1,true)",
+            (new.session,),
+        )
+    reply = {
+        "type": "result",
+        "id": 1,
+        "epoch": 2,
+        "run_id": 1,
+        "call_id": 1,
+        "output": ["model", "provider", "text"],
+    }
+    old.accept(reply)
+    for field in ("epoch", "run_id", "call_id", "id"):
+        new.accept({**reply, field: 99})
+    with store.connect() as db:
+        assert db.execute("select response from worker_requests").fetchone() == (None,)
+    new.accept(reply)
+    new.accept({**reply, "type": "failed"})
+    with store.connect() as db:
+        assert db.execute("select response from worker_requests").fetchone() == (
+            {"output": reply["output"]},
+        )
 
 
 def test_http_permits_across_processes_and_credential_aliases(dsn):
@@ -333,3 +381,48 @@ def test_http_permits_across_processes_and_credential_aliases(dsn):
                         dict(h["config"], pool="ACCOUNT", pool_capacity=1),
                     )
             assert batch([1, ids[1], 1, ids[1]]) == 1
+
+
+def test_worker_does_not_claim_failed_on_wrapper_crash(monkeypatch, tmp_path):
+    import asyncio
+    import json
+
+    from lumine import worker
+
+    monkeypatch.setattr(worker, "ROOT", tmp_path)
+    (tmp_path / "codex_host.py").write_text(
+        "import os, signal, sys\nsys.stdin.readline()\nos.kill(os.getpid(),signal.SIGKILL)"
+    )
+    (tmp_path / "probe.py").write_text(
+        "import sys, time\nsys.stdin.readline()\ntime.sleep(.3)\nprint('{}')"
+    )
+    messages = []
+
+    class Socket:
+        async def send(self, raw):
+            messages.append(json.loads(raw))
+
+        async def ping(self):
+            return asyncio.sleep(0, result=0.001)
+
+        async def __aiter__(self):
+            yield json.dumps(
+                {
+                    "type": "call",
+                    "id": 1,
+                    "run_id": 2,
+                    "epoch": 3,
+                    "call_id": 4,
+                    "payload": {"prompt": "test", "schema": None},
+                }
+            )
+            for _ in range(100):
+                if any(m["type"] not in ("health", "started") for m in messages):
+                    return
+                await asyncio.sleep(0.02)
+
+    asyncio.run(worker.serve(Socket(), "codex", []))
+    assert [m["type"] for m in messages if m["type"] != "health"] == [
+        "started",
+        "unknown",
+    ]

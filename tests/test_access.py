@@ -117,3 +117,32 @@ def test_default_resource_bypass(dsn):
         db.execute("""update agents set config=config||'{"shared":false}'""")
     with pytest.raises(PermissionError):
         runner.create(PARAMS, uid=2)
+
+
+def test_blocked_pages_do_not_starve_the_other_account(dsn):
+    from psycopg.types.json import Jsonb
+
+    from lumine.runner import Runner
+    from lumine.store import Store
+
+    runner = Runner(Store(dsn), Fake())
+    with runner.store.connect() as db:
+        db.execute(
+            "insert into users(email,username,role) values('other@local','other','user')"
+        )
+        db.execute("update users set quota=0 where id=1")
+    head = runner.create(PARAMS, uid=1)
+    runner.queue.enqueue(head["id"], 1, 1)
+    with runner.store.connect() as db:
+        req = db.execute("select requirements from task_runs").fetchone()[0]
+        db.execute(
+            """insert into tasks(id,owner_id,body) select i::text,1,'{}' from generate_series(1,99) i"""
+        )
+        db.execute(
+            """insert into task_runs(task_id,owner_id,priority,requirements,state)
+        select id,1,0,%s,'queued' from tasks where id<>%s""",
+            (Jsonb(req), head["id"]),
+        )
+    tail = runner.create(PARAMS, uid=2)
+    runner.queue.enqueue(tail["id"], 2, 1)
+    assert runner.queue.claim().row["task_id"] == tail["id"]

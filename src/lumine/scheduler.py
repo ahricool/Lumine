@@ -80,6 +80,7 @@ class Scheduler:
         self.store = runner.store
         self.worker = uuid4().hex
         self.maintenance_at = 0
+        self.more = False
         self.retention = max(0, int(os.getenv("LUMINE_EVENT_RETENTION_DAYS") or 0))
 
     def enqueue(self, key, uid, rounds, action="run", expected=None, call_ids=None):
@@ -339,6 +340,7 @@ class Scheduler:
         )
 
     def claim(self):
+        self.more = False
         with self.store.session() as db:
             if not db.execute("SELECT pg_try_advisory_xact_lock(70701) ok").fetchone()[
                 "ok"
@@ -368,12 +370,13 @@ class Scheduler:
             pending = db.execute("""WITH candidates AS MATERIALIZED (
                 SELECT candidate.id,u.role,u.enabled,u.quota,u.dispatched,candidate.priority
                 FROM users u CROSS JOIN LATERAL (
-                    SELECT id,priority FROM task_runs
+                    SELECT id,priority,row_number() OVER (ORDER BY priority DESC,id) pos FROM task_runs
                     WHERE owner_id=u.id AND state='queued' AND next_check<=now()
                     ORDER BY priority DESC,id LIMIT 32
-                ) candidate ORDER BY u.dispatched NULLS FIRST,candidate.priority DESC,candidate.id LIMIT 32
+                ) candidate ORDER BY candidate.pos,u.dispatched NULLS FIRST,candidate.priority DESC,candidate.id LIMIT 32
             )
             SELECT r.*,c.role,c.enabled,c.quota,t.binding,
+                EXISTS(SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown') unresolved,
                 (SELECT count(*) FROM task_runs b WHERE b.owner_id=r.owner_id AND worker IS NOT NULL) used
                 FROM candidates c JOIN task_runs r ON r.id=c.id JOIN tasks t ON t.id=r.task_id
                 WHERE r.state='queued' ORDER BY c.dispatched NULLS FIRST,c.priority DESC,r.id
@@ -382,6 +385,15 @@ class Scheduler:
                 return
             hosts, agents = resources(db) if busy < settings["capacity"] else ({}, [])
             for row in pending:
+                # Older queues may already contain an attempt with unverified delivery.
+                if (row["unresolved"] or row["inflight"]) and reconcile(db, row):
+                    release(
+                        db,
+                        row,
+                        "waiting",
+                        "旧运行有未确认的外部调用，请先核对结果与费用",
+                    )
+                    continue
                 if (
                     row["deadline"]
                     and db.execute(
@@ -487,6 +499,7 @@ class Scheduler:
                     runtime.client.ssh.store = self.store
                     runtime.client.ssh.lease = row
                 return Assignment(row, task, runtime, float(row["remaining_time"]))
+            self.more = len(pending) == 32 and busy < settings["capacity"]
 
     @contextmanager
     def fenced(self, lease):

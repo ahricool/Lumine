@@ -20,6 +20,10 @@ PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
 
+class UnknownExit(Exception):
+    """A crash or timeout cannot attest to a remote model outcome."""
+
+
 class Cancelled(Exception):
     """The wrapper confirmed that the CLI process was reaped."""
 
@@ -48,6 +52,8 @@ async def invoke(name, request, stop=None):
         data = await proc.stdout.read()
         if await proc.wait() == 130 and stop and stop.is_set():
             raise Cancelled
+        if proc.returncode < 0 or proc.returncode in (124, 125, 130):
+            raise UnknownExit
         if proc.returncode:
             raise ValueError
         return json.loads(data)
@@ -87,6 +93,8 @@ async def serve(ws, path, dirs):
                 raise Cancelled
             output = await invoke("codex_host.py", request, stop)
             result = {"type": "result", "output": output}
+        except (UnknownExit, json.JSONDecodeError):
+            result = {"type": "unknown"}
         except Cancelled:
             result = {"type": "cancelled"}
         except (OSError, ValueError, TypeError, KeyError):

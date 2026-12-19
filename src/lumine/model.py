@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError
 
 from .engine import DIRECTIONS, Policy
+from .transport import DeliveryUnknown
 
 
 class Review(BaseModel):
@@ -95,12 +96,9 @@ class Agent:
                     f"只处理以下文本，不使用任何工具。{system}\n\n{prompt}",
                     output_schema(schema) if schema else None,
                 )
+            except DeliveryUnknown as exc:
+                raise Uncertain(str(exc)) from None
             except ValueError as exc:
-                if any(
-                    x in str(exc)
-                    for x in ("连接失败", "请求超时", "断线", "Worker 未", "结果未知")
-                ):
-                    raise Uncertain(str(exc)) from None
                 raise ModelError(str(exc)) from None
             if self.ssh.model and self.ssh.model != model:
                 raise ModelError("Codex 返回模型与指定值不一致")
@@ -154,6 +152,9 @@ class Agent:
                     raise ModelError("模型未返回完整内容。请缩小任务范围或更换模型。")
                 return scrub(output)
         except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status == 408 or status >= 500:
+                raise Uncertain(f"模型网关返回 HTTP {status}，执行结果未知。") from None
             raise ModelError(
                 f"模型请求失败（HTTP {exc.response.status_code}），请检查模型配置和上下文长度。"
             ) from None

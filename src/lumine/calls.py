@@ -32,6 +32,51 @@ def identity(client, cfg):
     return digest(["resource", cfg["reference"]])
 
 
+def configured_identity(cfg):
+    ref = cfg["reference"]
+    prefix = "LUMINE_RESOURCE_" + ref + "_"
+    if cfg["runtime"] == "api":
+        key = os.getenv("LUMINE_API_KEY" if ref == "ENV" else prefix + "API_KEY")
+        if key:
+            return digest(["api", key])
+    if cfg["transport"] == "ssh":
+        host_key = os.getenv(
+            "LUMINE_SSH_HOST_KEY" if ref == "ENV" else prefix + "HOST_KEY", ""
+        )
+        username = os.getenv(
+            "LLM_CLI_SSH_USERNAME" if ref == "ENV" else prefix + "USERNAME", ""
+        )
+        if host_key and username:
+            return digest(["ssh", host_key.strip(), username])
+    return digest(["resource", ref])
+
+
+def pool_limits(configs):
+    # The strictest member still counts when idle. A shared key cannot be
+    # used to bypass an account cap by registering a second reference.
+    limits = {}
+    for cfg in configs:
+        if cfg["archived"]:
+            continue
+        limit = capacities(cfg)[1]
+        for key in (
+            ("pool", cfg.get("pool")),
+            ("credential", configured_identity(cfg)),
+        ):
+            if key[1]:
+                limits[key] = min(limit, limits.get(key, limit))
+    return limits
+
+
+def effective_limit(cfg, limits, credential):
+    limit = capacities(cfg)[1]
+    return min(
+        limit,
+        limits.get(("pool", cfg.get("pool")), limit),
+        limits.get(("credential", credential), limit),
+    )
+
+
 def reserve(db, row, method, client):
     if row["calls"] >= row["snapshot"]["calls"]:
         raise ModelError("本次调用预算已用尽")
@@ -40,7 +85,9 @@ def reserve(db, row, method, client):
     ).fetchone()["config"]
     pool = cfg.get("pool") or "@" + cfg["reference"]
     credential = identity(client, cfg)
-    limit, pool_limit = capacities(cfg)
+    limit, _ = capacities(cfg)
+    limits = pool_limits(h["config"] for h in db.execute("SELECT config FROM hosts"))
+    pool_limit = effective_limit(cfg, limits, credential)
     # Only contenders for the same host or account take the same short locks.
     for key in sorted(["h:" + str(row["host_id"]), "p:" + pool, "c:" + credential]):
         db.execute("SELECT pg_advisory_xact_lock(70704,hashtext(%s))", (key,))

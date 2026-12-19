@@ -87,6 +87,7 @@ async function pages<T extends { id: number }>(type: string, size: number, after
 function merge<T extends { id: number }>(old: T[], fresh: T[]) {
   return [...new Map([...old, ...fresh].map((x) => [x.id, x])).values()].sort((a, b) => b.id - a.id)
 }
+let loadFailed = false
 let refreshing = false,
   pending = false,
   paging = false
@@ -106,6 +107,8 @@ async function load() {
         pages<Run>('runs', 25, Math.max(0, (runs.value[0]?.id ?? 0) - 1), firstRuns),
         pages<Activity>('events', 50, events.value[0]?.id ?? 0, firstEvents),
       ])
+      if (loadFailed) error.value = ''
+      loadFailed = false
       task.value = { ...t, history: t.history ?? task.value?.history ?? [] }
       if (firstRuns) hasRuns.value = r.length === 25
       if (firstEvents) hasEvents.value = e.length === 50
@@ -113,6 +116,7 @@ async function load() {
       events.value = merge(events.value, e)
     } while (pending)
   } catch (e) {
+    loadFailed = true
     error.value = (e as Error).message
   } finally {
     refreshing = false

@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from .auth import User, current_user
-from .calls import capacities
+from .calls import capacities, configured_identity, effective_limit, pool_limits
 from .inventory import readiness, resources
 from .resources import AgentSpec, Host, Name, Strategy, scrub, visible
 from .runtime import build
@@ -347,9 +347,13 @@ def overview(request: Request, user: User):
             for r in db.execute("""SELECT host_id,heartbeat,protocol,version
           FROM worker_links WHERE heartbeat>now()-interval '20 seconds'""")
         }
+        limits = pool_limits(h["config"] for h in hosts.values())
         for h in hosts.values():
             h["link"] = links.get(h["id"])
-            h["call_limit"], h["pool_limit"] = capacities(h["config"])
+            h["call_limit"] = capacities(h["config"])[0]
+            h["pool_limit"] = effective_limit(
+                h["config"], limits, configured_identity(h["config"])
+            )
             h["active"] = h["held"] = 0
         by_agent = {a["id"]: a for a in agents}
         for a in agents:

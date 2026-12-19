@@ -94,7 +94,7 @@ def main(timeout=180):
                     if select.select([sys.stdin], [], [], 0.2)[0]:
                         return 130
                 if proc.returncode:
-                    return 1
+                    return 125 if proc.returncode < 0 else 1
                 answer = Path(work, "answer.txt").read_text(encoding="utf-8")
                 # Only inspect the CLI header, never model-generated text.
                 log.seek(0)

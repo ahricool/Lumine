@@ -175,6 +175,9 @@ class Runner:
                     self.running.add(job)
                     job.add_done_callback(self.running.discard)
                     continue
+                if self.queue.more:
+                    await asyncio.sleep(0.02)
+                    continue
             except Exception as exc:  # noqa: BLE001 - never lose the scheduler loop
                 logger.error("调度失败 %s", type(exc).__name__)
             await self.store.signals.wait("queue", 1.2 if self.store.pool else 0.2)

@@ -13,6 +13,10 @@ PROBE = "exec python3 -I -c " + shlex.quote(
 )
 
 
+class DeliveryUnknown(ValueError):
+    """Transport could not establish a terminal remote outcome."""
+
+
 class HostTransport(Protocol):
     async def probe(self, directories: list[str]) -> dict: ...
     async def chat(self, prompt: str, schema: dict | None): ...
