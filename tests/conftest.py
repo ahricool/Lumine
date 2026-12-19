@@ -15,6 +15,10 @@ from psycopg.conninfo import make_conninfo
 
 @pytest.fixture(scope="session")
 def postgres():
+    yield from isolated_postgres()
+
+
+def isolated_postgres(*options):
     password = secrets.token_hex(24)
     container = subprocess.check_output(
         [
@@ -29,6 +33,7 @@ def postgres():
             "-e",
             "POSTGRES_PASSWORD",
             "postgres:19-alpine",
+            *options,
         ],
         env={**os.environ, "POSTGRES_PASSWORD": password},
         text=True,

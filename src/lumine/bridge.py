@@ -14,6 +14,7 @@ from psycopg.types.json import Jsonb
 
 from .resources import scrub
 from .runtime import receipt
+from .signals import notify
 
 router = APIRouter()
 
@@ -34,6 +35,7 @@ class WorkerChannel:
         def probe_link(start=False):
             with self.store.session() as db:
                 if start:
+                    notify(db, f"host:{key}")
                     return db.execute(
                         "UPDATE worker_links SET refresh=true WHERE host_id=%s RETURNING heartbeat",
                         (key,),
@@ -69,6 +71,7 @@ class WorkerChannel:
             ).fetchone()
             if not row:
                 raise ValueError("Worker 未连接")
+            notify(db, f"host:{self.lease['host_id']}")
             return row["id"]
 
     def receive(self, key, delete=False):
@@ -90,6 +93,7 @@ class WorkerChannel:
                 WHERE id=%s RETURNING sent""",
                 (key,),
             ).fetchone()
+            notify(db, f"host:{self.lease['host_id']}")
             return row and not row["sent"]
 
     async def chat(self, prompt, schema):
@@ -106,7 +110,7 @@ class WorkerChannel:
         try:
             async with asyncio.timeout(self.lease["snapshot"]["seconds"] + 10):
                 while True:
-                    await asyncio.sleep(0.15)
+                    await self.store.signals.wait(f"response:{key}", 0.65)
                     result = await asyncio.to_thread(self.receive, key)
                     if result:
                         if result.get("cancelled"):
@@ -191,6 +195,8 @@ class Link:
     def accept(self, msg):
         with self.store.session() as db:
             if msg["type"] == "health":
+                # Serialize with attach/detach before checking the current session.
+                db.execute("SELECT 1 FROM hosts WHERE id=%s FOR UPDATE", (self.host,))
                 data = msg["data"]
                 health = {
                     k: scrub(data[k])
@@ -238,7 +244,7 @@ class Link:
                     msg["call_id"],
                 )
                 q = db.execute(
-                    """SELECT q.id FROM worker_requests q
+                    """SELECT q.id,q.cancelling,r.state FROM worker_requests q
                     JOIN task_runs r ON q.run_id=r.id JOIN worker_links w ON q.session=w.session
                     WHERE q.session=%s AND q.id=%s AND q.run_id=%s AND q.epoch=%s AND q.call_id=%s
                     AND q.sent AND q.response IS NULL AND r.epoch=q.epoch AND r.expires>clock_timestamp()
@@ -262,12 +268,15 @@ class Link:
                     and all(isinstance(v, str) and v.strip() for v in output)
                 ):
                     result = {"output": scrub(output)}
-                elif msg["type"] == "cancelled":
+                elif msg["type"] == "cancelled" and (
+                    q["cancelling"] or q["state"] in ("pausing", "cancelling")
+                ):
                     result = {"cancelled": True}
                 elif msg["type"] == "failed":
                     result = {"error": True}
                 else:
                     result = {"unknown": True}
+                notify(db, f"response:{q['id']}")
                 db.execute(
                     "UPDATE worker_requests SET response=%s,payload=NULL WHERE id=%s",
                     (Jsonb(result), q["id"]),
@@ -342,7 +351,7 @@ async def worker(socket: WebSocket, host: int):
                         }
                     )
             active = current
-            await asyncio.sleep(0.2)
+            await link.store.signals.wait(f"host:{host}", 1.5)
 
     jobs = []
     reason = "连接已替换或心跳过期"

@@ -11,9 +11,11 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from .auth import User, current_user
+from .calls import capacities
 from .inventory import readiness, resources
 from .resources import AgentSpec, Host, Name, Strategy, scrub, visible
 from .runtime import build
+from .signals import notify
 from .store import STATES
 
 router = APIRouter(prefix="/api")
@@ -29,6 +31,7 @@ Admin = Annotated[dict, Depends(admin)]
 
 
 def audit(db, user, action, target=None, details=None):
+    notify(db, "queue")
     db.execute(
         "INSERT INTO audit_logs(actor,action,target,details) VALUES(%s,%s,%s,%s)",
         (user["uid"], action, target, Jsonb(details or {})),
@@ -108,6 +111,47 @@ def grants(cfg):
     }
 
 
+class Grant(BaseModel):
+    resource: Literal["hosts", "agents"]
+    key: int
+    allowed: bool
+
+
+@router.post("/users/{uid}/access")
+def grant(request: Request, user: Admin, uid: int, body: Grant):
+    with request.app.state.store.session() as db:
+        guard_admin(db, user)
+        if not db.execute(
+            "SELECT 1 FROM users WHERE id=%s AND role='user'", (uid,)
+        ).fetchone():
+            raise ValueError("请先选择普通用户")
+        row = db.execute(
+            f"SELECT config FROM {body.resource} WHERE id=%s FOR UPDATE", (body.key,)
+        ).fetchone()
+        if not row or row["config"]["archived"] or row["config"]["shared"]:
+            raise ValueError("请先在资源编辑中解除共享或恢复资源")
+        cfg = row["config"]
+        before = grants(cfg)
+        entries = set(cfg["users"])
+        if body.allowed:
+            entries.add(uid)
+        else:
+            entries.discard(uid)
+        cfg["users"] = sorted(entries)
+        db.execute(
+            f"UPDATE {body.resource} SET config=%s,updated_at=clock_timestamp() WHERE id=%s",
+            (Jsonb(cfg), body.key),
+        )
+        audit(
+            db,
+            user,
+            body.resource + ".grant",
+            body.key,
+            {"before": before, "after": grants(cfg), "user": uid},
+        )
+    return {"ok": True}
+
+
 def configure(request, user, table, body, key):
     cfg = body.model_dump()
     if scrub(cfg) != cfg:
@@ -146,6 +190,14 @@ def configure(request, user, table, body, key):
             ).fetchone():
                 raise ValueError("每台主机需要独立的凭据引用")
             if old:
+                if (
+                    old["config"].get("pool", "") != cfg["pool"]
+                    and db.execute(
+                        "SELECT 1 FROM usage_records WHERE host_id=%s AND NOT stopped AND state IN ('sent','running','reserved','unknown')",
+                        (key,),
+                    ).fetchone()
+                ):
+                    raise ValueError("请等待在途调用结束并核对未知结果，再调整账号池")
                 changed = any(
                     old["config"][k] != cfg[k]
                     for k in ("runtime", "transport", "address", "port", "reference")
@@ -290,6 +342,28 @@ def overview(request: Request, user: User):
     privileged = user["role"] == "admin"
     with request.app.state.store.session() as db:
         hosts, agents = resources(db)
+        links = {
+            r["host_id"]: r
+            for r in db.execute("""SELECT host_id,heartbeat,protocol,version
+          FROM worker_links WHERE heartbeat>now()-interval '20 seconds'""")
+        }
+        for h in hosts.values():
+            h["link"] = links.get(h["id"])
+            h["call_limit"], h["pool_limit"] = capacities(h["config"])
+            h["active"] = h["held"] = 0
+        by_agent = {a["id"]: a for a in agents}
+        for a in agents:
+            a["active"] = 0
+        for row in db.execute("""SELECT host_id,agent_id,
+                count(*) FILTER(WHERE state IN ('sent','running')) active,
+                count(*) FILTER(WHERE state='unknown') held
+                FROM usage_records WHERE NOT stopped AND state IN ('reserved','sent','running','unknown')
+                GROUP BY host_id,agent_id"""):
+            if row["host_id"] in hosts:
+                hosts[row["host_id"]]["active"] += row["active"]
+                hosts[row["host_id"]]["held"] += row["held"]
+            if row["agent_id"] in by_agent:
+                by_agent[row["agent_id"]]["active"] += row["active"]
         prefs = db.execute(
             "SELECT strategy,capacity,quota FROM scheduler_settings,users WHERE users.id=%s",
             (uid,),
@@ -311,11 +385,25 @@ def overview(request: Request, user: User):
         ).fetchone()
         counters.update(
             db.execute(
-                """SELECT sum(tokens) tokens,sum(cost_usd) cost FROM usage_records u
-            JOIN task_runs r ON r.id=u.run_id WHERE owner_id=%s""",
+                """SELECT sum(tokens) tokens,sum(cost_usd) cost,
+                count(*) FILTER (WHERE u.state IN ('sent','running')) active,
+                count(*) FILTER (WHERE u.state='unknown') uncertain,
+                count(*) FILTER (WHERE today AND (sent_at IS NOT NULL OR u.state='legacy')) today_calls,
+                sum(tokens) FILTER(WHERE today) today_tokens,sum(cost_usd) FILTER(WHERE today) today_cost
+                FROM (SELECT *,started_at>=date_trunc('day',now(),'Asia/Singapore') today FROM usage_records) u
+                JOIN task_runs r ON r.id=u.run_id WHERE owner_id=%s""",
                 (uid,),
             ).fetchone()
         )
+        alerts = db.execute(
+            """SELECT r.task_id,r.id,r.state,t.body->>'title' title,r.reason
+           FROM task_runs r JOIN tasks t ON t.id=r.task_id WHERE r.owner_id=%s
+           AND (r.state IN ('failed','timeout','waiting','interrupted') OR EXISTS
+            (SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown'))
+           AND NOT EXISTS(SELECT 1 FROM task_runs x WHERE x.task_id=r.task_id AND x.id>r.id)
+           ORDER BY EXISTS (SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown') DESC,r.id DESC LIMIT 20""",
+            (uid,),
+        ).fetchall()
         stats = {
             r["agent_id"]: r
             for r in db.execute(
@@ -389,6 +477,7 @@ def overview(request: Request, user: User):
                     "archived",
                     "description",
                     "revision",
+                    "calls",
                 )
             }
         allowed.append(a)
@@ -419,6 +508,7 @@ def overview(request: Request, user: User):
         public.append(h)
     return scrub(
         {
+            "alerts": alerts,
             "hosts": public,
             "agents": allowed,
             "settings": prefs,
@@ -432,11 +522,11 @@ def overview(request: Request, user: User):
     )
 
 
-def history(db, key, uid, before, limit):
+def history(db, key, uid, before, limit, after=0):
     return db.execute(
         """SELECT id,task_id,run_id,kind,message,at FROM run_events
-        WHERE owner_id=%s AND task_id=%s AND id<%s ORDER BY id DESC LIMIT %s""",
-        (uid, key, before or 2**63 - 1, limit),
+        WHERE owner_id=%s AND task_id=%s AND id<%s AND id>%s ORDER BY id DESC LIMIT %s""",
+        (uid, key, before or 2**63 - 1, after, limit),
     ).fetchall()
 
 
@@ -446,16 +536,19 @@ def runs(
     user: User,
     key: str,
     before: int | None = None,
+    after: int = 0,
     limit: int = Query(25, ge=1, le=100),
 ):
     with request.app.state.store.session() as db:
         rows = db.execute(
             """SELECT r.id,r.task_id,r.host_id,r.agent_id,r.state,r.reason,r.snapshot,r.calls,r.epoch,r.dispatch_reason,r.attempt,
             r.created_at,r.started_at,r.ended_at,r.actual_model,a.content,
+            (SELECT count(*) FROM run_events e WHERE e.task_id=r.task_id AND e.run_id<=r.id AND e.kind IN ('retry','confirm')
+             AND e.message IN ('重试执行','用户已确认允许再次调用')) retries,
             (SELECT json_agg(to_jsonb(u)-'credential'-'pool' ORDER BY id) FROM usage_records u WHERE u.run_id=r.id) usage
             FROM task_runs r LEFT JOIN artifacts a ON a.run_id=r.id
-            WHERE r.task_id=%s AND r.owner_id=%s AND r.id<%s ORDER BY r.id DESC LIMIT %s""",
-            (key, user["uid"], before or 2**63 - 1, limit),
+            WHERE r.task_id=%s AND r.owner_id=%s AND r.id<%s AND r.id>%s ORDER BY r.id DESC LIMIT %s""",
+            (key, user["uid"], before or 2**63 - 1, after, limit),
         ).fetchall()
         if not db.execute(
             "SELECT 1 FROM tasks WHERE id=%s AND owner_id=%s", (key, user["uid"])
@@ -475,6 +568,7 @@ def events(
     user: User,
     key: str,
     before: int | None = None,
+    after: int = 0,
     limit: int = Query(50, ge=1, le=200),
 ):
     with request.app.state.store.session() as db:
@@ -482,7 +576,7 @@ def events(
             "SELECT 1 FROM tasks WHERE id=%s AND owner_id=%s", (key, user["uid"])
         ).fetchone():
             raise HTTPException(404, "任务不存在")
-        return history(db, key, user["uid"], before, limit)
+        return history(db, key, user["uid"], before, limit, after)
 
 
 @router.get("/stream")
@@ -500,20 +594,22 @@ async def stream(request: Request, user: User, uid: int, after: int = 0):
 
     async def generate():
         nonlocal cursor
-        tick = 0
+        next_check = 0
+        signals = request.app.state.store.signals
         yield "retry: 1500\n\n"
         while not await request.is_disconnected():
-            if tick % 10 == 0:
+            if asyncio.get_running_loop().time() >= next_check:
+                next_check = asyncio.get_running_loop().time() + 8
                 if not await asyncio.to_thread(current_user, request):
                     return
                 yield ": connected\n\n"
-            rows = await asyncio.to_thread(read, cursor)
+            rows = await signals.page(uid, cursor, read)
             for row in rows:
                 cursor = row["id"]
                 yield f"id: {cursor}\ndata: {json.dumps(jsonable_encoder(row), ensure_ascii=False)}\n\n"
             if len(rows) < 100:
-                await asyncio.sleep(0.8)
-            tick += 1
+                await signals.wait(f"user:{uid}", 2)
+                await asyncio.sleep(0.1)
 
     return StreamingResponse(
         generate(),

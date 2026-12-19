@@ -78,6 +78,8 @@ class CodexSSH(SSHTransport):
             raise ValueError("SSH 登录失败，请检查用户名和密码。") from None
         except (asyncssh.Error, OSError, ValueError):
             raise ValueError("SSH 连接失败或请求超时，请检查宿主机远程登录。") from None
+        if result.exit_status is None or result.exit_status < 0:
+            raise ValueError("SSH 会话中断，执行结果未知。")
         if result.exit_status == 124:
             raise ValueError("Codex 请求超时。")
         if result.exit_status == 65:

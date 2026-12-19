@@ -78,6 +78,17 @@ def main():
     version = output(os.path.expanduser(req["path"]), "--version")
     match = re.search(r"\b\d+(?:\.\d+)+[\w.-]*", version)
     result["version"] = match[0][:50] if match else None
+    missing = [
+        name
+        for key, name in (
+            ("cpu", "CPU"),
+            ("memory_used", "内存"),
+            ("disk_used", "磁盘"),
+        )
+        if key not in result
+    ]
+    if missing:
+        result["warning"] = "未能采集" + "、".join(missing) + "，请检查主机工具与权限"
     print(json.dumps(result))
 
 

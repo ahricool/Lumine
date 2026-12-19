@@ -177,7 +177,7 @@ class Runner:
                     continue
             except Exception as exc:  # noqa: BLE001 - never lose the scheduler loop
                 logger.error("调度失败 %s", type(exc).__name__)
-            await asyncio.sleep(0.25)
+            await self.store.signals.wait("queue", 1.2 if self.store.pool else 0.2)
 
     async def watch(self, row):
         while True:

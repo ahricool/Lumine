@@ -20,6 +20,7 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade():
     op.execute("""
+    ALTER TABLE run_allocations ADD COLUMN executor text;
     ALTER TABLE users ADD COLUMN enabled boolean NOT NULL DEFAULT true;
     ALTER TABLE audit_logs ADD COLUMN details jsonb NOT NULL DEFAULT '{}';
     ALTER TABLE hosts ADD COLUMN last_disconnect text,
@@ -83,6 +84,7 @@ def downgrade():
     ):
         raise RuntimeError("拒绝删除调用、账号状态、审计或检查点，请恢复备份")
     op.execute("""
+        ALTER TABLE run_allocations DROP COLUMN executor;
         DROP TABLE rsi_history;
         ALTER TABLE worker_requests DROP COLUMN call_id, DROP COLUMN cancelling;
         ALTER TABLE usage_records DROP COLUMN epoch, DROP COLUMN host_id, DROP COLUMN agent_id,

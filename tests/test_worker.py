@@ -44,7 +44,11 @@ def test_real_worker_and_http_adapter_across_replicas(dsn):
             pytest.raises(InvalidStatus),
             connect(
                 str(c.base_url).replace("http", "ws").rstrip("/") + "/api/worker/2",
-                additional_headers={"Authorization": "Bearer invalid"},
+                additional_headers={
+                    "Authorization": "Bearer invalid",
+                    "X-Lumine-Worker": "2.0.0",
+                    "X-Lumine-Protocol": "2",
+                },
             ),
         ):
             raise AssertionError("invalid token accepted")
@@ -58,7 +62,12 @@ def test_real_worker_and_http_adapter_across_replicas(dsn):
             )
         bad = submit(2, "SLOW")
         wait(lambda: c.get(bad).json()["state"] == "running")
-        time.sleep(0.5)
+        wait(
+            lambda: any(
+                u["state"] == "running"
+                for u in c.get(bad + "/runs").json()[0]["usage"] or []
+            )
+        )
         stop(workers[0])
         good = submit(4, "test")
         wait(lambda: c.get(bad).json()["state"] == "waiting")
@@ -241,3 +250,86 @@ def test_superseded_worker_cannot_refresh_or_reply(dsn, monkeypatch):
         )
         assert db.execute("select health->>'version' from hosts").fetchone() == ("new",)
     assert old.outgoing() is None
+
+
+def test_http_permits_across_processes_and_credential_aliases(dsn):
+    """Measure simultaneous HTTP requests inside the provider, not leases."""
+    with lab(dsn, port(), 2) as (c, _, servers):
+        import httpx
+
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{servers[-1][1]}",
+            cookies=c.cookies,
+            headers={"X-Lumine": "agent"},
+            trust_env=False,
+        ) as second:
+
+            def save(path, body):
+                r = c.post("/api/" + path, json=body)
+                r.raise_for_status()
+                return r.json()["id"]
+
+            data = c.get("/api/overview").json()
+            base = data["hosts"][0]["config"]
+            save(
+                "hosts?key=1", dict(base, capacity=5, call_capacity=2, pool_capacity=2)
+            )
+            save("agents?key=1", dict(data["agents"][0]["config"], capacity=5))
+            ids = [1]
+            for ref in ("CLOUD", "SHARED"):
+                h = save(
+                    "hosts",
+                    dict(
+                        base,
+                        name=ref,
+                        reference=ref,
+                        capacity=5,
+                        call_capacity=1 if ref == "CLOUD" else 2,
+                        pool_capacity=2,
+                    ),
+                )
+                ids.append(save("agents", {"host_id": h, "name": ref, "capacity": 5}))
+
+            for h in [1, 4, 5]:
+                assert c.post(f"/api/hosts/{h}/probe").json()["online"]
+
+            def batch(agents):
+                paths = []
+                c.meter.peaks = {}
+                c.meter.peak = c.meter.calls = 0
+                for i, a in enumerate(agents):
+                    client = second if i % 2 else c
+                    payload = {
+                        "mode": "rsi" if i == 0 else "direct",
+                        "budget": 3,
+                        "goal": "demo",
+                        "criteria": "ok",
+                        "title": "load",
+                        "agent_id": a,
+                    }
+                    task = client.post("/api/tasks", json=payload)
+                    task.raise_for_status()
+                    path = "/api/tasks/" + task.json()["id"]
+                    client.post(path + "/run", json={}).raise_for_status()
+                    paths.append(path)
+                for _ in range(200):
+                    if all(c.get(p).json()["state"] == "completed" for p in paths):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError([c.get(p).json()["state"] for p in paths])
+                assert c.meter.calls == len(agents) + 7
+                print("provider peaks", c.meter.peaks, c.meter.peak)
+                return c.meter.peak
+
+            assert batch([1, ids[1]] * 4) == 3
+            assert c.meter.peaks == {"v1": 2, "CLOUD": 1}
+            assert batch([1, ids[2]] * 4) == 2
+            data = c.get("/api/overview").json()
+            for h in data["hosts"]:
+                if h["id"] in (1, 4):
+                    save(
+                        f"hosts?key={h['id']}",
+                        dict(h["config"], pool="ACCOUNT", pool_capacity=1),
+                    )
+            assert batch([1, ids[1], 1, ids[1]]) == 1

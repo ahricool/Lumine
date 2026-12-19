@@ -55,6 +55,7 @@ def create_app(dsn: str = "", agent: Agent | None = None):
         runner = Runner(Store(dsn), agent or Agent())
         app.state.store = runner.store
         app.state.runner = runner
+        runner.store.open_pool()
         runner.start()
         inventory = (
             asyncio.create_task(runner.inventory.poll()) if agent is None else None
@@ -67,6 +68,7 @@ def create_app(dsn: str = "", agent: Agent | None = None):
                 inventory.cancel()
                 await asyncio.gather(inventory, return_exceptions=True)
             await runner.close()
+            await runner.store.close()
 
     runner: Runner = None
     app = FastAPI(title="Lumine", lifespan=lifespan)

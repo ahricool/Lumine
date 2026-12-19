@@ -127,3 +127,20 @@ def test_result_lost_after_remote_execution(dsn, monkeypatch):
     task = runner.store.get(key)
     assert task["state"] == "waiting" and task["unresolved"]
     assert not runner.queue.claim()
+
+
+def test_cannot_abandon_or_confirm_unexpired_run(dsn):
+    runner, key, lease = running(dsn)
+    with runner.store.connect() as db:
+        # Upgrade while a 0003 lease is still present.
+        db.execute("UPDATE usage_records SET state='unknown'")
+    ids = runner.store.get(key)["unresolved"]
+    for action in ("confirm", "abandon"):
+        with pytest.raises(ValueError):
+            runner.queue.enqueue(key, 1, 1, action, lease["id"], ids)
+    assert runner.store.get(key)["state"] == "running"
+    expire(runner)
+    runner.queue.enqueue(key, 1, 1, "abandon", lease["id"], ids)
+    assert runner.store.get(key)["abandoned"]
+    with pytest.raises(ValueError):
+        runner.queue.enqueue(key, 1, 1, "retry")

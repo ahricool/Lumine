@@ -1,5 +1,7 @@
 """Postgres is the authority. Only admission is serialized, never execution."""
 
+import os
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from uuid import uuid4
@@ -10,7 +12,7 @@ from .calls import confirm, reconcile
 from .inventory import readiness, resources
 from .resources import scrub, visible
 from .runtime import Model, build
-from .store import STATES, checkpoint, event, fetch
+from .store import ACTIVE, STATES, checkpoint, event, fetch
 
 TTL = 15
 
@@ -77,10 +79,18 @@ class Scheduler:
         self.runner = runner
         self.store = runner.store
         self.worker = uuid4().hex
+        self.maintenance_at = 0
+        self.retention = max(0, int(os.getenv("LUMINE_EVENT_RETENTION_DAYS") or 0))
 
     def enqueue(self, key, uid, rounds, action="run", expected=None, call_ids=None):
         with self.store.session() as db:
+            db.execute(
+                "SELECT id FROM task_runs WHERE task_id=%s AND owner_id=%s ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                (key, uid),
+            )
             task = fetch(db, key, uid, True)
+            if task["state"] in (*ACTIVE, "queued"):
+                raise ValueError("任务已在执行或排队")
             state = task["state"]
             if task.get("abandoned"):
                 raise ValueError("已明确放弃，不可再次执行")
@@ -226,7 +236,7 @@ class Scheduler:
         for (
             row
         ) in db.execute("""SELECT * FROM task_runs WHERE expires<=clock_timestamp()
-              ORDER BY id FOR UPDATE SKIP LOCKED""").fetchall():
+              ORDER BY id LIMIT 32 FOR UPDATE SKIP LOCKED""").fetchall():
             state = row["state"]
             if reconcile(db, row):
                 release(db, row, "waiting", "执行权过期，调用结果未知，核对后方可重试")
@@ -279,6 +289,9 @@ class Scheduler:
             if not set(req["tags"] or []).issubset(cfg["tags"] + spec["tags"]):
                 reasons.append("标签不匹配")
                 continue
+            if a["used"] >= spec["capacity"] or h["used"] >= cfg["capacity"]:
+                reasons.append("主机或 Agent 并发已满")
+                continue
             runtime = build(self.runner.agent, cfg, spec)
             if req["model_filter"] and req["model_filter"] != runtime.client.name:
                 reasons.append("模型不匹配")
@@ -286,9 +299,6 @@ class Scheduler:
             reason = readiness(h, spec, runtime)
             if reason:
                 reasons.append(reason)
-                continue
-            if a["used"] >= spec["capacity"] or h["used"] >= cfg["capacity"]:
-                reasons.append("主机或 Agent 并发已满")
                 continue
             if task is None:
                 task = fetch(db, row["task_id"])
@@ -335,24 +345,42 @@ class Scheduler:
             ]:
                 return
             self.recover(db)
-            db.execute(
-                """DELETE FROM worker_links WHERE heartbeat<now()-interval '30 seconds'"""
-            )
-            db.execute(
-                """DELETE FROM worker_requests q WHERE created_at<now()-interval '5 minutes' AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.id=q.run_id AND r.epoch=q.epoch AND r.worker IS NOT NULL)"""
-            )
+            if time.monotonic() >= self.maintenance_at:
+                self.maintenance_at = time.monotonic() + 15
+                db.execute(
+                    """DELETE FROM worker_links WHERE heartbeat<now()-interval '30 seconds'"""
+                )
+                db.execute("""DELETE FROM worker_requests q WHERE created_at<now()-interval '5 minutes'
+                    AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.id=q.run_id AND r.epoch=q.epoch AND r.worker IS NOT NULL)""")
+                if self.retention:
+                    db.execute(
+                        """DELETE FROM run_events WHERE id IN
+                    (SELECT e.id FROM run_events e JOIN task_runs r ON e.run_id=r.id
+                     WHERE r.ended_at<now()-make_interval(days=>%s) AND r.state IN ('completed','cancelled','failed','timeout')
+                     AND e.kind IN ('call','output','model','connect','checkpoint','capacity')
+                     ORDER BY e.id LIMIT 500)""",
+                        (self.retention,),
+                    )
             settings = db.execute("SELECT * FROM scheduler_settings").fetchone()
             busy = db.execute(
                 "SELECT count(*) n FROM task_runs WHERE worker IS NOT NULL"
             ).fetchone()["n"]
-            pending = db.execute("""SELECT r.*,u.role,u.enabled,u.quota,t.binding,
+            pending = db.execute("""WITH candidates AS MATERIALIZED (
+                SELECT candidate.id,u.role,u.enabled,u.quota,u.dispatched,candidate.priority
+                FROM users u CROSS JOIN LATERAL (
+                    SELECT id,priority FROM task_runs
+                    WHERE owner_id=u.id AND state='queued' AND next_check<=now()
+                    ORDER BY priority DESC,id LIMIT 32
+                ) candidate ORDER BY u.dispatched NULLS FIRST,candidate.priority DESC,candidate.id LIMIT 32
+            )
+            SELECT r.*,c.role,c.enabled,c.quota,t.binding,
                 (SELECT count(*) FROM task_runs b WHERE b.owner_id=r.owner_id AND worker IS NOT NULL) used
-                FROM task_runs r JOIN users u ON u.id=r.owner_id JOIN tasks t ON t.id=r.task_id
-                WHERE r.state='queued'
-                ORDER BY u.dispatched NULLS FIRST,r.priority DESC,r.id FOR UPDATE OF r SKIP LOCKED""").fetchall()
+                FROM candidates c JOIN task_runs r ON r.id=c.id JOIN tasks t ON t.id=r.task_id
+                WHERE r.state='queued' ORDER BY c.dispatched NULLS FIRST,c.priority DESC,r.id
+                FOR UPDATE OF r SKIP LOCKED""").fetchall()
             if not pending:
                 return
-            hosts, agents = resources(db)
+            hosts, agents = resources(db) if busy < settings["capacity"] else ({}, [])
             for row in pending:
                 if (
                     row["deadline"]
@@ -372,12 +400,17 @@ class Scheduler:
                 else:
                     choice, reason = self.choose(db, row, hosts, agents, settings)
                 if not choice:
-                    if reason != row["reason"]:
+                    # Defer an obstructed full page so lower compatible work cannot starve.
+                    defer = len(pending) == 32 and busy < settings["capacity"]
+                    if reason != row["reason"] or defer:
                         db.execute(
-                            "UPDATE task_runs SET reason=%s WHERE id=%s",
-                            (reason, row["id"]),
+                            """UPDATE task_runs SET reason=%s,
+                            next_check=CASE WHEN %s THEN now()+interval '2 seconds' ELSE 'epoch'::timestamptz END
+                            WHERE id=%s""",
+                            (reason, defer, row["id"]),
                         )
-                        event(db, row, "queue", reason)
+                        if reason != row["reason"]:
+                            event(db, row, "queue", reason)
                     continue
                 _, h, a, runtime, task, signature = choice
                 req = row["requirements"]
@@ -419,9 +452,16 @@ class Scheduler:
                     ),
                 ).fetchone()
                 db.execute(
-                    """INSERT INTO run_allocations(run_id,epoch,host_id,agent_id,snapshot)
-                    VALUES(%s,%s,%s,%s,%s)""",
-                    (row["id"], row["epoch"], h["id"], a["id"], Jsonb(snapshot)),
+                    """INSERT INTO run_allocations(run_id,epoch,host_id,agent_id,snapshot,executor)
+                    VALUES(%s,%s,%s,%s,%s,%s)""",
+                    (
+                        row["id"],
+                        row["epoch"],
+                        h["id"],
+                        a["id"],
+                        Jsonb(snapshot),
+                        self.worker,
+                    ),
                 )
                 db.execute(
                     "UPDATE users SET dispatched=clock_timestamp() WHERE id=%s",
@@ -452,8 +492,9 @@ class Scheduler:
     def fenced(self, lease):
         with self.store.session() as db:
             current = db.execute(
-                """SELECT *,clock_timestamp()>=deadline overdue FROM task_runs
-              WHERE id=%s AND epoch=%s AND worker=%s AND expires>clock_timestamp() FOR UPDATE""",
+                """WITH locked AS MATERIALIZED (
+                SELECT * FROM task_runs WHERE id=%s AND epoch=%s AND worker=%s FOR UPDATE
+                ) SELECT *,clock_timestamp()>=deadline overdue FROM locked WHERE expires>clock_timestamp()""",
                 (lease["id"], lease["epoch"], self.worker),
             ).fetchone()
             if not current:

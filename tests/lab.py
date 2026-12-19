@@ -37,6 +37,20 @@ class Provider(BaseHTTPRequestHandler):
         self.send({"data": [{"id": "lab-model"}]})
 
     def do_POST(self):
+        key = self.path.split("/")[1]
+        server = self.server
+        with server.lock:
+            server.calls += 1
+            server.active[key] = server.active.get(key, 0) + 1
+            server.peaks[key] = max(server.peaks.get(key, 0), server.active[key])
+            server.peak = max(server.peak, sum(server.active.values()))
+        try:
+            self.respond()
+        finally:
+            with server.lock:
+                server.active[key] -= 1
+
+    def respond(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         name = body.get("response_format", {}).get("json_schema", {}).get("name")
         content = {
@@ -73,6 +87,10 @@ def stop(p):
 @contextmanager
 def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
     http = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    http.lock = threading.Lock()
+    http.active = {}
+    http.peaks = {}
+    http.peak = http.calls = 0
     threading.Thread(target=http.serve_forever, daemon=True).start()
     root = f"http://127.0.0.1:{webport}"
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -88,6 +106,9 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
             db.execute(
                 "UPDATE users SET email=%s,password_hash=%s WHERE role='admin'",
                 (auth["email"], hash_password(auth["password"])),
+            )
+            db.execute(
+                "INSERT INTO users(username,email,role) VALUES('访客','guest@localhost.org','user')"
             )
         pg = {
             "PG" + ("DATABASE" if k == "dbname" else k.upper()): v
@@ -105,6 +126,14 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
             "LUMINE_RESOURCE_EAST_TOKEN": secrets.token_hex(32),
             "LUMINE_RESOURCE_WEST_TOKEN": secrets.token_hex(32),
         }
+
+        for name in ("CLOUD", "SHARED"):
+            prefix = "LUMINE_RESOURCE_" + name + "_"
+            env[prefix + "BASE_URL"] = f"http://127.0.0.1:{http.server_port}/{name}"
+            env[prefix + "API_KEY"] = (
+                env["LUMINE_API_KEY"] if name == "SHARED" else secrets.token_hex(24)
+            )
+            env[prefix + "MODEL"] = "lab-model"
 
         def restart(old):
             new = subprocess.Popen(old.args, env=env)
@@ -186,6 +215,7 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None):
             )
             stack.callback(stop, worker)
             workers.append(worker)
+        client.meter = http
         client.restart = restart
         yield client, workers, servers
 

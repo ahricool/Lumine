@@ -64,6 +64,7 @@ class SSHTransport:
                 "gpu",
                 "directories",
                 "version",
+                "warning",
             )
             if k in data
         }

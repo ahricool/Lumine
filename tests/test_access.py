@@ -53,6 +53,14 @@ def test_grants_quota_and_revocation(dsn):
         assert c.get("/api/users").status_code == 403
         assert update(2, quota=9).status_code == 403
 
+        def grant(allow):
+            return c.post(
+                "/api/users/3/access",
+                json={"resource": "hosts", "key": 2, "allowed": allow},
+            )
+
+        assert grant(True).status_code == 403
+
         def submit(**kw):
             return c.post("/api/tasks", json=dict(PARAMS, strategy="load", **kw))
 
@@ -66,6 +74,9 @@ def test_grants_quota_and_revocation(dsn):
         assert login(1).is_success
         assert c.get(path).status_code == 404
         assert c.get(path + "/runs").status_code == 404
+        assert grant(True).is_success
+        assert grant(False).is_success
+        assert c.get("/api/users").json()["audit"][0]["action"] == "hosts.grant"
         assert c.post("/api/hosts?key=2", json={**host, "users": []}).is_success
         assert update(2, quota=2).is_success
         with psycopg.connect(dsn) as db:

@@ -69,14 +69,17 @@ class Inventory:
                 RETURNING id,config,updated_at,probe_after""",
                 (key, key),
             ).fetchall()
-            for h in rows:
-                h["dirs"] = [
-                    r["dir"]
+            if rows:
+                directories = {
+                    r["host_id"]: r["dirs"]
                     for r in db.execute(
-                        "SELECT DISTINCT config->>'directory' dir FROM agents WHERE host_id=%s AND config->>'directory'<>''",
-                        (h["id"],),
+                        """SELECT host_id,array_agg(DISTINCT config->>'directory') dirs FROM agents
+                    WHERE host_id=ANY(%s) AND config->>'directory'<>'' GROUP BY host_id""",
+                        ([h["id"] for h in rows],),
                     )
-                ]
+                }
+                for h in rows:
+                    h["dirs"] = directories.get(h["id"], [])
             return rows
 
     async def check(self, h):
