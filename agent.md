@@ -22,6 +22,7 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 - 首次使用执行 `cp -n .env.example .env` 和 `chmod 600 .env`，用 `openssl rand -hex 32` 生成 `POSTGRES_PASSWORD`。初始化后修改密码需同步更新数据库角色和配置。凭据、用户任务和模型输出不得写进本文件或提交到 Git。
 - `LUMINE_PROVIDER=api` 使用外部 Chat Completions 服务，填写 `LUMINE_API_KEY`。服务需支持 JSON Schema 结构化输出。切换同名模型版本时更新 `LUMINE_MODEL_REVISION`，历史签名不匹配的任务仅可查看。
 - `LUMINE_PROVIDER=codex` 通过 `host.docker.internal:22` 调用宿主机已登录的 Codex，使用 `.env` 中的 `LLM_CLI_SSH_USERNAME` 和 `LLM_CLI_SSH_PASSWORD`。宿主机需开启 SSH，安装 python3 并确认 `LLM_CLI_CODEX_PATH`。部署脚本读取本机 SSH 主机公钥，直接使用 Compose 或远程主机时需配置 `LUMINE_SSH_HOST_KEY`。两种模型方式不自动切换。
+- Codex 模式使用 SSH 登录用户保存的默认模型。切换默认值后直接新建任务即可，无需重启。首次成功调用会记录 CLI 报告的模型和提供商。后续调用若发现切换，丢弃该次结果并停止任务。恢复原设置后可继续。旧版显式指定模型的任务保留为只读。Linux 部署时确认 `LLM_CLI_SSH_HOST` 能从容器访问宿主机，可使用 Docker 网桥网关地址。
 - 应用只读挂载 `.env`。默认单进程、单用户，在 http://127.0.0.1:8310 访问。写请求需 `X-Lumine: agent`，应用没有用户认证，请勿对公网开放。关闭浏览器不会停止任务。
 - [GitHub Actions](.github/workflows/docker-image.yml) 在 PR 上构建并验证镜像，仅在 main 推送或手动运行时发布多架构镜像。部署前暂停任务，确认目标提交已发布，在干净的 main 执行 `bash deploy.sh`。脚本快进后拉取完整提交对应的镜像，核验 OCI revision，以固定摘要检查配置、等待数据库就绪、执行迁移，成功后才替换应用。私有镜像需要先登录 GHCR。
 
@@ -46,6 +47,8 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 首版以文本任务和受约束的策略改写实现论文主循环。尚未接入通用工具执行、工作树修改、任意 Python 策略重写和论文的专用科学基准。模型生成的代码按文本展示。每轮最多发起 2 × 节点数 + 2 个模型请求，重试另计。API 模式每次生成最多 512 tokens，评估和策略改写每次最多 220 tokens。Codex 模式遵循 CLI 的输出限制。
 
 ## 验证记录
+
+- 2026-12-19 使用真实 Codex CLI 0.179.0、独立临时配置和本地模拟响应服务，验证了修改默认模型后下一次调用使用新值，配置中的 MCP 服务和通知未启动。模型识别依赖 CLI 启动信息，升级 CLI 时需复测。未使用在线模型。
 
 - 2026-12-19 在隔离的 PostgreSQL 19 上验证了首个 Alembic 迁移。两个并发的 `upgrade head` 只导入一次只读 SQLite 样本。损坏记录触发事务回滚，修复后可以重新导入。任务排队或暂停时写入失败会明确报错，数据库恢复后可以重试。本次使用测试数据，未迁移生产库或调用在线模型。
 

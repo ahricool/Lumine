@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import select
 import signal
 import subprocess
@@ -20,9 +21,10 @@ def main(timeout=180):
     args = [
         os.path.expanduser(request["path"]),
         "exec",
-        "--model",
-        request["model"],
-        "--ignore-user-config",
+        "--color",
+        "never",
+        "-c",
+        "notify=[]",
         "--ignore-rules",
         "--skip-git-repo-check",
         "--ephemeral",
@@ -42,6 +44,7 @@ def main(timeout=180):
         "shell_tool",
         "unified_exec",
         "apps",
+        "plugins",
         "hooks",
         "image_generation",
         "view_image",
@@ -49,10 +52,25 @@ def main(timeout=180):
     ):
         args.extend(["--disable", feature])
     with tempfile.TemporaryDirectory(prefix="lumine-") as work:
+        # User config supplies the model. Disable configured MCP tools for this call.
+        servers = subprocess.check_output(
+            [args[0], "mcp", "list", "--json", "--disable=plugins", "--disable=apps"],
+            cwd=work,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+        )
+        for server in json.loads(servers):
+            name = server["name"]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                return 1
+            args.extend(["-c", f"mcp_servers.{name}.enabled=false"])
+        if select.select([sys.stdin], [], [], 0)[0]:
+            return 130
         if request["schema"]:
             Path(work, "schema.json").write_text(json.dumps(request["schema"]))
             args.extend(["--output-schema", "schema.json"])
-        with tempfile.TemporaryFile() as prompt:
+        with tempfile.TemporaryFile() as prompt, tempfile.TemporaryFile() as log:
             prompt.write(request["prompt"].encode())
             prompt.seek(0)
             proc = subprocess.Popen(
@@ -60,7 +78,7 @@ def main(timeout=180):
                 cwd=work,
                 stdin=prompt,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=log,
                 start_new_session=True,
             )
             try:
@@ -73,7 +91,14 @@ def main(timeout=180):
                 if proc.returncode:
                     return 1
                 answer = Path(work, "answer.txt").read_text(encoding="utf-8")
-                print(json.dumps(answer))
+                # Only inspect the CLI header, never model-generated text.
+                log.seek(0)
+                header = (b"\n" + log.read(16384)).partition(b"\nuser\n")[0]
+                match = re.search(rb"(?m)^model: (\S+)\nprovider: (\S+)$", header)
+                if not match:
+                    return 65
+                model, provider = (value.decode() for value in match.groups())
+                print(json.dumps([model, provider, answer]))
             finally:
                 if proc.returncode is None:
                     try:
