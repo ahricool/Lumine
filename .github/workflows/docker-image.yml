@@ -35,8 +35,9 @@ jobs:
           trap 'docker compose down -v' EXIT
           docker compose up -d --wait postgres
           docker compose run --rm --no-deps --pull never -T lumine .venv/bin/alembic upgrade head
-          docker compose run --rm --no-deps --pull never -T lumine .venv/bin/python - <<'PY'
-          import getpass
+          export SMOKE_PASSWORD="$(openssl rand -hex 24)"
+          docker compose run --rm --no-deps --pull never -T -e SMOKE_PASSWORD lumine .venv/bin/python - <<'PY'
+          import getpass, os
           from fastapi.testclient import TestClient
           from lumine.api import app
           from lumine.codex_ssh import COMMAND
@@ -44,12 +45,31 @@ jobs:
           assert getpass.getuser() and COMMAND.startswith("exec python3")
           with TestClient(app) as client:
               assert client.get("/api/health").status_code == 200
+              assert client.get("/api/tasks").status_code == 401
+              with Store().connect() as db:
+                  uid, email = db.execute("SELECT id, email FROM users WHERE role='admin'").fetchone()
+              creds = {"email": email, "password": os.environ["SMOKE_PASSWORD"]}
+              client.headers["X-Lumine"] = "agent"
+              login = "/api/v1/auth/login"
+              assert client.post(login, json={**creds, "passwordConfirm": creds["password"]}).json()["requiresRelogin"]
+              assert client.post(login, json=creds).is_success
               assert client.get("/api/tasks").json()["tasks"] == []
               assert 'id="app"' in client.get("/").text
-          Store().save({"id": "smoke", "title": "check", "status": "待运行"})
+          Store().save({"owner_id": uid, "id": "smoke", "title": "check", "status": "待运行"})
           PY
           docker compose up -d --no-deps --pull never --wait --wait-timeout 60 lumine
-          curl -fsS http://127.0.0.1:8310/api/tasks | python3 -c 'import json, sys; assert json.load(sys.stdin)["tasks"][0]["id"] == "smoke"'
+          curl -fsS http://127.0.0.1:8310/api/health
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8310/api/tasks)" = 401
+          docker compose exec -T -e SMOKE_PASSWORD lumine .venv/bin/python - <<'PY'
+          import httpx, os
+          from lumine.store import Store
+          with Store().connect() as db:
+              email = db.execute("SELECT email FROM users WHERE role='admin'").fetchone()[0]
+          with httpx.Client(base_url="http://127.0.0.1:8000", headers={"X-Lumine": "agent"}) as client:
+              creds = {"email": email, "password": os.environ["SMOKE_PASSWORD"]}
+              client.post("/api/v1/auth/login", json=creds).raise_for_status()
+              assert client.get("/api/tasks").json()["tasks"][0]["id"] == "smoke"
+          PY
 
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

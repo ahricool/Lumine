@@ -82,3 +82,20 @@ def migration(empty_dsn, tmp_path, monkeypatch):
 def dsn(empty_dsn, migration):
     command.upgrade(migration, "head")
     return empty_dsn
+
+
+@pytest.fixture
+def sign_in(dsn):
+    with psycopg.connect(dsn) as db:
+        email = db.execute("SELECT email FROM users WHERE role='admin'").fetchone()[0]
+
+    async def login(client):
+        credentials = {"email": email, "password": "test-only"}
+        path = "/api/v1/auth/login"
+        result = await client.post(
+            path, json={**credentials, "passwordConfirm": "test-only"}
+        )
+        assert result.json()["requiresRelogin"]
+        assert (await client.post(path, json=credentials)).status_code == 200
+
+    return login
