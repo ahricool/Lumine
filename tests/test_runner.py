@@ -44,7 +44,8 @@ class Fake:
             raise ModelError("failed")
         return Review(score=100, feedback="shorten")
 
-    async def rewrite(self, world):
+    async def rewrite(self, task):
+        world = task["world"]
         return dict(INITIAL, first=1, width=len(world["rankings"]))
 
 

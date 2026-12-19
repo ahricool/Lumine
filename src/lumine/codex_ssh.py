@@ -51,9 +51,8 @@ class CodexSSH:
             return "请检查宿主机 SSH 公钥 LUMINE_SSH_HOST_KEY。"
         return None
 
-    async def chat(self, model, prompt, schema):
+    async def chat(self, prompt, schema):
         payload = {
-            "model": model,
             "path": self.path,
             "prompt": prompt,
             "schema": schema,
@@ -85,14 +84,21 @@ class CodexSSH:
             raise ValueError("SSH 连接失败或请求超时，请检查宿主机远程登录。") from None
         if result.exit_status == 124:
             raise ValueError("Codex 请求超时。")
+        if result.exit_status == 65:
+            raise ValueError("无法确认宿主机 Codex 使用的模型，请检查 CLI 版本。")
         if result.exit_status != 0:
             raise ValueError(
                 "Codex 执行失败，请检查宿主机 Python、CLI 路径及登录状态。"
             )
         try:
-            answer = json.loads(result.stdout)
+            response = json.loads(result.stdout)
         except ValueError:
-            answer = None
+            response = None
+        if not isinstance(response, list) or len(response) != 3:
+            raise ValueError("Codex 返回格式异常。")
+        model, provider, answer = response
+        if not all(isinstance(v, str) and v.strip() for v in (model, provider)):
+            raise ValueError("无法确认宿主机 Codex 使用的模型。")
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError("Codex 没有返回有效内容。")
-        return answer.strip()
+        return model, provider, answer.strip()

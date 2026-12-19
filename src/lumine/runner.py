@@ -173,7 +173,7 @@ class Runner:
         # Each revision receives the score and trajectory of earlier proposals.
         while len(world["rankings"]) < 3:
             task["calls"] += 1
-            proposed = await self.agent.rewrite(world)
+            proposed = await self.agent.rewrite(task)
             world["rankings"].append(rank(proposed, pool))
             self.store.save(task)
         finish(world)

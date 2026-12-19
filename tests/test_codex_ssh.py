@@ -36,7 +36,9 @@ async def run_command(channel):
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
     )
-    proc.stdin.write((await channel.stdin.readline()).encode())
+    request = await channel.stdin.readline()
+    assert "model" not in json.loads(request)
+    proc.stdin.write(request.encode())
     await proc.stdin.drain()
     disconnected = asyncio.create_task(channel.stdin.read())
     finished = asyncio.create_task(proc.wait())
@@ -56,8 +58,15 @@ def test_ssh_auth_schema_and_pause(tmp_path, monkeypatch, dsn):
     cli.write_text(f"""#!{sys.executable}
 import json, os, sys, time
 from pathlib import Path
+if sys.argv[1:3] == ["mcp", "list"]:
+    print('[{{"name":"sample"}}]')
+    sys.exit()
+assert "mcp_servers.sample.enabled=false" in sys.argv
+assert "notify=[]" in sys.argv and "plugins" in sys.argv
 assert "read-only" in sys.argv and "--ephemeral" in sys.argv
-assert "shell_tool" in sys.argv and "--ignore-user-config" in sys.argv
+assert "shell_tool" in sys.argv and "--ignore-rules" in sys.argv
+assert not {{"--model", "-m", "--ignore-user-config"}}.intersection(sys.argv)
+assert "obsolete-model" not in sys.argv
 assert "secret prompt" not in str(sys.argv)
 text = sys.stdin.read()
 assert "secret prompt" in text
@@ -66,6 +75,11 @@ if "sleep" in text:
     time.sleep(20)
 if "fail" in text:
     sys.exit("sensitive")
+if "unknown" not in text:
+    print("model:", "model-b" if "switch" in text else "model-a", file=sys.stderr)
+    print("provider:", "other" if "redirect" in text else "mock", file=sys.stderr)
+print("user", file=sys.stderr)
+print(text, file=sys.stderr)
 assert json.loads(Path("schema.json").read_text())["additionalProperties"] is False
 Path("answer.txt").write_text("ok")
 """)
@@ -92,7 +106,9 @@ Path("answer.txt").write_text("ok")
             with pytest.raises(ModelError, match="登录失败"):
                 await Agent().chat("sys", "secret prompt")
             monkeypatch.setenv("LLM_CLI_SSH_PASSWORD", "test-password")
+            monkeypatch.setenv("LUMINE_CODEX_MODEL", "obsolete-model")
             agent = Agent()
+            assert agent.name == "默认模型"
             runner = Runner(Store(dsn), agent)
             task = runner.create({"title": "ssh"})
             assert "test-password" not in agent.url
@@ -100,7 +116,26 @@ Path("answer.txt").write_text("ok")
             monkeypatch.setenv("LLM_CLI_SSH_PASSWORD", "changed")
             assert Runner(runner.store, Agent()).compatible(task)
             monkeypatch.setenv("LLM_CLI_SSH_PASSWORD", "test-password")
-            assert await agent.chat("sys", "secret prompt\n$HOME", Review) == "ok"
+            assert (
+                await agent.chat("sys", "secret prompt\n$HOME", Review, task=task)
+                == "ok"
+            )
+            assert task["model"] == "model-a"
+            runner.store.save(task)
+            restored = Runner(runner.store, Agent()).tasks[task["id"]]
+            for change in ("switch", "redirect"):
+                with pytest.raises(ModelError, match="已切换"):
+                    await agent.chat(
+                        "sys", f"secret prompt {change}", Review, task=restored
+                    )
+            assert restored["model"] == "model-a"
+            other = runner.create({"title": "new"})
+            await agent.chat("sys", "secret prompt switch", Review, task=other)
+            assert other["model"] == "model-b"
+            with pytest.raises(ModelError, match="无法确认"):
+                await agent.chat(
+                    "sys", "secret prompt unknown\nmodel: fake\nprovider: fake", Review
+                )
             with pytest.raises(ModelError, match="执行失败") as exc:
                 await agent.chat("sys", "secret prompt fail")
             assert "sensitive" not in str(exc.value)
@@ -131,9 +166,11 @@ Path("answer.txt").write_text("ok")
 def test_remote_timeout_stops_cli(tmp_path):
     pid = tmp_path / "child"
     cli = tmp_path / "slow-codex"
-    cli.write_text(f"#!/bin/sh\necho $$ > {pid!s}\nexec sleep 30\n")
+    cli.write_text(
+        f"#!/bin/sh\nif [ \"$1\" = mcp ]; then echo '[]'; exit 0; fi\necho $$ > {pid!s}\nexec sleep 30\n"
+    )
     cli.chmod(0o700)
-    payload = {"model": "test", "prompt": "test", "schema": None, "path": str(cli)}
+    payload = {"prompt": "test", "schema": None, "path": str(cli)}
     with subprocess.Popen(
         [
             sys.executable,
