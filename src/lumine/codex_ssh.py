@@ -63,13 +63,14 @@ class CodexSSH(SSHTransport):
             "path": self.path,
             "prompt": prompt,
             "schema": schema,
+            "timeout": getattr(self, "timeout", 180),
         }
         if self.model:
             payload["model"] = self.model
         if self.directory:
             payload["directory"] = self.directory
         try:
-            async with self._slots, asyncio.timeout(195):
+            async with self._slots, asyncio.timeout(payload["timeout"] + 15):
                 result = await self.invoke(COMMAND, payload)
         except asyncssh.HostKeyNotVerifiable:
             raise ValueError("宿主机 SSH 公钥不匹配，已停止连接。") from None

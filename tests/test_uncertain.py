@@ -108,6 +108,7 @@ def test_response_checkpoint_rollback(dsn, monkeypatch):
 
 def test_result_lost_after_remote_execution(dsn, monkeypatch):
     from test_upgrade_calls import codex, online
+
     from lumine.codex_ssh import CodexSSH
 
     runner = Runner(Store(dsn), codex(monkeypatch))

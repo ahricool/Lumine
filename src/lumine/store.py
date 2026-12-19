@@ -95,7 +95,7 @@ def codex_identity(task):
     return None
 
 
-def fetch(db, key, uid=None, lock=False):
+def fetch(db, key, uid=None, lock=False, known_rounds=None):
     row = db.execute(
         "SELECT body,owner_id FROM tasks WHERE id=%s"
         + (" AND owner_id=%s" if uid is not None else "")
@@ -105,16 +105,29 @@ def fetch(db, key, uid=None, lock=False):
     if not row:
         raise KeyError(key)
     task = dict(row["body"], owner_id=row["owner_id"])
+    if task.pop("_archived_rounds", None) is not None:
+        saved = db.execute(
+            "SELECT rounds FROM rsi_history WHERE task_id=%s AND count<>%s",
+            (key, known_rounds if known_rounds is not None else -1),
+        ).fetchone()
+        if saved:
+            task["history"] = saved["rounds"]
     if model := codex_identity(task):
         task.setdefault("actual_model", model)
     last = db.execute(
-        "SELECT id,state,reason,calls FROM task_runs WHERE task_id=%s ORDER BY id DESC LIMIT 1",
+        """SELECT id,state,reason,calls,attempt,EXISTS(SELECT 1 FROM usage_records WHERE run_id=r.id AND state='abandoned') abandoned,
+        ARRAY(SELECT u.id FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown' ORDER BY u.id) unresolved
+        FROM task_runs r WHERE task_id=%s ORDER BY id DESC LIMIT 1""",
         (key,),
     ).fetchone()
     if last:
         task.update(
             status=STATES[last["state"]], state=last["state"], run_id=last["id"]
         )
+        if last["abandoned"]:
+            task["abandoned"] = True
+        if last["unresolved"]:
+            task["unresolved"] = last["unresolved"]
         if last["reason"]:
             task["stage"] = last["reason"]
             if last["state"] in ("failed", "timeout", "interrupted", "waiting"):
@@ -129,6 +142,20 @@ def fetch(db, key, uid=None, lock=False):
 def checkpoint(db, task):
     from .resources import scrub
 
+    # Finished RSI trees are immutable. Avoid rewriting them on every branch update.
+    history = task.get("history")
+    if history:
+        previous = db.execute(
+            "select count from rsi_history where task_id=%s", (task["id"],)
+        ).fetchone()
+        if not previous or previous["count"] != len(history):
+            db.execute(
+                """INSERT INTO rsi_history(task_id,rounds,count) VALUES (%s,%s,%s)
+                 ON CONFLICT(task_id) DO UPDATE SET rounds=excluded.rounds,count=excluded.count""",
+                (task["id"], Json(scrub(history)), len(history)),
+            )
+        task = {**task, "_archived_rounds": len(history)}
+        task.pop("history")
     db.execute(
         "UPDATE tasks SET body=%s WHERE id=%s AND owner_id=%s",
         (
@@ -137,7 +164,7 @@ def checkpoint(db, task):
                     {
                         k: v
                         for k, v in task.items()
-                        if k not in ("owner_id", "run_id", "state")
+                        if k not in ("owner_id", "run_id", "state", "unresolved")
                     }
                 )
             ),

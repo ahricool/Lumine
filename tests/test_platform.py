@@ -51,7 +51,12 @@ def test_fencing_timeout_and_recovery(dsn):
     assert store.get(first["id"])["state"] == "waiting"
     with pytest.raises(ValueError):
         a.queue.enqueue(first["id"], 1, 1)
-    a.queue.enqueue(first["id"], 1, 1, "confirm")
+    pending = store.get(first["id"])
+    with pytest.raises(ValueError):
+        a.queue.enqueue(first["id"], 1, 1, "confirm")
+    a.queue.enqueue(
+        first["id"], 1, 1, "confirm", pending["run_id"], pending["unresolved"]
+    )
     assert a.queue.claim().row["id"] != lease["id"]
 
 

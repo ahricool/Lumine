@@ -111,7 +111,7 @@ class Runner:
                 task["pin"] = [digest([ssh.host, ssh.port]), digest(ssh.host_key)]
         with self.store.session() as db:
             user = db.execute(
-                "SELECT id,role FROM users WHERE id=%s", (uid,)
+                "SELECT id,role,enabled FROM users WHERE id=%s", (uid,)
             ).fetchone()
             authorize(db, user, task)
             db.execute(
@@ -213,11 +213,6 @@ class Runner:
             state, reason = "failed", "模型输出被截断"
         except ModelError as exc:
             state, reason = "failed", scrub(str(exc))
-            if any(
-                k in reason
-                for k in ("连接失败", "请求超时", "不可达", "Worker", "执行失败")
-            ):
-                state = "waiting"
         except Exception as exc:  # noqa: BLE001 - isolate failures, never log input
             logger.error("执行异常 %s", type(exc).__name__)
             state, reason = "waiting", "执行异常，结果未知，请核对后继续"

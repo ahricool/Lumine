@@ -16,7 +16,7 @@ from .auth import Sessions, User, router
 from .model import Agent
 from .resources import Strategy, Tags, scrub
 from .runner import Runner
-from .store import STATES, Store
+from .store import STATES, Store, fetch
 
 
 class NewTask(BaseModel):
@@ -43,6 +43,7 @@ class NewTask(BaseModel):
 
 
 class Run(BaseModel):
+    call_ids: list[int] = Field(default_factory=list, max_length=10000)
     expected: int | None = None
     rounds: int = Field(default=1, ge=1, le=10)
 
@@ -190,7 +191,8 @@ def create_app(dsn: str = "", agent: Agent | None = None):
 
     @app.get("/api/tasks/{key}")
     def state(key: str, user: User, known_rounds: int | None = None):
-        task = runner.store.get(key, user["uid"])
+        with runner.store.session() as db:
+            task = fetch(db, key, user["uid"], known_rounds=known_rounds)
         reason = runner.incompatibility(task)
         if known_rounds == len(task.get("history", [])):
             task.pop("history", None)
@@ -199,7 +201,9 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     @app.post("/api/tasks/{key}/{action}", status_code=202)
     async def control(
         key: str,
-        action: Literal["run", "resume", "retry", "confirm", "pause", "cancel"],
+        action: Literal[
+            "run", "resume", "retry", "confirm", "abandon", "pause", "cancel"
+        ],
         user: User,
         params: Run | None = None,
     ):
@@ -216,11 +220,17 @@ def create_app(dsn: str = "", agent: Agent | None = None):
                 task = await asyncio.to_thread(runner.store.get, key, uid)
             return scrub(task)
         task = await asyncio.to_thread(runner.store.get, key, uid)
-        if not task.get("strategy"):
+        if not task.get("strategy") and action != "abandon":
             require_model()
         return scrub(
             await asyncio.to_thread(
-                runner.queue.enqueue, key, uid, params.rounds, action, params.expected
+                runner.queue.enqueue,
+                key,
+                uid,
+                params.rounds,
+                action,
+                params.expected,
+                params.call_ids,
             )
         )
 

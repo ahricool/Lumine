@@ -99,7 +99,7 @@ def current_user(request: Request):
     with request.app.state.store.connect() as db:
         row = db.execute(
             """SELECT id, username, email, role, gender, avatar_version FROM users
-               WHERE id=%s AND session_version=%s AND password_hash IS NOT NULL""",
+               WHERE enabled AND id=%s AND session_version=%s AND password_hash IS NOT NULL""",
             (claims["uid"], claims["ver"]),
         ).fetchone()
     if not row:
@@ -139,7 +139,7 @@ def lookup(request: Request, body: Email):
     request.app.state.sessions.attempt(request, count=False)
     with request.app.state.store.connect() as db:
         user = db.execute(
-            "SELECT password_hash IS NULL FROM users WHERE email=%s",
+            "SELECT password_hash IS NULL FROM users WHERE enabled AND email=%s",
             (body.email.lower(),),
         ).fetchone()
     if not user:
@@ -165,7 +165,7 @@ def login(request: Request, response: Response, body: Login):
     ip = sessions.attempt(request)
     with request.app.state.store.connect() as db:
         row = db.execute(
-            "SELECT id, password_hash, session_version FROM users WHERE email=%s",
+            "SELECT id, password_hash, session_version FROM users WHERE enabled AND email=%s",
             (body.email.lower(),),
         ).fetchone()
         if not row:

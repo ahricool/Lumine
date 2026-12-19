@@ -2,10 +2,11 @@
 
 import asyncio
 import time
-from dataclasses import asdict
+from contextvars import ContextVar
 
+from .calls import mark_sent, reserve
 from .engine import finish, frozen, plan, rank, start
-from .model import ModelError, Truncated
+from .model import Agent, ModelError, Truncated, Uncertain
 from .runtime import Receipt, receipt
 from .scheduler import Lost
 from .store import checkpoint, event
@@ -18,6 +19,7 @@ class Execution:
         self.runtime = assignment.runtime
         self.task = assignment.task
         self.writes = asyncio.Lock()
+        self.answered = ContextVar("answered", default=None)
 
     def update(self, method, *args):
         with self.queue.fenced(self.lease) as (db, row):
@@ -25,80 +27,133 @@ class Execution:
                 raise Lost
             return method(db, row, *args)
 
-    def reserve(self, db, row, method):
-        if row["calls"] >= row["snapshot"]["calls"]:
-            raise ModelError("本次调用预算已用尽")
-        db.execute(
-            "UPDATE task_runs SET calls=calls+1,inflight=inflight+1 WHERE id=%s",
-            (row["id"],),
-        )
-        usage = db.execute(
-            "INSERT INTO usage_records(run_id,operation) VALUES(%s,%s) RETURNING id",
-            (row["id"], method),
-        ).fetchone()
-        event(
-            db,
-            row,
-            "call",
-            {
-                "propose": "生成候选",
-                "evaluate": "评估答案",
-                "rewrite": "策略改写",
-                "direct": "直接执行",
-            }[method],
-        )
+    def sending(self, db, row, usage, method):
+        mark_sent(db, row, usage)
+        operation = {
+            "propose": "生成候选",
+            "evaluate": "评估答案",
+            "rewrite": "策略改写",
+            "direct": "直接执行",
+        }[method]
         if row["snapshot"]["host"]["runtime"] == "codex":
             event(
                 db,
                 row,
                 "connect",
-                "发送到 Worker"
-                if row["snapshot"]["host"].get("transport") == "worker"
-                else "建立 SSH 连接",
-            )
-        return usage["id"]
-
-    def received(self, db, row, record, usage):
-        db.execute(
-            """UPDATE usage_records SET ended_at=clock_timestamp(),model=%(model)s,tokens=%(tokens)s,
-            cost_usd=%(cost)s WHERE id=%(id)s""",
-            {**asdict(record), "id": usage},
-        )
-        db.execute(
-            """UPDATE task_runs SET actual_model=coalesce(%s,actual_model)
-            WHERE id=%s""",
-            (record.model, row["id"]),
-        )
-        if record.model:
-            event(
-                db,
-                row,
-                "model",
-                record.model
+                operation
+                + " · "
                 + (
-                    " · " + str(record.tokens) + " tokens"
-                    if record.tokens is not None
-                    else ""
+                    "发送到 Worker"
+                    if row["snapshot"]["host"]["transport"] == "worker"
+                    else "建立 SSH 连接"
                 ),
             )
 
+    def received(self, record, state):
+        with self.queue.fenced(self.lease) as (db, row):
+            if row["overdue"]:
+                return
+            if not db.execute(
+                """UPDATE usage_records SET ended_at=clock_timestamp(),model=%s,tokens=%s,
+                cost_usd=%s,state=%s,stopped=true,received_at=clock_timestamp()
+                WHERE id=%s AND epoch=%s AND run_id=%s AND state IN ('running','sent')""",
+                (
+                    record.model,
+                    record.tokens,
+                    record.cost,
+                    state,
+                    record.call_id,
+                    row["epoch"],
+                    row["id"],
+                ),
+            ).rowcount:
+                raise Lost
+            db.execute(
+                """UPDATE task_runs SET actual_model=coalesce(%s,actual_model),inflight=inflight-%s WHERE id=%s""",
+                (record.model, int(state != "received"), row["id"]),
+            )
+            if record.model:
+                event(
+                    db,
+                    row,
+                    "model",
+                    record.model
+                    + (
+                        f" · {record.tokens} tokens"
+                        if record.tokens is not None
+                        else ""
+                    ),
+                )
+            if state != "received":
+                event(
+                    db,
+                    row,
+                    "call_end",
+                    f"调用 #{record.call_id} · "
+                    + ("已确认终止" if state == "cancelled" else "明确失败"),
+                )
+
     async def call(self, method, *args):
-        async with self.writes:
-            usage = await asyncio.to_thread(self.update, self.reserve, method)
-            self.task["calls"] += 1
-        record = Receipt()
+        delay = 0.08
+        while True:
+            usage = await asyncio.to_thread(
+                self.update, reserve, method, self.runtime.client
+            )
+            if usage:
+                break
+            if delay == 0.08:
+                await asyncio.to_thread(
+                    self.update, event, "capacity", "等待主机或账号池调用名额"
+                )
+            await asyncio.sleep(delay)
+            delay = min(0.75, delay * 1.4)
+        await asyncio.to_thread(self.update, self.sending, usage, method)
+        self.task["calls"] += 1
+        record = Receipt(call_id=usage)
         token = receipt.set(record)
+        outcome = None
         try:
-            return await self.runtime.execute(method, self.task, *args)
+            value = await self.runtime.execute(method, self.task, *args)
+            outcome = "received"
+            return value
+        except Truncated:
+            outcome = "received" if method == "propose" else "failed"
+            raise
+        except Uncertain:
+            raise
+        except ModelError:
+            outcome = "cancelled" if record.cancelled else "failed"
+            raise
+        except asyncio.CancelledError:
+            if record.cancelled or not isinstance(self.runtime.client, Agent):
+                outcome = "cancelled"
+            raise
         finally:
             receipt.reset(token)
-            async with self.writes:
-                await asyncio.to_thread(self.update, self.received, record, usage)
+            if outcome:
+                await asyncio.to_thread(self.received, record, outcome)
+                if outcome == "received":
+                    self.answered.set(usage)
 
     async def save(self, output="", *, answered=False):
+        usage = self.answered.get()
+
         def persist(db, row, task):
             # A response is safe to resume past only once its checkpoint commits.
             if answered:
+                if (
+                    not usage
+                    or not db.execute(
+                        """UPDATE usage_records SET state='committed'
+                    WHERE id=%s AND run_id=%s AND epoch=%s AND state='received'""",
+                        (usage, row["id"], row["epoch"]),
+                    ).rowcount
+                ):
+                    raise Lost
+                db.execute(
+                    "UPDATE hosts SET last_execution=clock_timestamp() WHERE id=%s",
+                    (row["host_id"],),
+                )
                 db.execute(
                     "UPDATE task_runs SET inflight=inflight-1 WHERE id=%s", (row["id"],)
                 )
@@ -110,7 +165,14 @@ class Execution:
         import copy
 
         async with self.writes:
-            await asyncio.to_thread(self.update, persist, copy.deepcopy(self.task))
+            await asyncio.to_thread(
+                self.update,
+                persist,
+                copy.deepcopy(
+                    self.task, {id(self.task["history"]): self.task["history"]}
+                ),
+            )
+            self.answered.set(None)
 
     async def run(self):
         task = self.task

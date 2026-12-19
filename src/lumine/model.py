@@ -20,6 +20,10 @@ class ModelError(Exception):
     pass
 
 
+class Uncertain(ModelError):
+    """Transport lost after dispatch. Do not infer remote termination."""
+
+
 class Truncated(ModelError):
     """A cut-off proposal is an evaluated failure, not a valid answer."""
 
@@ -92,6 +96,11 @@ class Agent:
                     output_schema(schema) if schema else None,
                 )
             except ValueError as exc:
+                if any(
+                    x in str(exc)
+                    for x in ("连接失败", "请求超时", "断线", "Worker 未", "结果未知")
+                ):
+                    raise Uncertain(str(exc)) from None
                 raise ModelError(str(exc)) from None
             if self.ssh.model and self.ssh.model != model:
                 raise ModelError("Codex 返回模型与指定值不一致")
@@ -125,7 +134,9 @@ class Agent:
                 },
             }
         try:
-            async with httpx.AsyncClient(timeout=150, trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=getattr(self, "timeout", 150), trust_env=False
+            ) as client:
                 response = await client.post(
                     self.url + "/chat/completions", json=body, headers=headers
                 )
@@ -147,7 +158,7 @@ class Agent:
                 f"模型请求失败（HTTP {exc.response.status_code}），请检查模型配置和上下文长度。"
             ) from None
         except httpx.HTTPError:
-            raise ModelError("模型服务不可达或已超时，请检查服务端模型地址。") from None
+            raise Uncertain("模型服务不可达或已超时，请检查服务端模型地址。") from None
         except (KeyError, IndexError, AttributeError, TypeError, ValueError):
             raise ModelError("模型响应不符合 Chat Completions 格式。") from None
 

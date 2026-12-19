@@ -7,6 +7,7 @@
 import asyncio
 import json
 import os
+import random
 import signal
 import sys
 from pathlib import Path
@@ -14,10 +15,16 @@ from urllib.parse import urlsplit
 
 import websockets
 
+VERSION = "2.0.0"
+PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
 
-async def invoke(name, request):
+class Cancelled(Exception):
+    """The wrapper confirmed that the CLI process was reaped."""
+
+
+async def invoke(name, request, stop=None):
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-I",
@@ -27,14 +34,26 @@ async def invoke(name, request):
         stderr=asyncio.subprocess.DEVNULL,
         env={k: v for k, v in os.environ.items() if not k.startswith("LUMINE_")},
     )
+
+    async def interrupt():
+        await stop.wait()
+        proc.stdin.close()
+
+    watcher = None
     try:
         proc.stdin.write((json.dumps(request) + "\n").encode())
         await proc.stdin.drain()
+        if stop is not None:
+            watcher = asyncio.create_task(interrupt())
         data = await proc.stdout.read()
-        if await proc.wait():
+        if await proc.wait() == 130 and stop and stop.is_set():
+            raise Cancelled
+        if proc.returncode:
             raise ValueError
         return json.loads(data)
     finally:
+        if watcher:
+            watcher.cancel()
         proc.stdin.close()
         if proc.returncode is None:
             try:
@@ -48,8 +67,9 @@ async def serve(ws, path, dirs):
     jobs = {}
     refresh = asyncio.Event()
 
-    async def call(msg):
-        key = msg["id"]
+    async def call(msg, ids, stop):
+        result = {}
+        await ws.send(json.dumps({"type": "started", **ids}))
         try:
             body = msg["payload"]
             directory = body.get("directory")
@@ -61,18 +81,25 @@ async def serve(ws, path, dirs):
                 "schema": body["schema"],
                 "model": body.get("model"),
                 "directory": directory or None,
+                "timeout": body.get("timeout", 180),
             }
-            output = await invoke("codex_host.py", request)
+            if stop.is_set():
+                raise Cancelled
+            output = await invoke("codex_host.py", request, stop)
+            result = {"type": "result", "output": output}
+        except Cancelled:
+            result = {"type": "cancelled"}
         except (OSError, ValueError, TypeError, KeyError):
-            output = None
+            result = {"type": "unknown" if stop.is_set() else "failed"}
         try:
-            await ws.send(json.dumps({"type": "result", "id": key, "output": output}))
+            await ws.send(json.dumps({**result, **ids}))
         except websockets.ConnectionClosed:
             pass
 
     async def heartbeat():
         while True:
             data = await invoke("probe.py", {"path": path, "directories": dirs})
+            data["active"] = len(jobs)
             pong = await ws.ping()
             data["latency"] = round(await asyncio.wait_for(pong, 5) * 1000)
             await ws.send(json.dumps({"type": "health", "data": data}))
@@ -89,11 +116,20 @@ async def serve(ws, path, dirs):
                 refresh.set()
                 continue
             key = msg["id"]
-            if msg["type"] == "cancel" and key in jobs:
-                jobs[key].cancel()
+            ids = {k: msg[k] for k in ("id", "run_id", "epoch", "call_id")}
+            if msg["type"] == "cancel" and key in jobs and ids == jobs[key][0]:
+                jobs[key][1].set()
             elif msg["type"] == "call" and key not in jobs:
-                jobs[key] = asyncio.create_task(call(msg))
-                jobs[key].add_done_callback(lambda j, k=key: jobs.pop(k, None))
+                stop = asyncio.Event()
+                task = asyncio.create_task(call(msg, ids, stop))
+                jobs[key] = (ids, stop, task)
+
+                def finished(task, key=key):
+                    jobs.pop(key, None)
+                    if not task.cancelled():
+                        task.exception()
+
+                task.add_done_callback(finished)
 
     loops = [asyncio.create_task(f()) for f in (heartbeat, listen)]
     try:
@@ -102,9 +138,14 @@ async def serve(ws, path, dirs):
             if exc := j.exception():
                 print("连接结束", type(exc).__name__, flush=True)
     finally:
-        for j in [*loops, *jobs.values()]:
+        for j in loops:
             j.cancel()
-        await asyncio.gather(*loops, *jobs.values(), return_exceptions=True)
+        pending = list(jobs.values())
+        for _, stop, _ in pending:
+            stop.set()
+        await asyncio.gather(
+            *loops, *(job for _, _, job in pending), return_exceptions=True
+        )
 
 
 async def main():
@@ -122,11 +163,17 @@ async def main():
         raise SystemExit("远程连接请使用 wss")
     path = os.getenv("LLM_CLI_CODEX_PATH", "~/.local/bin/codex")
     dirs = list(filter(None, os.getenv("LUMINE_WORKER_DIRS", "").split(os.pathsep)))
+    delay = 1
     while True:
+        since = asyncio.get_running_loop().time()
         try:
             async with websockets.connect(
                 url,
-                additional_headers={"Authorization": "Bearer " + token},
+                additional_headers={
+                    "Authorization": "Bearer " + token,
+                    "X-Lumine-Protocol": PROTOCOL,
+                    "X-Lumine-Worker": VERSION,
+                },
                 max_size=4 * 1024**2,
                 ping_timeout=15,
             ) as ws:
@@ -139,7 +186,10 @@ async def main():
             ValueError,
         ) as exc:
             print("Worker 已断开", type(exc).__name__, flush=True)
-        await asyncio.sleep(3)
+        if asyncio.get_running_loop().time() - since > 30:
+            delay = 1
+        await asyncio.sleep(random.uniform(0.5, 1.5) * delay)
+        delay = min(40, delay * 2)
 
 
 if __name__ == "__main__":

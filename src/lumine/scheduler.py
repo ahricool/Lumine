@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
+from .calls import confirm, reconcile
 from .inventory import readiness, resources
 from .resources import scrub, visible
 from .runtime import Model, build
@@ -38,6 +39,15 @@ def release(db, row, state, reason):
 
 
 def authorize(db, user, task):
+    if not user or not user["enabled"]:
+        raise PermissionError
+    # Legacy create/run implicitly selects the default Agent. Enforce both grants.
+    if not task.get("strategy") and not task.get("agent_id"):
+        key = db.execute("SELECT default_agent FROM scheduler_settings").fetchone()[
+            "default_agent"
+        ]
+        task = {**task, "agent_id": key}
+
     for field, table in (("host_id", "hosts"), ("agent_id", "agents")):
         if key := task.get(field):
             item = db.execute(f"SELECT * FROM {table} WHERE id=%s", (key,)).fetchone()
@@ -68,10 +78,20 @@ class Scheduler:
         self.store = runner.store
         self.worker = uuid4().hex
 
-    def enqueue(self, key, uid, rounds, action="run", expected=None):
+    def enqueue(self, key, uid, rounds, action="run", expected=None, call_ids=None):
         with self.store.session() as db:
             task = fetch(db, key, uid, True)
             state = task["state"]
+            if task.get("abandoned"):
+                raise ValueError("已明确放弃，不可再次执行")
+            pending = task.get("unresolved")
+            confirm(db, task, action, expected, call_ids)
+            if action == "abandon":
+                db.execute(
+                    "UPDATE task_runs SET state='cancelled',reason='已人工核对并放弃任务' WHERE id=%s",
+                    (expected,),
+                )
+                return fetch(db, key, uid)
             allowed = {
                 "run": (
                     "pending",
@@ -83,7 +103,16 @@ class Scheduler:
                 ),
                 "retry": ("failed", "timeout", "cancelled"),
                 "resume": ("paused",),
-                "confirm": ("waiting", "interrupted"),
+                "confirm": (
+                    "waiting",
+                    "interrupted",
+                    "timeout",
+                    "cancelled",
+                    "paused",
+                    "failed",
+                )
+                if pending
+                else ("waiting", "interrupted"),
             }
             if state not in allowed.get(action, ()) or (
                 expected is not None and task.get("run_id") != expected
@@ -92,9 +121,13 @@ class Scheduler:
             if reason := self.runner.incompatibility(task):
                 raise ValueError(reason)
             user = db.execute(
-                "SELECT id,role FROM users WHERE id=%s", (uid,)
+                "SELECT id,role,enabled FROM users WHERE id=%s", (uid,)
             ).fetchone()
             authorize(db, user, task)
+            attempt = db.execute(
+                "SELECT coalesce(max(attempt),0)+1 n FROM task_runs WHERE task_id=%s",
+                (key,),
+            ).fetchone()["n"]
             req = {
                 k: task.get(k)
                 for k in (
@@ -122,9 +155,9 @@ class Scheduler:
             task.pop("result", None)
             checkpoint(db, task)
             row = db.execute(
-                """INSERT INTO task_runs(task_id,owner_id,priority,requirements,state)
-                VALUES(%s,%s,%s,%s,'queued') RETURNING *""",
-                (key, uid, task.get("priority", 0), Jsonb(req)),
+                """INSERT INTO task_runs(task_id,owner_id,priority,requirements,state,attempt)
+                VALUES(%s,%s,%s,%s,'queued',%s) RETURNING *""",
+                (key, uid, task.get("priority", 0), Jsonb(req), attempt),
             ).fetchone()
             if state != "pending":
                 event(
@@ -171,7 +204,14 @@ class Scheduler:
                 row and not pause and state in ("paused", "waiting", "interrupted")
             ):
                 target = "paused" if pause else "cancelled"
-                release(db, row, target, STATES[target])
+                release(
+                    db,
+                    row,
+                    target,
+                    "已停止排队，外部调用仍待核对"
+                    if task.get("unresolved")
+                    else STATES[target],
+                )
             elif (
                 not pause and not row and state in ("pending", "paused", "interrupted")
             ):
@@ -188,11 +228,11 @@ class Scheduler:
         ) in db.execute("""SELECT * FROM task_runs WHERE expires<=clock_timestamp()
               ORDER BY id FOR UPDATE SKIP LOCKED""").fetchall():
             state = row["state"]
-            if state in ("pausing", "cancelling"):
+            if reconcile(db, row):
+                release(db, row, "waiting", "执行权过期，调用结果未知，核对后方可重试")
+            elif state in ("pausing", "cancelling"):
                 target = "paused" if state == "pausing" else "cancelled"
                 release(db, row, target, STATES[target])
-            elif row["inflight"]:
-                release(db, row, "waiting", "执行权过期，调用结果未知，确认后方可重试")
             elif db.execute(
                 "SELECT clock_timestamp()>=%s expired", (row["deadline"],)
             ).fetchone()["expired"]:
@@ -299,13 +339,13 @@ class Scheduler:
                 """DELETE FROM worker_links WHERE heartbeat<now()-interval '30 seconds'"""
             )
             db.execute(
-                """DELETE FROM worker_requests WHERE created_at<now()-interval '5 minutes'"""
+                """DELETE FROM worker_requests q WHERE created_at<now()-interval '5 minutes' AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.id=q.run_id AND r.epoch=q.epoch AND r.worker IS NOT NULL)"""
             )
             settings = db.execute("SELECT * FROM scheduler_settings").fetchone()
             busy = db.execute(
                 "SELECT count(*) n FROM task_runs WHERE worker IS NOT NULL"
             ).fetchone()["n"]
-            pending = db.execute("""SELECT r.*,u.role,u.quota,t.binding,
+            pending = db.execute("""SELECT r.*,u.role,u.enabled,u.quota,t.binding,
                 (SELECT count(*) FROM task_runs b WHERE b.owner_id=r.owner_id AND worker IS NOT NULL) used
                 FROM task_runs r JOIN users u ON u.id=r.owner_id JOIN tasks t ON t.id=r.task_id
                 WHERE r.state='queued'
@@ -323,7 +363,9 @@ class Scheduler:
                     release(db, row, "timeout", "恢复前已达到时间预算")
                     continue
                 choice = None
-                if busy >= settings["capacity"]:
+                if not row["enabled"]:
+                    reason = "账号已停用"
+                elif busy >= settings["capacity"]:
                     reason = "系统并发已满"
                 elif row["used"] >= row["quota"]:
                     reason = "用户并发配额已满"
@@ -363,7 +405,7 @@ class Scheduler:
                     expires=clock_timestamp()+make_interval(secs=>%s),
                     deadline=least(deadline,coalesce(started_at,clock_timestamp())+make_interval(secs=>%s)),
                     started_at=coalesce(started_at,clock_timestamp()),host_id=%s,agent_id=%s,
-                    snapshot=%s,state='assigned',reason='' WHERE id=%s
+                    snapshot=%s,state='assigned',reason='',dispatch_reason=%s WHERE id=%s
                     RETURNING *,extract(epoch from deadline-clock_timestamp()) remaining_time""",
                     (
                         self.worker,
@@ -372,6 +414,7 @@ class Scheduler:
                         h["id"],
                         a["id"],
                         Jsonb(snapshot),
+                        reason,
                         row["id"],
                     ),
                 ).fetchone()
@@ -397,6 +440,9 @@ class Scheduler:
                 event(db, row, "assigned", reason)
                 event(db, row, "lease", f"获取执行权 · 版本 {row['epoch']}")
                 task.update(state="assigned", status="已分配", stage=reason)
+                if hasattr(runtime.client, "ssh"):
+                    runtime.client.ssh.timeout = seconds
+                runtime.client.timeout = seconds
                 if h["config"]["transport"] == "worker":
                     runtime.client.ssh.store = self.store
                     runtime.client.ssh.lease = row
@@ -454,8 +500,10 @@ class Scheduler:
                 reason = STATES[state]
             elif row["overdue"]:
                 state, reason = "timeout", "任务执行超时"
-            if state == "interrupted" and row["inflight"]:
-                state, reason = "waiting", reason + "，调用结果未知，请确认后继续"
+            if reconcile(db, row):
+                if state != "timeout":
+                    state = "waiting"
+                reason = "存在未确认的外部调用，请先核对结果与费用"
             if state == "completed":
                 result = task.get("result") or (
                     (task["history"][-1].get("best") or {}).get("answer")

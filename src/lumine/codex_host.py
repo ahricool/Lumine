@@ -18,6 +18,7 @@ def main(timeout=180):
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     # A single JSON line carries all data. EOF after that means the caller left.
     request = json.loads(sys.stdin.buffer.readline())
+    timeout = max(1, min(int(request.get("timeout", timeout)), 86400))
     args = [
         os.path.expanduser(request["path"]),
         "exec",

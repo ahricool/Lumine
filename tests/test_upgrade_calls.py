@@ -59,15 +59,15 @@ def legacy(agent, model):
         settings.append("codex")
     world = start(None)
     world["nodes"] = [
-        dict(
-            step=1,
-            round=1,
-            branch=0,
-            depth=1,
-            answer="prior",
-            feedback="good",
-            score=87,
-        )
+        {
+            "step": 1,
+            "round": 1,
+            "branch": 0,
+            "depth": 1,
+            "answer": "prior",
+            "feedback": "good",
+            "score": 87,
+        }
     ]
     task = dict(
         PARAMS,

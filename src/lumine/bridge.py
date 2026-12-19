@@ -4,13 +4,16 @@ across ASGI processes. Sent requests are never replayed on reconnect.
 
 import asyncio
 import os
+import re
 import secrets
+from contextlib import suppress
 from uuid import uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from psycopg.types.json import Jsonb
 
 from .resources import scrub
+from .runtime import receipt
 
 router = APIRouter()
 
@@ -51,13 +54,14 @@ class WorkerChannel:
     def send(self, payload):
         with self.store.session() as db:
             row = db.execute(
-                """INSERT INTO worker_requests(session,run_id,epoch,payload)
-                SELECT w.session,r.id,r.epoch,%s FROM worker_links w JOIN task_runs r ON r.host_id=w.host_id
+                """INSERT INTO worker_requests(session,run_id,epoch,payload,call_id)
+                SELECT w.session,r.id,r.epoch,%s,%s FROM worker_links w JOIN task_runs r ON r.host_id=w.host_id
                 WHERE r.id=%s AND r.epoch=%s AND r.worker=%s AND r.state='running'
-                AND r.expires>clock_timestamp() AND w.heartbeat>now()-interval '20 seconds'
+                AND r.expires>clock_timestamp() AND w.protocol=2 AND w.heartbeat>now()-interval '20 seconds'
                 RETURNING id""",
                 (
                     Jsonb(payload),
+                    receipt.get().call_id,
                     self.lease["id"],
                     self.lease["epoch"],
                     self.lease["worker"],
@@ -79,6 +83,15 @@ class WorkerChannel:
                 raise ValueError("Worker 已断线，结果未知")
             return row["response"]
 
+    def cancel(self, key):
+        with self.store.session() as db:
+            row = db.execute(
+                """UPDATE worker_requests SET cancelling=true
+                WHERE id=%s RETURNING sent""",
+                (key,),
+            ).fetchone()
+            return row and not row["sent"]
+
     async def chat(self, prompt, schema):
         key = await asyncio.to_thread(
             self.send,
@@ -87,17 +100,36 @@ class WorkerChannel:
                 "schema": schema,
                 "model": self.model,
                 "directory": self.directory,
+                "timeout": self.lease["snapshot"]["seconds"],
             },
         )
         try:
-            async with asyncio.timeout(200):
+            async with asyncio.timeout(self.lease["snapshot"]["seconds"] + 10):
                 while True:
                     await asyncio.sleep(0.15)
                     result = await asyncio.to_thread(self.receive, key)
                     if result:
+                        if result.get("cancelled"):
+                            receipt.get().cancelled = True
+                            raise ValueError("Worker 已确认终止")
+                        if result.get("unknown"):
+                            raise ValueError("Worker 结果未知")
                         if result.get("error"):
                             raise ValueError("Worker 执行失败，请检查本地 CLI")
                         return result["output"]
+        except asyncio.CancelledError:
+            # Keep the request until the authenticated worker confirms process exit.
+            with suppress(ValueError, TimeoutError):
+                async with asyncio.timeout(4):
+                    if await asyncio.to_thread(self.cancel, key):
+                        receipt.get().cancelled = True
+                    else:
+                        while not (
+                            result := await asyncio.to_thread(self.receive, key)
+                        ):
+                            await asyncio.sleep(0.1)
+                        receipt.get().cancelled = bool(result.get("cancelled"))
+            raise
         except TimeoutError:
             raise ValueError("Worker 请求超时") from None
         finally:
@@ -110,7 +142,11 @@ class Link:
         self.host = host
         self.session = uuid4().hex
 
-    def attach(self, auth):
+    def attach(self, auth, protocol, version):
+        if str(protocol) != "2" or not re.fullmatch(
+            r"2[.]\d{1,5}(?:[.]\d{1,5})?", version
+        ):
+            return False
         with self.store.session() as db:
             row = db.execute(
                 "SELECT config FROM hosts WHERE id=%s FOR UPDATE", (self.host,)
@@ -131,12 +167,16 @@ class Link:
                 return False
             db.execute("DELETE FROM worker_links WHERE host_id=%s", (self.host,))
             db.execute(
-                "INSERT INTO worker_links(host_id,session,heartbeat) VALUES(%s,%s,now())",
-                (self.host, self.session),
+                "INSERT INTO worker_links(host_id,session,heartbeat,protocol,version) VALUES(%s,%s,now(),2,%s)",
+                (self.host, self.session, version),
+            )
+            db.execute(
+                """UPDATE hosts SET checked_at=NULL,health='{}' WHERE id=%s""",
+                (self.host,),
             )
             return True
 
-    def detach(self):
+    def detach(self, reason="Worker 已断线"):
         with self.store.session() as db:
             db.execute("SELECT 1 FROM hosts WHERE id=%s FOR UPDATE", (self.host,))
             if db.execute(
@@ -144,8 +184,8 @@ class Link:
             ).rowcount:
                 db.execute(
                     """UPDATE hosts SET health='{"online":false,"error":"Worker 已断线"}',
-                    checked_at=now() WHERE id=%s""",
-                    (self.host,),
+                    checked_at=now(),last_disconnect=%s WHERE id=%s""",
+                    (reason, self.host),
                 )
 
     def accept(self, msg):
@@ -167,6 +207,8 @@ class Link:
                         "version",
                         "directories",
                         "latency",
+                        "active",
+                        "warning",
                     )
                     if k in data
                 }
@@ -182,18 +224,53 @@ class Link:
                     "UPDATE worker_links SET heartbeat=now() WHERE session=%s",
                     (self.session,),
                 )
-            elif msg["type"] == "result":
+            elif msg["type"] in ("started", "result", "cancelled", "unknown", "failed"):
+                if not all(
+                    type(msg.get(k)) is int and 0 < msg[k] < 2**63
+                    for k in ("id", "run_id", "epoch", "call_id")
+                ):
+                    return
+                params = (
+                    self.session,
+                    msg["id"],
+                    msg["run_id"],
+                    msg["epoch"],
+                    msg["call_id"],
+                )
+                q = db.execute(
+                    """SELECT q.id FROM worker_requests q
+                    JOIN task_runs r ON q.run_id=r.id JOIN worker_links w ON q.session=w.session
+                    WHERE q.session=%s AND q.id=%s AND q.run_id=%s AND q.epoch=%s AND q.call_id=%s
+                    AND q.sent AND q.response IS NULL AND r.epoch=q.epoch AND r.expires>clock_timestamp()
+                    AND r.host_id=w.host_id AND r.state IN ('running','pausing','cancelling')
+                    FOR UPDATE OF q""",
+                    params,
+                ).fetchone()
+                if not q:
+                    return
+                if msg["type"] == "started":
+                    db.execute(
+                        "UPDATE usage_records SET state='running' WHERE id=%s AND state='sent'",
+                        (msg["call_id"],),
+                    )
+                    return
                 output = msg.get("output")
-                valid = (
-                    isinstance(output, list)
+                if (
+                    msg["type"] == "result"
+                    and isinstance(output, list)
                     and len(output) == 3
                     and all(isinstance(v, str) and v.strip() for v in output)
-                )
-                result = {"output": scrub(output)} if valid else {"error": True}
+                ):
+                    result = {"output": scrub(output)}
+                elif msg["type"] == "cancelled":
+                    result = {"cancelled": True}
+                elif msg["type"] == "failed":
+                    result = {"error": True}
+                else:
+                    result = {"unknown": True}
                 db.execute(
-                    """UPDATE worker_requests SET response=%s,payload=NULL
-                    WHERE session=%s AND id=%s AND sent AND response IS NULL""",
-                    (Jsonb(result), self.session, msg["id"]),
+                    "UPDATE worker_requests SET response=%s,payload=NULL WHERE id=%s",
+                    (Jsonb(result), q["id"]),
                 )
 
     def outgoing(self):
@@ -209,8 +286,8 @@ class Link:
                 (self.session,),
             ).rowcount
             rows = db.execute(
-                """SELECT q.id,q.sent,q.payload FROM worker_requests q JOIN task_runs r ON r.id=q.run_id
-                WHERE q.session=%s AND q.response IS NULL AND q.epoch=r.epoch AND r.expires>clock_timestamp()
+                """SELECT q.id,q.sent,q.payload,q.call_id,q.run_id,q.epoch FROM worker_requests q JOIN task_runs r ON r.id=q.run_id
+                WHERE q.session=%s AND NOT q.cancelling AND q.response IS NULL AND q.epoch=r.epoch AND r.expires>clock_timestamp()
                 AND r.deadline>clock_timestamp() AND r.state='running' FOR UPDATE OF q""",
                 (self.session,),
             ).fetchall()
@@ -227,7 +304,10 @@ class Link:
 async def worker(socket: WebSocket, host: int):
     link = Link(socket.app.state.store, host)
     if not await asyncio.to_thread(
-        link.attach, socket.headers.get("authorization", "")
+        link.attach,
+        socket.headers.get("authorization", ""),
+        socket.headers.get("x-lumine-protocol"),
+        socket.headers.get("x-lumine-worker", ""),
     ):
         await socket.close(code=1008)
         return
@@ -237,7 +317,7 @@ async def worker(socket: WebSocket, host: int):
             await asyncio.to_thread(link.accept, await socket.receive_json())
 
     async def outgoing():
-        active = set()
+        active = {}
         while True:
             rows = await asyncio.to_thread(link.outgoing)
             if rows is None:
@@ -246,29 +326,37 @@ async def worker(socket: WebSocket, host: int):
             rows, refresh = rows
             if refresh:
                 await socket.send_json({"type": "probe"})
-            current = {r["id"] for r in rows}
-            for key in active - current:
-                await socket.send_json({"type": "cancel", "id": key})
+            current = {
+                r["id"]: {k: r[k] for k in ("id", "call_id", "run_id", "epoch")}
+                for r in rows
+            }
+            for key in active.keys() - current.keys():
+                await socket.send_json({"type": "cancel", **active[key]})
             for row in rows:
                 if not row["sent"]:
                     await socket.send_json(
-                        {"type": "call", "id": row["id"], "payload": row["payload"]}
+                        {
+                            "type": "call",
+                            **current[row["id"]],
+                            "payload": row["payload"],
+                        }
                     )
             active = current
             await asyncio.sleep(0.2)
 
     jobs = []
+    reason = "连接已替换或心跳过期"
     try:
         await socket.accept()
         jobs = [asyncio.create_task(c()) for c in (incoming, outgoing)]
         done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
         for j in done:
             if exc := j.exception():
-                print("连接结束", type(exc).__name__, flush=True)
+                reason = "连接中断 · " + type(exc).__name__
     except WebSocketDisconnect:
         pass
     finally:
         for j in jobs:
             j.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
-        await asyncio.to_thread(link.detach)
+        await asyncio.to_thread(link.detach, reason)

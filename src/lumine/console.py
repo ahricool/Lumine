@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
@@ -28,11 +28,84 @@ def admin(user: User):
 Admin = Annotated[dict, Depends(admin)]
 
 
-def audit(db, user, action, target=None):
+def audit(db, user, action, target=None, details=None):
     db.execute(
-        "INSERT INTO audit_logs(actor,action,target) VALUES(%s,%s,%s)",
-        (user["uid"], action, target),
+        "INSERT INTO audit_logs(actor,action,target,details) VALUES(%s,%s,%s,%s)",
+        (user["uid"], action, target, Jsonb(details or {})),
     )
+
+
+def guard_admin(db, user):
+    db.execute("select pg_advisory_xact_lock(70701)")
+    if not db.execute(
+        "SELECT 1 FROM users WHERE id=%s AND enabled AND role='admin'", (user["uid"],)
+    ).fetchone():
+        raise PermissionError
+
+
+class AccountSettings(BaseModel):
+    enabled: bool
+    quota: int = Field(ge=0, le=500)
+    role: Literal["admin", "user"]
+
+
+@router.get("/users")
+def accounts(request: Request, user: Admin, before: int | None = None):
+    with request.app.state.store.session() as db:
+        users = db.execute("""SELECT u.id,u.username,u.email,u.enabled,u.role,u.quota,
+            count(r.id) FILTER(WHERE r.worker IS NOT NULL) running,coalesce(sum(r.calls),0) calls,
+            (SELECT count(*) FROM usage_records c JOIN task_runs t ON t.id=c.run_id
+                WHERE t.owner_id=u.id AND c.state IN ('sent','running')) active
+            FROM users u LEFT JOIN task_runs r ON u.id=r.owner_id GROUP BY u.id ORDER BY u.id""").fetchall()
+        logs = db.execute(
+            """SELECT * FROM audit_logs WHERE id<%s AND action NOT LIKE 'calls.%%'
+                   ORDER BY id DESC LIMIT 50""",
+            (before or 2**63 - 1,),
+        ).fetchall()
+        return scrub({"users": users, "audit": logs})
+
+
+@router.post("/users/{key}")
+def configure_user(key: int, request: Request, user: Admin, body: AccountSettings):
+    with request.app.state.store.session() as db:
+        guard_admin(db, user)
+        old = db.execute(
+            "SELECT enabled,quota,role FROM users WHERE id=%s FOR UPDATE", (key,)
+        ).fetchone()
+        if not old:
+            raise HTTPException(404, "用户不存在")
+        if key == user["uid"] and (not body.enabled or body.role != "admin"):
+            raise ValueError("不可停用或降级当前管理员")
+        invalidate = old["enabled"] != body.enabled or old["role"] != body.role
+        db.execute(
+            "UPDATE users SET enabled=%s,quota=%s,role=%s,session_version=session_version+%s WHERE id=%s",
+            (body.enabled, body.quota, body.role, int(invalidate), key),
+        )
+        audit(
+            db, user, "users.update", key, {"before": old, "after": body.model_dump()}
+        )
+        return {"ok": True}
+
+
+def grants(cfg):
+    return {
+        k: cfg.get(k)
+        for k in (
+            "name",
+            "users",
+            "shared",
+            "enabled",
+            "archived",
+            "capacity",
+            "host_id",
+            "call_capacity",
+            "pool_capacity",
+            "pool",
+            "maintenance",
+            "accepting",
+        )
+        if k in cfg
+    }
 
 
 def configure(request, user, table, body, key):
@@ -40,7 +113,11 @@ def configure(request, user, table, body, key):
     if scrub(cfg) != cfg:
         raise ValueError("请使用服务端凭据引用，勿填写敏感信息")
     with request.app.state.store.session() as db:
-        db.execute("select pg_advisory_xact_lock(70701)")
+        guard_admin(db, user)
+        if body.users and db.execute(
+            "SELECT count(*) n FROM users WHERE id=ANY(%s)", (body.users,)
+        ).fetchone()["n"] != len(body.users):
+            raise ValueError("授权用户不存在或重复")
         old = None
         if key:
             old = db.execute(
@@ -125,6 +202,7 @@ def configure(request, user, table, body, key):
             user,
             table + (".archive" if body.archived else ".update" if old else ".create"),
             key,
+            {"before": grants(old["config"]) if old else {}, "after": grants(cfg)},
         )
     return {"id": key}
 
@@ -175,13 +253,13 @@ class Settings(BaseModel):
 @router.post("/settings")
 def settings(request: Request, user: Admin, body: Settings):
     with request.app.state.store.session() as db:
-        db.execute("select pg_advisory_xact_lock(70701)")
+        guard_admin(db, user)
         db.execute(
             "UPDATE scheduler_settings SET strategy=%s,capacity=%s",
             (body.strategy, body.capacity),
         )
         db.execute("UPDATE users SET quota=%s WHERE id=%s", (body.quota, user["uid"]))
-        audit(db, user, "settings.update")
+        audit(db, user, "settings.update", details=body.model_dump())
     return {"ok": True}
 
 
@@ -260,7 +338,9 @@ def overview(request: Request, user: User):
             (uid,),
         ).fetchall()
         logs = (
-            db.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 25").fetchall()
+            db.execute(
+                "SELECT * FROM audit_logs WHERE action NOT LIKE 'calls.%' ORDER BY id DESC LIMIT 25"
+            ).fetchall()
             if privileged
             else []
         )
@@ -370,9 +450,9 @@ def runs(
 ):
     with request.app.state.store.session() as db:
         rows = db.execute(
-            """SELECT r.id,r.task_id,r.host_id,r.agent_id,r.state,r.reason,r.snapshot,r.calls,
+            """SELECT r.id,r.task_id,r.host_id,r.agent_id,r.state,r.reason,r.snapshot,r.calls,r.epoch,r.dispatch_reason,r.attempt,
             r.created_at,r.started_at,r.ended_at,r.actual_model,a.content,
-            (SELECT json_agg(u ORDER BY id) FROM usage_records u WHERE u.run_id=r.id) usage
+            (SELECT json_agg(to_jsonb(u)-'credential'-'pool' ORDER BY id) FROM usage_records u WHERE u.run_id=r.id) usage
             FROM task_runs r LEFT JOIN artifacts a ON a.run_id=r.id
             WHERE r.task_id=%s AND r.owner_id=%s AND r.id<%s ORDER BY r.id DESC LIMIT %s""",
             (key, user["uid"], before or 2**63 - 1, limit),

@@ -27,6 +27,9 @@ class Resource(BaseModel):
 
 
 class Host(Resource):
+    call_capacity: int | None = Field(None, ge=1, le=500)
+    pool: str = Field("", pattern=r"^[A-Za-z0-9_.-]{0,64}$")
+    pool_capacity: int | None = Field(None, ge=1, le=500)
     transport: Literal["ssh", "worker", "http"] = "ssh"
     runtime: Literal["api", "codex"]
     address: str = Field("", max_length=255, pattern=r"^[a-zA-Z0-9:._-]*$")
@@ -96,7 +99,17 @@ def defaults(agent):
     limit = 2
     if ssh:
         try:
-            limit = min(100, max(1, int(os.getenv("LUMINE_CODEX_CONCURRENCY") or 1)))
+            limit = min(
+                100,
+                max(
+                    1,
+                    int(
+                        os.getenv("LUMINE_DEFAULT_RUN_CAPACITY")
+                        or os.getenv("LUMINE_CODEX_CONCURRENCY")
+                        or 1
+                    ),
+                ),
+            )
         except ValueError:
             limit = 1
     host = Host(

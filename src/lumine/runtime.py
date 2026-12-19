@@ -22,6 +22,8 @@ class Receipt:
     model: str | None = None
     tokens: int | None = None
     cost: float | None = None
+    call_id: int | None = None
+    cancelled: bool = False
 
 
 receipt = ContextVar("receipt", default=None)
@@ -112,7 +114,6 @@ def build(base, host, spec):
             ssh.private_key = read("PRIVATE_KEY")
             ssh.host_key = read("HOST_KEY")
             ssh.path = read("CODEX_PATH", "~/.local/bin/codex")
-            ssh._slots = asyncio.Semaphore(3)
             client = Agent(ssh=ssh)
         else:
             client = Agent(
@@ -120,9 +121,6 @@ def build(base, host, spec):
             )
     if hasattr(client, "ssh"):
         client.ssh = copy.copy(client.ssh)
-        # Admission counts Runs. Do not serialize their RSI branches on a process semaphore.
-        if isinstance(client.ssh, CodexSSH) and client.ssh._slots is not None:
-            client.ssh._slots = asyncio.Semaphore(3)
         client.ssh.directory = spec["directory"]
         client.ssh.model = spec["model"]
     if spec["model"]:

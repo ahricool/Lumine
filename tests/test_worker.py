@@ -136,7 +136,12 @@ def test_crash_preserves_queue_checkpoint_and_cursor(dsn):
             assert c.get(first).json()["state"] == "waiting"
             assert c.get(first).json()["world"] == prev["world"]
             assert c.post(first + "/run", json={}).status_code == 409
-            assert c.post(first + "/confirm", json={}).is_success
+            assert c.post(first + "/confirm", json={}).status_code == 409
+            pending = c.get(first).json()
+            assert c.post(
+                first + "/confirm",
+                json={"expected": pending["run_id"], "call_ids": pending["unresolved"]},
+            ).is_success
             for _ in range(150):
                 if c.get(first).json()["state"] == "completed":
                     break
@@ -202,3 +207,37 @@ def test_worker_lost_between_cancel_and_ack(dsn):
         assert task["state"] == "waiting" and task["unresolved"]
         assert c.post(path + "/retry", json={}).status_code == 409
         assert not c.get("/api/overview").json()["hosts"][1]["online"]
+
+
+def test_superseded_worker_cannot_refresh_or_reply(dsn, monkeypatch):
+    import secrets
+
+    from psycopg.types.json import Jsonb
+
+    from lumine.bridge import Link
+    from lumine.resources import Host
+    from lumine.store import Store
+
+    store = Store(dsn)
+    token = secrets.token_hex(24)
+    monkeypatch.setenv("LUMINE_RESOURCE_DUP_TOKEN", token)
+    cfg = Host(name="unit", reference="DUP", runtime="codex", transport="worker")
+    with store.connect() as db:
+        host = db.execute(
+            "insert into hosts(config) values(%s) returning id",
+            (Jsonb(cfg.model_dump()),),
+        ).fetchone()[0]
+    old, new = Link(store, host), Link(store, host)
+    assert not old.attach("Bearer " + token, 0, "old")
+    assert old.attach("Bearer " + token, 2, "2.0")
+    assert new.attach("Bearer " + token, 2, "2.1")
+    new.accept({"type": "health", "data": {"version": "new", "active": 0}})
+    old.accept({"type": "health", "data": {"version": "old", "active": 7}})
+    old.detach()
+    with store.connect() as db:
+        assert db.execute("select version,protocol from worker_links").fetchone() == (
+            "2.1",
+            2,
+        )
+        assert db.execute("select health->>'version' from hosts").fetchone() == ("new",)
+    assert old.outgoing() is None
