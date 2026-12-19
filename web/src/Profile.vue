@@ -164,8 +164,8 @@ function logout() {
   margin-left: 15px;
   display: inline-grid;
   place-items: center;
-  background: #efeafe;
-  color: #633bd6;
+  background: var(--brand-soft);
+  color: var(--brand);
   font-weight: 650;
   overflow: hidden;
   flex: none;
@@ -202,8 +202,8 @@ dialog {
   font-size: 11px;
   padding: 3px 7px;
   border-radius: 5px;
-  color: var(--purple);
-  background: #f1edff;
+  color: var(--brand);
+  background: var(--brand-soft);
   margin-left: 7px;
 }
 .who p,
@@ -230,9 +230,9 @@ dialog {
   font-size: 13px;
 }
 .switch .active {
-  color: var(--purple);
+  color: var(--brand);
   background: white;
-  box-shadow: 0 1px 4px #46326212;
+  box-shadow: 0 1px 4px rgb(var(--brand-rgb) / 7%);
 }
 form p {
   margin-top: 12px;

@@ -140,7 +140,7 @@ async function submit() {
   justify-content: flex-end;
   min-height: 100dvh;
   padding: 40px clamp(32px, 8vw, 180px);
-  background: linear-gradient(145deg, #dceced, #fff1f6 55%, #eae4ff);
+  background: linear-gradient(145deg, #dceced, #fff1f6 55%, #fbdde8);
 }
 .scene {
   position: fixed;
@@ -163,7 +163,7 @@ iframe {
   border: 1px solid #ffffffcf;
   background: #ffffffea;
   backdrop-filter: blur(22px);
-  box-shadow: 0 20px 72px #33234429;
+  box-shadow: 0 20px 72px rgb(55 24 38 / 16%);
 }
 .brand {
   gap: 9px;
@@ -181,11 +181,11 @@ iframe {
   width: 28px;
   height: 4px;
   border-radius: 4px;
-  background: #e1dff0;
+  background: #e7ebf3;
 }
 .steps i:first-child,
 .steps i.filled {
-  background: var(--purple);
+  background: var(--brand);
 }
 h1 {
   font-size: 27px;
@@ -214,10 +214,6 @@ input {
   color: #22243a;
   background: #ffffffd9;
   padding-right: 44px;
-}
-input:focus {
-  outline: 3px solid #7050ef1c;
-  border-color: var(--purple);
 }
 .primary {
   margin-top: 23px;

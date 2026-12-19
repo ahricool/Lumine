@@ -4,10 +4,18 @@
   background: #f6f7fb;
   font-size: 14px;
   --muted: #798196;
-  --purple: #7050ef;
+  /* FA light theme: hsl(340 70% 43%). */
+  --brand-rgb: 186 33 84;
+  --brand: rgb(var(--brand-rgb));
+  --brand-soft: rgb(var(--brand-rgb) / 8%);
+  --brand-hover: color-mix(in srgb, var(--brand) 95%, black);
+  accent-color: var(--brand);
   --line: #e5e8f1;
   font-synthesis: none;
   -webkit-font-smoothing: antialiased;
+}
+::selection {
+  background: rgb(var(--brand-rgb) / 22%);
 }
 * {
   box-sizing: border-box;
@@ -37,7 +45,7 @@ select:disabled {
 }
 button:focus-visible,
 select:focus-visible {
-  outline: 2px solid #866dfa;
+  outline: 2px solid var(--brand);
   outline-offset: 2px;
 }
 select {
@@ -105,7 +113,7 @@ nav button.active,
 nav button:hover,
 .accent,
 .link {
-  color: var(--purple);
+  color: var(--brand);
 }
 nav button.active {
   font-weight: 600;
@@ -117,7 +125,7 @@ nav button.active:after {
   left: 0;
   right: 0;
   height: 3px;
-  background: var(--purple);
+  background: var(--brand);
   border-radius: 3px 3px 0 0;
 }
 .push {
@@ -166,7 +174,7 @@ main.wrap {
 }
 .task-picker:hover,
 .help:hover {
-  color: var(--purple);
+  color: var(--brand);
 }
 h1,
 h2,
@@ -203,18 +211,18 @@ h3 {
 }
 .btn:hover,
 .icon-btn:hover {
-  background: #f1eefe;
-  color: var(--purple);
+  background: var(--brand-soft);
+  color: var(--brand);
 }
 .primary {
   color: #fff;
-  background: var(--purple);
-  border-color: #6445e6;
-  box-shadow: 0 2px 5px #5c40c520;
+  background: var(--brand);
+  border-color: var(--brand-hover);
+  box-shadow: 0 2px 5px rgb(var(--brand-rgb) / 13%);
 }
 .primary:hover {
   color: #fff;
-  background: #5b3ada;
+  background: var(--brand-hover);
 }
 .panel {
   background: white;
@@ -247,9 +255,9 @@ h3 {
   border-radius: 13px;
   flex-shrink: 0;
 }
-.violet {
-  background: #f0ecff;
-  color: #7854ef;
+.icon.highlight {
+  background: var(--brand-soft);
+  color: var(--brand);
 }
 .blue {
   background: #eaf2ff;
@@ -308,7 +316,7 @@ h3 {
   font-weight: 500;
 }
 .link:hover {
-  color: #4325ba;
+  color: var(--brand-hover);
 }
 .table-wrap {
   overflow: auto;
@@ -341,7 +349,7 @@ tbody tr {
   cursor: pointer;
 }
 tbody tr:hover {
-  background: #faf9ff;
+  background: rgb(var(--brand-rgb) / 3%);
 }
 td:last-child {
   padding-left: 0;
@@ -614,9 +622,9 @@ dialog .tree {
 .new {
   margin-left: 22px;
   height: 34px;
-  color: var(--purple);
-  background: #f6f4ff;
-  border-color: #e2ddff;
+  color: var(--brand);
+  background: rgb(var(--brand-rgb) / 5%);
+  border-color: rgb(var(--brand-rgb) / 18%);
 }
 .actions select {
   height: 39px;
@@ -666,7 +674,7 @@ summary {
   line-height: 2;
 }
 summary b {
-  color: var(--purple);
+  color: var(--brand);
 }
 form label {
   display: block;
@@ -687,6 +695,11 @@ form select {
   margin-top: 6px;
   border-radius: 8px;
   resize: vertical;
+}
+form input:focus,
+form textarea:focus {
+  outline: 3px solid rgb(var(--brand-rgb) / 12%);
+  border-color: var(--brand);
 }
 form p {
   font-size: 13px;

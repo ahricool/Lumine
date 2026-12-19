@@ -44,7 +44,7 @@ const highlight = (n: Attempt) => best.value && n.branch === best.value.branch &
         fill="none"
         vector-effect="non-scaling-stroke"
         stroke-width="1.8"
-        :stroke="highlight(node) ? '#8966ff' : '#cdd3e1'"
+        :stroke="highlight(node) ? 'var(--brand)' : '#cdd3e1'"
       />
     </svg>
     <button class="node root" @click="$emit('select')" title="查看任务">
@@ -68,7 +68,7 @@ const highlight = (n: Attempt) => best.value && n.branch === best.value.branch &
     </button>
   </div>
   <div class="legend">
-    <span><i class="purple" />本轮最佳</span><span><i class="green" />得分</span
+    <span><i class="best-marker" />本轮最佳</span><span><i class="green" />得分</span
     ><span><i class="gray" />零分</span>
     <span class="push">{{ round.nodes.length }} 个探索节点</span>
   </div>
@@ -143,18 +143,18 @@ const highlight = (n: Attempt) => best.value && n.branch === best.value.branch &
   border-color: #83d9bf;
 }
 .node.winner span {
-  background: var(--purple);
+  background: var(--brand);
   color: white;
   border-color: white;
   width: 31px;
   height: 31px;
   box-shadow:
-    0 0 0 4px #e9e4ff,
-    0 0 18px #8a63ff50;
+    0 0 0 4px rgb(var(--brand-rgb) / 12%),
+    0 0 18px rgb(var(--brand-rgb) / 30%);
 }
 .node.winner b,
 .node.winner small {
-  color: var(--purple);
+  color: var(--brand);
   font-weight: 700;
 }
 .legend {
@@ -177,8 +177,8 @@ const highlight = (n: Attempt) => best.value && n.branch === best.value.branch &
   height: 8px;
   border-radius: 50%;
 }
-.purple {
-  background: var(--purple);
+.best-marker {
+  background: var(--brand);
 }
 .green {
   background: #23bf94;
