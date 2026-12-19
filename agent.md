@@ -27,6 +27,14 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 - 应用只读挂载 `.env`。默认单进程、单用户，在 http://127.0.0.1:8310 访问。写请求需 `X-Lumine: agent`，应用没有用户认证，请勿对公网开放。关闭浏览器不会停止任务。
 - [GitHub Actions](.github/workflows/docker-image.yml) 在 PR 上构建并验证镜像，仅在 main 推送或手动运行时发布多架构镜像。部署前暂停任务，确认目标提交已发布，在干净的 main 执行 `bash deploy.sh`。脚本快进后拉取完整提交对应的镜像，核验 OCI revision，以固定摘要检查配置、等待数据库就绪、执行迁移，成功后才替换应用。私有镜像需要先登录 GHCR。
 
+### US 与 SG 网关
+
+- 网络设置由 US 项目目录的 `.env` 管理。`LUMINE_BIND_IP` 和 `LUMINE_PORT` 指定宿主机地址和端口，本地默认 `127.0.0.1:8310`。`LUMINE_SG_IP` 默认留空，不操作防火墙或网关。部署机需要 Python 3。
+- 生产只允许 SG 经 Tailscale 访问 US，公网入口为 [Lumine HTTPS](https://lumine.ahri.cool/)。在 US 上将 `LUMINE_BIND_IP` 设为 US 的 Tailscale IPv4，`LUMINE_PORT` 设为专用端口，`LUMINE_SG_IP` 设为 SG 的 Tailscale IPv4。遵守用户指定的访问方式，勿擅自增加限制、端口转发或公网回退。
+- 现有 US 使用 systemd、nftables 和 `tailscale0`。新机首次配置时，创建 `/etc/lumine`，安装 `scripts/lumine-sg-only.service` 到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 和 `systemctl enable lumine-sg-only`。部署用户需能以 root 经 Tailscale 免交互 SSH 到已核验的 SG。SG 上需已有启用的 `/etc/nginx/sites-available/lumine.ahri.cool` 和一条指向 US IPv4 与端口的 `proxy_pass`。保留现有 Cloudflare 证书和其他站点配置。
+- 首次切换到本版时先备份并移出旧的 `compose.override.yaml`，确认 main 干净。执行 `python3 scripts/network.py` 只做预检。修改网络变量后执行 `bash deploy.sh`，单独重启容器不会同步网络。脚本在迁移前检查端口、路由和 Nginx 配置。规则变化时先停止旧应用，更新 `/etc/lumine/sg-only.nft` 并加载，再发布新端口。SG 确认健康后才切换上游。已有规则时清空 SG 地址会中止部署。
+- 跨主机切换期间可能短暂不可用。若新应用已启动但上游更新失败，修复后重新部署，或恢复原三项变量并重新部署。验证公网首页和 `/api/health`，确认非 SG 节点不能直连 US 发布端口。
+
 ## PostgreSQL 与 Alembic
 
 - Docker Compose 使用 `postgres:19-alpine`，仅在内部网络开放。数据库和用户均为 `lumine`，数据卷 `pgdata` 挂载在 `/var/lib/postgresql`。用 `docker compose down` 停止服务并保留数据卷。
@@ -48,6 +56,8 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 首版以文本任务和受约束的策略改写实现论文主循环。尚未接入通用工具执行、工作树修改、任意 Python 策略重写和论文的专用科学基准。模型生成的代码按文本展示。每轮最多发起 2 × 节点数 + 2 个模型请求，重试另计。API 模式每次生成最多 512 tokens，评估和策略改写每次最多 220 tokens。Codex 模式遵循 CLI 的输出限制。
 
 ## 验证记录
+
+- 2026-12-19 US 的旧版覆盖文件已改为引用 `.env`，变更前后 Compose 有效配置一致。用新版配置在 US 运行只读预检，生成的 nftables 文件与线上一致，SG 的 Nginx 校验和到 US 的健康请求通过。公网 HTTPS 首页和健康接口均返回 200，US 公网及其他 Tailscale 节点直连均超时。端口冲突、旧覆盖冲突和 Nginx 失败回滚用隔离测试验证，未在生产切换端口或重启应用。
 
 - 2026-12-19 使用真实 Codex CLI 0.179.0、独立临时配置和本地模拟响应服务，验证了修改默认模型后下一次调用使用新值，配置中的 MCP 服务和通知未启动。模型识别依赖 CLI 启动信息，升级 CLI 时需复测。未使用在线模型。
 
