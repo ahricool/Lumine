@@ -54,7 +54,7 @@ def test_loop_with_checkpoints(dsn):
         agent = Fake()
         store = Store(dsn)
         runner = Runner(store, agent)
-        task = runner.create(PARAMS)
+        task = runner.create(PARAMS, uid=1)
         agent.fail = True
         runner.launch(task, 2)
         await runner.jobs[task["id"]]
@@ -84,7 +84,7 @@ def test_loop_with_checkpoints(dsn):
     asyncio.run(check())
 
 
-def test_api_guard_pause_and_isolation(dsn):
+def test_api_guard_pause_and_isolation(dsn, sign_in):
     async def check():
         agent = Fake()
         agent.block = True
@@ -98,6 +98,7 @@ def test_api_guard_pause_and_isolation(dsn):
             path = "/api/tasks"
             assert (await c.post(path, json=PARAMS)).status_code == 403
             c.headers["X-Lumine"] = "agent"
+            await sign_in(c)
             assert (await c.post(path, json=dict(PARAMS, budget=20))).status_code == 422
             a, b = [(await c.post(path, json=PARAMS)).json()["id"] for _ in range(2)]
             assert a != b
@@ -113,7 +114,7 @@ def test_api_guard_pause_and_isolation(dsn):
     asyncio.run(check())
 
 
-def test_same_name_different_provider_cannot_resume(dsn):
+def test_same_name_different_provider_cannot_resume(dsn, sign_in):
     async def check():
         agent = Fake()
         agent.url = "https://first.invalid/v1"
@@ -126,6 +127,7 @@ def test_same_name_different_provider_cannot_resume(dsn):
                 headers={"X-Lumine": "agent"},
             ) as c,
         ):
+            await sign_in(c)
             task = (await c.post("/api/tasks", json=PARAMS)).json()
             url = f"/api/tasks/{task['id']}"
             assert (await c.post(url + "/run", json={})).status_code == 202
@@ -141,7 +143,7 @@ def test_config_isolation_across_restart(dsn, monkeypatch):
     monkeypatch.delenv("LUMINE_MODEL_REVISION", raising=False)
     store = Store(dsn)
     runner = Runner(store, Fake())
-    task = runner.create(PARAMS)
+    task = runner.create(PARAMS, uid=1)
     restored = Runner(store, Fake())
     assert restored.compatible(restored.tasks[task["id"]])
     assert not restored.compatible({"model": task["model"]})
@@ -152,7 +154,7 @@ def test_config_isolation_across_restart(dsn, monkeypatch):
     assert not restored.compatible(task)
 
 
-def test_launch_can_retry_after_database_recovery(dsn):
+def test_launch_can_retry_after_database_recovery(dsn, sign_in):
     async def check():
         agent = Fake()
         agent.block = True
@@ -165,6 +167,7 @@ def test_launch_can_retry_after_database_recovery(dsn):
                 headers={"X-Lumine": "agent"},
             ) as client,
         ):
+            await sign_in(client)
             task = (await client.post("/api/tasks", json=PARAMS)).json()
             path = "/api/tasks/" + task["id"]
             with psycopg.connect(dsn, autocommit=True) as db:
@@ -191,7 +194,7 @@ def test_failed_pause_does_not_claim_progress_was_saved(dsn):
         agent = Fake()
         agent.block = True
         runner = Runner(Store(dsn), agent)
-        task = runner.create(PARAMS)
+        task = runner.create(PARAMS, uid=1)
         runner.launch(task, 1)
         await asyncio.sleep(0)
         with psycopg.connect(dsn, autocommit=True) as db:

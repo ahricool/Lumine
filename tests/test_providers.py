@@ -17,9 +17,9 @@ def clean_env(monkeypatch):
             monkeypatch.delenv(name)
 
 
-def test_missing_key_blocks_new_work_but_preserves_history(dsn):
+def test_missing_key_blocks_new_work_but_preserves_history(dsn, sign_in):
     async def check():
-        old = Runner(Store(dsn), Agent()).create({"title": "original"})
+        old = Runner(Store(dsn), Agent()).create({"title": "original"}, uid=1)
         app = create_app(dsn)
         async with (
             app.router.lifespan_context(app),
@@ -29,6 +29,7 @@ def test_missing_key_blocks_new_work_but_preserves_history(dsn):
                 headers={"X-Lumine": "agent"},
             ) as client,
         ):
+            await sign_in(client)
             url = "/api/tasks/" + old["id"]
             listing = (await client.get("/api/tasks")).json()
             assert "LUMINE_API_KEY" in listing["config_error"]

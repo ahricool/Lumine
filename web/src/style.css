@@ -718,3 +718,15 @@ form .btn.primary {
     font-size: 15px;
   }
 }
+
+@media (min-width: 761px) and (max-width: 900px) {
+  nav { margin-left: 22px; gap: 15px; }
+  nav button { font-size: 13px; gap: 5px; }
+  .help { margin-left: 12px; padding-left: 12px; }
+  .new { margin-left: 12px; padding: 0 11px; }
+}
+@media (max-width: 360px) {
+  .bar .brand { font-size: 18px; gap: 4px; }
+  .bar .new svg { display: none; }
+  .bar .help { margin-left: 8px; padding-left: 8px; }
+}

@@ -110,7 +110,7 @@ Path("answer.txt").write_text("ok")
             agent = Agent()
             assert agent.name == "默认模型"
             runner = Runner(Store(dsn), agent)
-            task = runner.create({"title": "ssh"})
+            task = runner.create({"title": "ssh"}, uid=1)
             assert "test-password" not in agent.url
             assert "test-password" not in json.dumps(task)
             monkeypatch.setenv("LLM_CLI_SSH_PASSWORD", "changed")
@@ -129,7 +129,7 @@ Path("answer.txt").write_text("ok")
                         "sys", f"secret prompt {change}", Review, task=restored
                     )
             assert restored["model"] == "model-a"
-            other = runner.create({"title": "new"})
+            other = runner.create({"title": "new"}, uid=1)
             await agent.chat("sys", "secret prompt switch", Review, task=other)
             assert other["model"] == "model-b"
             with pytest.raises(ModelError, match="无法确认"):

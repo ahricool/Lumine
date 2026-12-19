@@ -23,6 +23,8 @@ import {
   Bot,
   Sparkles,
 } from 'lucide-vue-next'
+import { account, request } from './account'
+import Profile from './Profile.vue'
 import Tree from './Tree.vue'
 import Trend from './Trend.vue'
 import logo from './logo.svg'
@@ -88,17 +90,9 @@ const stats = computed(() => [
 let loading = false
 let revision = 0,
   timer: number
-async function api(url: string, data?: object) {
-  const res = await fetch('/api/tasks' + url, {
-    method: data ? 'POST' : 'GET',
-    headers: { 'X-Lumine': 'agent', 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  })
-  if (!res.ok) {
-    const message = (await res.json()).detail
-    throw new Error(typeof message === 'string' ? message : '请求失败，请检查填写内容和服务状态。')
-  }
-  return res.json()
+const taskKey = 'lumine.task.' + account.value!.uid
+function api(url: string, data?: object) {
+  return request('/tasks' + url, data)
 }
 async function load() {
   loading = true
@@ -133,7 +127,7 @@ function switchTask() {
   task.value = undefined
   navigate(0)
   error.value = ''
-  localStorage.setItem('lumine.task', id.value)
+  localStorage.setItem(taskKey, id.value)
   load()
 }
 async function act(action: 'create' | 'run' | 'pause') {
@@ -154,7 +148,7 @@ async function act(action: 'create' | 'run' | 'pause') {
           .filter(Boolean),
       })
       id.value = result.id
-      localStorage.setItem('lumine.task', id.value)
+      localStorage.setItem(taskKey, id.value)
       form.value = defaults()
       task.value = result
       modal.value?.close()
@@ -188,7 +182,7 @@ async function copy(text: string) {
   }
 }
 onMounted(() => {
-  id.value = localStorage.getItem('lumine.task') ?? ''
+  id.value = localStorage.getItem(taskKey) ?? ''
   load()
   timer = window.setInterval(() => {
     if (!busy.value && !loading) load()
@@ -213,6 +207,7 @@ onUnmounted(() => clearInterval(timer))
       <div class="status push"><i :class="{ online }" />{{ online ? '服务在线' : '未连接' }}</div>
       <button class="help" @click="open('使用指南')" aria-label="使用指南"><BookOpen :size="18" /></button>
       <button class="btn new" @click="open('新建任务')" :disabled="busy"><Plus :size="16" />新建任务</button>
+      <Profile v-if="account" :user="account" />
     </div>
   </header>
   <main class="wrap">

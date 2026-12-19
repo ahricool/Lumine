@@ -46,9 +46,10 @@ class Runner:
     def compatible(self, task: dict) -> bool:
         return task.get("signature") == self.signature()
 
-    def create(self, params: dict):
+    def create(self, params: dict, *, uid: int):
         task = {
             **params,
+            "owner_id": uid,
             "id": uuid4().hex,
             "model": self.agent.name,
             "signature": self.signature(),

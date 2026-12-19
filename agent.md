@@ -24,7 +24,7 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 - `.env` 中的 `LUMINE_CODEX_CONCURRENCY` 控制单个应用进程同时执行的 Codex 调用数，默认为 1。修改为其他正整数后重启 Lumine 生效。超出上限的请求在建立 SSH 连接前排队。外部 API 和搜索策略的分支宽度保持不变。
 - `LUMINE_PROVIDER=codex` 通过 `host.docker.internal:22` 调用宿主机已登录的 Codex，使用 `.env` 中的 `LLM_CLI_SSH_USERNAME` 和 `LLM_CLI_SSH_PASSWORD`。宿主机需开启 SSH，安装 python3 并确认 `LLM_CLI_CODEX_PATH`。部署脚本读取本机 SSH 主机公钥，直接使用 Compose 或远程主机时需配置 `LUMINE_SSH_HOST_KEY`。两种模型方式不自动切换。
 - Codex 模式使用 SSH 登录用户保存的默认模型。切换默认值后直接新建任务即可，无需重启。首次成功调用会记录 CLI 报告的模型和提供商。后续调用若发现切换，丢弃该次结果并停止任务。恢复原设置后可继续。旧版显式指定模型的任务保留为只读。Linux 部署时确认 `LLM_CLI_SSH_HOST` 能从容器访问宿主机，可使用 Docker 网桥网关地址。
-- 应用只读挂载 `.env`。默认单进程、单用户，在 http://127.0.0.1:8310 访问。写请求需 `X-Lumine: agent`，应用没有用户认证，请勿对公网开放。关闭浏览器不会停止任务。
+- 应用只读挂载 `.env`。默认单进程、多用户，在 http://127.0.0.1:8310 访问。写请求需 `X-Lumine: agent`，任务接口还需登录。关闭浏览器不会停止任务。
 - [GitHub Actions](.github/workflows/docker-image.yml) 在 PR 上构建并验证镜像，仅在 main 推送或手动运行时发布多架构镜像。部署前暂停任务，确认目标提交已发布，在干净的 main 执行 `bash deploy.sh`。脚本快进后拉取完整提交对应的镜像，核验 OCI revision，以固定摘要检查配置、等待数据库就绪、执行迁移，成功后才替换应用。私有镜像需要先登录 GHCR。
 
 ## PostgreSQL 与 Alembic
@@ -34,6 +34,14 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 - 变更表结构先运行 `uv run alembic revision -m "说明"`，在 `migrations/versions/` 编写升级、降级和测试。迁移读取标准 `PGHOST`、`PGPORT`、`PGDATABASE`、`PGUSER`、`PGPASSWORD`。本地开发请连接独立数据库，首次迁移前检查 `LUMINE_DB` 指向的旧文件，默认路径为 `data/agent.db`。
 - 容器启动时执行 `alembic upgrade head`。应用只检查版本并读写任务，健康检查 `/api/health` 查询任务表。Alembic 管理数据库结构，PostgreSQL 保存任务历史。
 - 开发环境运行 `uv sync --frozen`、`uv run alembic upgrade head`、`uv run --env-file .env uvicorn --app-dir src lumine.api:app --reload --port 8310`。前端在 web 目录执行 `pnpm install --frozen-lockfile` 和 `pnpm dev`。测试通过 Docker 启动临时 PostgreSQL，每个测试库独立，结束后移除临时容器。
+
+## 用户与登录
+
+- 参照 FA 预建账号，使用邮箱登录，不开放注册。迁移 `0002_users` 创建相同邮箱和昵称的 Ahri 管理员，将旧任务归给该账号。后续迁移和启动不会重置密码。Lumine 独立保存用户、密码和会话，不连接 FA 数据库。管理员和普通用户只能查看、运行、暂停自己的任务。模型配置与执行队列由各账号共用。
+- 未设密账号按 FA 流程输入邮箱、设置并确认至少 6 位的密码，再重新登录。此流程没有邮箱验证，知道预建邮箱的人可以抢先设密。公网首次上线建议在发布新应用端口前，用已迁移数据库和新版镜像执行 `docker compose run --rm --no-deps lumine .venv/bin/python -m lumine.users set_password --email <管理员邮箱>`，交互输入密码。旧版匿名服务在迁移前应停止写入。
+- 运行中使用 `docker compose exec lumine .venv/bin/python -m lumine.users add_user --email <邮箱> --username <昵称> --role user` 添加用户。角色支持 `user` 和 `admin`。使用同一入口的 `set_password --email <邮箱>` 重置密码，旧会话随之失效。个人资料支持昵称、性别、头像和修改密码，邮箱和角色不可自改。
+- `.env` 中用 `openssl rand -hex 32` 单独生成 `SECRET_KEY`，留空时重启需要重新登录。会话使用 180 天的 HttpOnly Cookie。与 FA 一样按来源地址限制 5 分钟内连续 5 次登录失败。仅在可信反代后启用 `TRUST_X_FORWARDED_FOR=true`，读取最后一跳提供的来源地址。
+- 登录页用不可交互的 iframe 嵌入 `https://ahri.cool/` 的 Three.js 场景。表单和登录请求留在 Lumine，登录成功后卸载 iframe。场景依赖外站和浏览器 WebGL，背景加载不阻塞登录。
 
 ## 与 DREAM-RSI 的对应关系
 
@@ -54,6 +62,8 @@ Lumine 是独立的浏览器应用。用户给出任务、成功标准和预算�
 - 2026-12-19 在隔离的 PostgreSQL 19 上验证了首个 Alembic 迁移。两个并发的 `upgrade head` 只导入一次只读 SQLite 样本。损坏记录触发事务回滚，修复后可以重新导入。任务排队或暂停时写入失败会明确报错，数据库恢复后可以重试。本次使用测试数据，未迁移生产库或调用在线模型。
 
 - 2026-12-19 通过本机回环 SSH 和模拟 CLI 并发发起 4 个请求。默认设置下同时运行的 CLI 进程峰值为 1，配置为 2 后峰值为 2。测试还覆盖了排队取消、执行中取消和连接失败后的名额释放，未调用在线模型。
+
+- 2026-12-19 两轮审查修正了设密重试直接登录、旧标签页退出其他账号、浏览器未保存 Cookie 时缺少提示的问题。PostgreSQL 19 测试覆盖从 `0001_tasks` 升级、账号隔离和并发首次设密。62 项测试、Ruff、前端构建和本地 Docker 冒烟测试通过，容器重新登录后可通过 API 读取旧任务。Playwright 验证了桌面与手机的真实场景、设密冲突恢复、模拟会话未保存、登录、个人资料与退出。未升级生产数据库或调用模型。
 
 ## 后续方向
 
