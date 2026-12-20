@@ -163,7 +163,9 @@ class Agent:
         except httpx.HTTPError:
             raise Uncertain("模型服务不可达或已超时，请检查服务端模型地址。") from None
         except (KeyError, IndexError, AttributeError, TypeError, ValueError):
-            raise Uncertain("模型响应不符合 Chat Completions 格式，执行结果未知。") from None
+            raise Uncertain(
+                "模型响应不符合 Chat Completions 格式，执行结果未知。"
+            ) from None
 
     async def direct(self, task):
         prompt = f"任务：{task['goal']}\n验收标准：{task['criteria']}"

@@ -5,6 +5,7 @@ the active HTTP request / SSH channel via asyncio task cancellation.
 import asyncio
 import copy
 import os
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol
@@ -24,6 +25,7 @@ class Receipt:
     cost: float | None = None
     call_id: int | None = None
     cancelled: bool = False
+    before_send: Callable[[], Awaitable[None]] | None = None
 
 
 receipt = ContextVar("receipt", default=None)

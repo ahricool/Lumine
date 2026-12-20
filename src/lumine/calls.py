@@ -2,6 +2,7 @@
 
 import os
 
+import asyncssh
 from psycopg.types.json import Jsonb
 
 from .model import ModelError
@@ -23,16 +24,27 @@ def capacities(cfg):
     return limit, cfg.get("pool_capacity") or limit
 
 
+def ssh_identity(host_key, username):
+    # OpenSSH comments and whitespace are not part of the pinned key.
+    try:
+        exported = asyncssh.import_public_key(host_key).export_public_key().decode()
+        canonical = " ".join(exported.split()[:2])
+    except (ValueError, asyncssh.KeyImportError):
+        # An invalid idle Host must not block inventory of unrelated accounts.
+        canonical = host_key.strip()
+    return digest(["ssh", canonical, username])
+
+
 def identity(client, cfg):
     # Private comparison key only. Never serialize this column in an API.
     if cfg["runtime"] == "api" and getattr(client, "key", None):
         return digest(["api", client.key])
     if cfg["transport"] == "ssh" and hasattr(client, "ssh"):
-        return digest(["ssh", client.ssh.host_key.strip(), client.ssh.username])
+        return ssh_identity(client.ssh.host_key, client.ssh.username)
     return digest(["resource", cfg["reference"]])
 
 
-def configured_identity(cfg):
+def configured_identity(cfg, *, aliases=None):
     ref = cfg["reference"]
     prefix = "LUMINE_RESOURCE_" + ref + "_"
     if cfg["runtime"] == "api":
@@ -47,21 +59,28 @@ def configured_identity(cfg):
             "LLM_CLI_SSH_USERNAME" if ref == "ENV" else prefix + "USERNAME", ""
         )
         if host_key and username:
-            return digest(["ssh", host_key.strip(), username])
+            key = ssh_identity(host_key, username)
+            if aliases is not None:
+                # Include live permits created by 0004 with raw key comments.
+                aliases.setdefault(key, set()).add(
+                    digest(["ssh", host_key.strip(), username])
+                )
+            return key
     return digest(["resource", ref])
 
 
-def pool_limits(configs):
+def pool_limits(configs, *, aliases=None):
     # The strictest member still counts when idle. A shared key cannot be
     # used to bypass an account cap by registering a second reference.
     limits = {}
     for cfg in configs:
+        credential = configured_identity(cfg, aliases=aliases)
         if cfg["archived"]:
             continue
         limit = capacities(cfg)[1]
         for key in (
             ("pool", cfg.get("pool")),
-            ("credential", configured_identity(cfg)),
+            ("credential", credential),
         ):
             if key[1]:
                 limits[key] = min(limit, limits.get(key, limit))
@@ -86,18 +105,22 @@ def reserve(db, row, method, client):
     pool = cfg.get("pool") or "@" + cfg["reference"]
     credential = identity(client, cfg)
     limit, _ = capacities(cfg)
-    limits = pool_limits(h["config"] for h in db.execute("SELECT config FROM hosts"))
+    aliases = {}
+    limits = pool_limits(
+        (h["config"] for h in db.execute("SELECT config FROM hosts")), aliases=aliases
+    )
+    credentials = list({credential} | aliases.get(credential, set()))
     pool_limit = effective_limit(cfg, limits, credential)
     # Only contenders for the same host or account take the same short locks.
     for key in sorted(["h:" + str(row["host_id"]), "p:" + pool, "c:" + credential]):
         db.execute("SELECT pg_advisory_xact_lock(70704,hashtext(%s))", (key,))
     busy = db.execute(
         """SELECT count(*) FILTER (WHERE host_id=%s) host,
-        count(*) FILTER (WHERE pool=%s) pooled,count(*) FILTER(WHERE credential=%s) same,
+        count(*) FILTER (WHERE pool=%s) pooled,count(*) FILTER(WHERE credential=ANY(%s)) same,
         min(pool_limit) FILTER (WHERE pool=%s) pool_cap,
-        min(pool_limit) FILTER (WHERE credential=%s) cred_cap
+        min(pool_limit) FILTER (WHERE credential=ANY(%s)) cred_cap
         FROM usage_records WHERE NOT stopped AND state IN ('reserved','sent','running','unknown')""",
-        (row["host_id"], pool, credential, pool, credential),
+        (row["host_id"], pool, credentials, pool, credentials),
     ).fetchone()
     if (
         busy["host"] >= limit

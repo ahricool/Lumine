@@ -5,6 +5,7 @@ import time
 from contextvars import ContextVar
 
 from .calls import mark_sent, reserve
+from .codex_ssh import CodexSSH
 from .engine import finish, frozen, plan, rank, start
 from .model import Agent, ModelError, Truncated, Uncertain
 from .runtime import Receipt, receipt
@@ -48,6 +49,22 @@ class Execution:
                     else "建立 SSH 连接"
                 ),
             )
+
+    def cancel_unsent(self, usage):
+        # Only the dispatch coroutine can prove the adapter was never invoked.
+        # If ownership expired, leave reconciliation to the new owner.
+        with self.queue.fenced(self.lease) as (db, row):
+            if db.execute(
+                """UPDATE usage_records SET state='cancelled',stopped=true,
+                sent_at=NULL,ended_at=clock_timestamp()
+                WHERE id=%s AND run_id=%s AND epoch=%s AND state='sent'""",
+                (usage, row["id"], row["epoch"]),
+            ).rowcount:
+                db.execute(
+                    "UPDATE task_runs SET calls=calls-1,inflight=inflight-1 WHERE id=%s",
+                    (row["id"],),
+                )
+                event(db, row, "call_end", f"调用 #{usage} · 发送前取消")
 
     def received(self, record, state):
         with self.queue.fenced(self.lease) as (db, row):
@@ -107,9 +124,29 @@ class Execution:
                 )
             await asyncio.sleep(delay)
             delay = min(0.75, delay * 1.4)
-        await asyncio.to_thread(self.update, self.sending, usage, method)
-        self.task["calls"] += 1
         record = Receipt(call_id=usage)
+
+        async def dispatch():
+            # Cancelling to_thread does not cancel its database transaction.
+            # Resolve the write before compensating, still before handoff.
+            write = asyncio.create_task(
+                asyncio.to_thread(self.update, self.sending, usage, method)
+            )
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                await write
+                await asyncio.to_thread(self.cancel_unsent, usage)
+                raise
+            self.task["calls"] += 1
+            record.before_send = None
+
+        # SSH must also pass its process-local gate. Until then the durable
+        # reservation is cancellable without claiming an external request.
+        if isinstance(getattr(self.runtime.client, "ssh", None), CodexSSH):
+            record.before_send = dispatch
+        else:
+            await dispatch()
         token = receipt.set(record)
         outcome = None
         try:
@@ -130,7 +167,7 @@ class Execution:
             raise
         finally:
             receipt.reset(token)
-            if outcome:
+            if outcome and record.before_send is None:
                 await asyncio.to_thread(self.received, record, outcome)
                 if outcome == "received":
                     self.answered.set(usage)
@@ -236,8 +273,7 @@ class Execution:
                 # An unknown request can hold the last shared permit until
                 # human review. Siblings cannot wait for it to become free.
                 raise
-            except Exception as exc:
-                # Preserve successful siblings on ordinary evaluation errors.
+            except Exception as exc:  # noqa: BLE001 - re-raised after siblings finish
                 return exc
 
         jobs = [asyncio.create_task(attempt(node)) for node in nodes]

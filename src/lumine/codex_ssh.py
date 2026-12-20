@@ -59,6 +59,8 @@ class CodexSSH(SSHTransport):
         return None
 
     async def chat(self, prompt, schema):
+        from .runtime import receipt
+
         payload = {
             "path": self.path,
             "prompt": prompt,
@@ -71,6 +73,9 @@ class CodexSSH(SSHTransport):
             payload["directory"] = self.directory
         try:
             async with self._slots, asyncio.timeout(payload["timeout"] + 15):
+                record = receipt.get()
+                if record and record.before_send:
+                    await record.before_send()
                 result = await self.invoke(COMMAND, payload)
         except asyncssh.HostKeyNotVerifiable:
             raise ValueError("宿主机 SSH 公钥不匹配，已停止连接。") from None

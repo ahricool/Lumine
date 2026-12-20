@@ -289,14 +289,14 @@ def test_0004_upgrade_keeps_review_and_recovers_final_checkpoint(empty_dsn, migr
     command.upgrade(migration, "0004_reliability")
     with psycopg.connect(empty_dsn) as db:
         for name in ("done", "unknown", "confirmed", "draft", "old"):
-            task = dict(
-                id=name,
-                status="已取消",
-                calls=int(name != "draft"),
-                mode="direct",
-                remaining=int(name == "old"),
-                result="saved",
-            )
+            task = {
+                "id": name,
+                "status": "已取消",
+                "calls": int(name != "draft"),
+                "mode": "direct",
+                "remaining": int(name == "old"),
+                "result": "saved",
+            }
             db.execute(
                 "INSERT INTO tasks(id,owner_id,body) VALUES(%s,1,%s)",
                 (name, Json(task)),
@@ -336,3 +336,53 @@ def test_0004_upgrade_keeps_review_and_recovers_final_checkpoint(empty_dsn, migr
             ("confirmed", True, 51),
             ("unknown", False, None),
         ]
+
+
+def test_cancel_during_dispatch_commit(dsn, monkeypatch):
+    import threading
+
+    from test_upgrade_calls import codex
+
+    from lumine.codex_ssh import CodexSSH
+
+    r = Runner(Store(dsn), codex(monkeypatch))
+    online(r.store)
+    key = r.create(dict(PARAMS, mode="direct", strategy="load"), uid=1)["id"]
+    r.queue.enqueue(key, 1, 1)
+    item = r.queue.claim()
+    entered = threading.Event()
+    resume = threading.Event()
+    original = Execution.sending
+    sent = []
+
+    def slow_commit(self, *args):
+        original(self, *args)
+        entered.set()
+        assert resume.wait(5)
+
+    async def invoke(self, *args):
+        sent.append(True)
+        raise ConnectionResetError()
+
+    monkeypatch.setattr(Execution, "sending", slow_commit)
+    monkeypatch.setattr(CodexSSH, "invoke", invoke)
+
+    async def scenario():
+        assert r.queue.begin(item.row)
+        job = asyncio.create_task(Execution(r.queue, item).run())
+        assert await asyncio.to_thread(entered.wait, 5)
+        job.cancel()
+        await asyncio.sleep(0)
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        r.queue.finish(item.row, "paused", "暂停")
+
+    asyncio.run(scenario())
+    assert not sent
+    assert r.store.get(key)["state"] == "paused"
+    with r.store.connect() as db:
+        assert db.execute(
+            "select state,stopped,sent_at from usage_records"
+        ).fetchone() == ("cancelled", True, None)
+        assert db.execute("select calls,inflight from task_runs").fetchone() == (0, 0)
