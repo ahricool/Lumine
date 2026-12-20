@@ -16,7 +16,7 @@ from .avatar import MAX_AVATAR_BYTES, InvalidAvatar, normalize_avatar
 from .users import hash_password, matches
 
 router = APIRouter(prefix="/api/v1/auth")
-LIFETIME = 180 * 24 * 3600
+LIFETIME = 15 * 24 * 3600
 
 
 class Email(BaseModel):
@@ -95,6 +95,9 @@ def current_user(request: Request):
             options={"require": ["uid", "ver", "iat", "exp"]},
         )
     except jwt.InvalidTokenError:
+        return None
+    # Previously issued sessions can carry a 180-day exp.
+    if type(claims["iat"]) is not int or time.time() >= claims["iat"] + LIFETIME:
         return None
     with request.app.state.store.connect() as db:
         row = db.execute(

@@ -48,7 +48,7 @@ Lumine 是支持多主机、多 Agent 的自托管浏览器应用。平台配置
 - 参照 FA 预建账号，使用邮箱登录，不开放注册。迁移 `0002_users` 创建相同邮箱和昵称的 Ahri 管理员，将旧任务归给该账号。后续迁移和启动不会重置密码。Lumine 独立保存用户、密码和会话，不连接 FA 数据库。管理员和普通用户只能查看、运行、暂停自己的任务。在「设置 → 用户与权限」按账号管理角色、启停、配额和授权。旧账号继续使用共享的默认资源，新资源默认仅管理员可用。
 - 网页禁止首次设密。管理员必须先用服务端 CLI 的 set_password 初始化账号，已有密码和会话版本在迁移时保持不变。
 - 运行中使用 `docker compose exec lumine .venv/bin/python -m lumine.users add_user --email <邮箱> --username <昵称> --role user` 添加用户。角色支持 `user` 和 `admin`。使用同一入口的 `set_password --email <邮箱>` 重置密码，旧会话随之失效。个人资料支持昵称、性别、头像和修改密码，邮箱和角色不可自改。
-- `.env` 中用 `openssl rand -hex 32` 单独生成 `SECRET_KEY`，留空时重启需要重新登录。会话使用 180 天的 HttpOnly Cookie。与 FA 一样按来源地址限制 5 分钟内连续 5 次登录失败。仅在可信反代后启用 `TRUST_X_FORWARDED_FOR=true`，读取最后一跳提供的来源地址。
+- `.env` 中用 `openssl rand -hex 32` 单独生成 `SECRET_KEY`，留空时重启需要重新登录。登录和修改密码签发的 JWT 与 HttpOnly Cookie 有效期均为 15 天，使用期间不自动续期。升级前签发的会话也从原签发时间起算，满 15 天需重新登录。Worker 令牌不受影响。与 FA 一样按来源地址限制 5 分钟内连续 5 次登录失败。仅在可信反代后启用 `TRUST_X_FORWARDED_FOR=true`，读取最后一跳提供的来源地址。
 - 登录页用不可交互的 iframe 嵌入 `https://ahri.cool/` 的 Three.js 场景。表单和登录请求留在 Lumine，登录成功后卸载 iframe。场景依赖外站和浏览器 WebGL，背景加载不阻塞登录。
 
 ## 与 DREAM-RSI 的对应关系
