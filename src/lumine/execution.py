@@ -228,6 +228,31 @@ class Execution:
             )
             await self.save(answered=True)
 
+    async def batch(self, task, nodes):
+        async def attempt(node):
+            try:
+                await self.attempt(task, node)
+            except Uncertain:
+                # An unknown request can hold the last shared permit until
+                # human review. Siblings cannot wait for it to become free.
+                raise
+            except Exception as exc:
+                # Preserve successful siblings on ordinary evaluation errors.
+                return exc
+
+        jobs = [asyncio.create_task(attempt(node)) for node in nodes]
+        try:
+            results = await asyncio.gather(*jobs)
+        except Uncertain:
+            for job in jobs:
+                if not job.done():
+                    job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            raise
+        for error in results:
+            if error is not None:
+                raise error
+
     async def cycle(self, task):
         history = task["history"]
         if task["world"] is None:
@@ -236,12 +261,7 @@ class Execution:
         while len(world["nodes"]) < task["budget"]:
             task["stage"] = "在线探索"
             batch = world.setdefault("pending", plan(world, task["budget"]))
-            results = await asyncio.gather(
-                *(self.attempt(task, n) for n in batch), return_exceptions=True
-            )
-            for result in results:
-                if isinstance(result, Exception):
-                    raise result
+            await self.batch(task, batch)
             world["nodes"].extend(world.pop("pending"))
             await self.save()
         task["stage"] = "离线学习"

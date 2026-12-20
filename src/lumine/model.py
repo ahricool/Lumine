@@ -140,15 +140,17 @@ class Agent:
                 )
                 response.raise_for_status()
                 raw = response.json()
+                data = raw["choices"][0]
+                output = data["message"]["content"].strip()
+                if not output and data.get("finish_reason") != "length":
+                    raise Uncertain("模型响应缺少有效内容，执行结果未知。")
                 model = raw.get("model")
                 report(
                     task, model if isinstance(model, str) else None, raw.get("usage")
                 )
-                data = raw["choices"][0]
-                output = data["message"]["content"].strip()
                 if not schema and data.get("finish_reason") == "length":
                     raise Truncated(scrub(output))
-                if not output or data.get("finish_reason") == "length":
+                if data.get("finish_reason") == "length":
                     raise ModelError("模型未返回完整内容。请缩小任务范围或更换模型。")
                 return scrub(output)
         except httpx.HTTPStatusError as exc:
@@ -161,7 +163,7 @@ class Agent:
         except httpx.HTTPError:
             raise Uncertain("模型服务不可达或已超时，请检查服务端模型地址。") from None
         except (KeyError, IndexError, AttributeError, TypeError, ValueError):
-            raise ModelError("模型响应不符合 Chat Completions 格式。") from None
+            raise Uncertain("模型响应不符合 Chat Completions 格式，执行结果未知。") from None
 
     async def direct(self, task):
         prompt = f"任务：{task['goal']}\n验收标准：{task['criteria']}"
