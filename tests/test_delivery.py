@@ -96,7 +96,8 @@ def test_unknown_on_parallel_rsi(dsn, monkeypatch):
     assert time.monotonic() - start < 4
 
 
-def test_direct_pause_after_checkpoint(dsn):
+@pytest.mark.parametrize("ending", ["pause", "expiry", "cancel", "timeout"])
+def test_direct_pause_after_checkpoint(dsn, ending):
     calls = []
 
     class Count(Fake):
@@ -112,12 +113,24 @@ def test_direct_pause_after_checkpoint(dsn):
     q.begin(item.row)
     asyncio.run(Execution(q, item).run())
     assert r.store.get(key)["result"] == "completed"
-    q.control(key, 1, "pause")
-    q.finish(item.row, "completed", "done", item.task)
+    if ending != "timeout":
+        q.control(key, 1, "cancel" if ending == "cancel" else "pause")
+    if ending == "expiry":
+        with r.store.connect() as db:
+            db.execute("UPDATE task_runs SET expires=now()")
+        assert not q.claim()
+    else:
+        q.finish(
+            item.row,
+            "timeout" if ending == "timeout" else "completed",
+            "done",
+            item.task,
+        )
     if r.store.get(key)["state"] == "paused":
         q.enqueue(key, 1, 1, "resume")
         asyncio.run(r.execute(q.claim()))
     assert len(calls) == 1
+    assert r.store.get(key)["state"] == "completed"
     with r.store.connect() as db:
         assert db.execute("select run_id, content from artifacts").fetchall() == [
             (item.row["id"], "completed")
@@ -270,3 +283,56 @@ def test_cancel_unsent_extra_ssh(dsn, monkeypatch):
             assert db.execute("select calls from task_runs").fetchone() == (1,)
 
     asyncio.run(run())
+
+
+def test_0004_upgrade_keeps_review_and_recovers_final_checkpoint(empty_dsn, migration):
+    command.upgrade(migration, "0004_reliability")
+    with psycopg.connect(empty_dsn) as db:
+        for name in ("done", "unknown", "confirmed", "draft", "old"):
+            task = dict(
+                id=name,
+                status="已取消",
+                calls=int(name != "draft"),
+                mode="direct",
+                remaining=int(name == "old"),
+                result="saved",
+            )
+            db.execute(
+                "INSERT INTO tasks(id,owner_id,body) VALUES(%s,1,%s)",
+                (name, Json(task)),
+            )
+        for name, state in (
+            ("done", "committed"),
+            ("unknown", "unknown"),
+            ("confirmed", "confirmed"),
+        ):
+            run = db.execute(
+                """INSERT INTO task_runs(task_id,owner_id,state,priority,requirements,inflight,calls,ended_at)
+                VALUES(%s,1,'paused',0,'{"mode":"direct"}',%s,1,now()) RETURNING id""",
+                (name, int(state == "unknown")),
+            ).fetchone()[0]
+            db.execute(
+                """INSERT INTO usage_records(run_id,operation,state,sent_at,received_at,ended_at,stopped,tokens)
+                VALUES(%s,'direct',%s,now(),now(),now(),true,51)""",
+                (run, state),
+            )
+    for target in ("head", "0004_reliability", "head"):
+        (command.upgrade if target == "head" else command.downgrade)(migration, target)
+    store = Store(empty_dsn)
+    assert store.get("done")["state"] == "completed"
+    assert store.get("unknown")["unresolved"] == [2]
+    assert "unresolved" not in store.get("confirmed")
+    assert "run_id" not in store.get("draft")
+    assert store.get("old")["unresolved"] == [4]
+    with store.connect() as db:
+        assert db.execute("SELECT run_id,content FROM artifacts").fetchall() == [
+            (1, "saved")
+        ]
+        assert db.execute(
+            "SELECT state,stopped,tokens FROM usage_records ORDER BY id"
+        ).fetchall() == [
+            ("committed", True, 51),
+            ("unknown", True, 51),
+            ("confirmed", True, 51),
+            ("unknown", False, None),
+        ]

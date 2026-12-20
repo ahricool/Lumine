@@ -40,6 +40,23 @@ def release(db, row, state, reason):
         event(db, row, "release", "释放执行权和并发名额")
 
 
+def finish_saved_direct(db, row):
+    """A committed final answer wins over a later stop or loss of ownership."""
+    if row["requirements"].get("mode") != "direct" or row["inflight"]:
+        return False
+    saved = db.execute(
+        """INSERT INTO artifacts(run_id,content)
+        SELECT %s, body->>'result' FROM tasks WHERE id=%s AND body->>'remaining'='0'
+        AND length(body->>'result')>0 AND EXISTS (
+            SELECT FROM usage_records WHERE run_id=%s AND operation='direct' AND state='committed'
+        ) RETURNING run_id""",
+        (row["id"], row["task_id"], row["id"]),
+    ).fetchone()
+    if saved:
+        release(db, row, "completed", "直接执行结果已保存")
+    return bool(saved)
+
+
 def authorize(db, user, task):
     if not user or not user["enabled"]:
         raise PermissionError
@@ -241,6 +258,8 @@ class Scheduler:
             state = row["state"]
             if reconcile(db, row):
                 release(db, row, "waiting", "执行权过期，调用结果未知，核对后方可重试")
+            elif finish_saved_direct(db, row):
+                continue
             elif state in ("pausing", "cancelling"):
                 target = "paused" if state == "pausing" else "cancelled"
                 release(db, row, target, STATES[target])
@@ -558,6 +577,8 @@ class Scheduler:
                 if state != "timeout":
                     state = "waiting"
                 reason = "存在未确认的外部调用，请先核对结果与费用"
+            elif state != "completed" and finish_saved_direct(db, row):
+                return
             if state == "completed":
                 result = task.get("result") or (
                     (task["history"][-1].get("best") or {}).get("answer")
