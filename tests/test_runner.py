@@ -173,9 +173,10 @@ def test_launch_can_retry_after_database_recovery(dsn, sign_in):
             with psycopg.connect(dsn, autocommit=True) as db:
                 db.execute("ALTER TABLE tasks RENAME TO unavailable")
                 blocked = await client.post(path + "/run", json={})
-                status = (await client.get(path)).json()["status"]
+                assert (await client.get(path)).status_code == 503
                 health = await client.get("/api/health")
                 db.execute("ALTER TABLE unavailable RENAME TO tasks")
+            status = (await client.get(path)).json()["status"]
             result = await client.post(path + "/run", json={})
             assert (blocked.status_code, status, result.status_code) == (
                 503,
@@ -204,6 +205,11 @@ def test_failed_pause_does_not_claim_progress_was_saved(dsn):
             assert task["stage"] == "保存失败"
             assert task["status"] == "失败"
             db.execute("ALTER TABLE unavailable RENAME TO tasks")
+        # The failed pause cannot revoke a durable run. Retry the control action,
+        # and make sure the old job cannot be duplicated during recovery.
+        with pytest.raises(ValueError):
+            runner.launch(task, 1)
+        await runner.pause(task)
         runner.launch(task, 1)
         await runner.pause(task)
         assert runner.store.load()[task["id"]]["status"] == "已暂停"

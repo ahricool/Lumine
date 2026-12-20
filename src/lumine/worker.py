@@ -1,0 +1,207 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["websockets>=14,<17"]
+# ///
+"""Run on each execution machine using uv run src/lumine/worker.py."""
+
+import asyncio
+import json
+import os
+import random
+import signal
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import websockets
+
+VERSION = "2.0.0"
+PROTOCOL = "2"
+ROOT = Path(__file__).resolve().parent
+
+
+class UnknownExit(Exception):
+    """A crash or timeout cannot attest to a remote model outcome."""
+
+
+class Cancelled(Exception):
+    """The wrapper confirmed that the CLI process was reaped."""
+
+
+async def invoke(name, request, stop=None):
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        str(ROOT / name),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        env={k: v for k, v in os.environ.items() if not k.startswith("LUMINE_")},
+    )
+
+    async def interrupt():
+        await stop.wait()
+        proc.stdin.close()
+
+    watcher = None
+    try:
+        proc.stdin.write((json.dumps(request) + "\n").encode())
+        await proc.stdin.drain()
+        if stop is not None:
+            watcher = asyncio.create_task(interrupt())
+        data = await proc.stdout.read()
+        if await proc.wait() == 130 and stop and stop.is_set():
+            raise Cancelled
+        if proc.returncode < 0 or proc.returncode in (124, 125, 130):
+            raise UnknownExit
+        if proc.returncode:
+            raise ValueError
+        return json.loads(data)
+    finally:
+        if watcher:
+            watcher.cancel()
+        proc.stdin.close()
+        if proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), 5)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+
+
+async def serve(ws, path, dirs):
+    jobs = {}
+    refresh = asyncio.Event()
+
+    async def call(msg, ids, stop):
+        result = {}
+        await ws.send(json.dumps({"type": "started", **ids}))
+        try:
+            body = msg["payload"]
+            directory = body.get("directory")
+            if directory and directory not in dirs:
+                raise ValueError
+            request = {
+                "path": path,
+                "prompt": body["prompt"],
+                "schema": body["schema"],
+                "model": body.get("model"),
+                "directory": directory or None,
+                "timeout": body.get("timeout", 180),
+            }
+            if stop.is_set():
+                raise Cancelled
+            output = await invoke("codex_host.py", request, stop)
+            result = {"type": "result", "output": output}
+        except (UnknownExit, json.JSONDecodeError):
+            result = {"type": "unknown"}
+        except Cancelled:
+            result = {"type": "cancelled"}
+        except (OSError, ValueError, TypeError, KeyError):
+            result = {"type": "unknown" if stop.is_set() else "failed"}
+        try:
+            await ws.send(json.dumps({**result, **ids}))
+        except websockets.ConnectionClosed:
+            pass
+
+    async def heartbeat():
+        while True:
+            data = await invoke("probe.py", {"path": path, "directories": dirs})
+            data["active"] = len(jobs)
+            pong = await ws.ping()
+            data["latency"] = round(await asyncio.wait_for(pong, 5) * 1000)
+            await ws.send(json.dumps({"type": "health", "data": data}))
+            try:
+                await asyncio.wait_for(refresh.wait(), 7)
+                refresh.clear()
+            except TimeoutError:
+                pass
+
+    async def listen():
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg["type"] == "probe":
+                refresh.set()
+                continue
+            key = msg["id"]
+            ids = {k: msg[k] for k in ("id", "run_id", "epoch", "call_id")}
+            if msg["type"] == "cancel" and key in jobs and ids == jobs[key][0]:
+                jobs[key][1].set()
+            elif msg["type"] == "call" and key not in jobs:
+                stop = asyncio.Event()
+                task = asyncio.create_task(call(msg, ids, stop))
+                jobs[key] = (ids, stop, task)
+
+                def finished(task, key=key):
+                    jobs.pop(key, None)
+                    if not task.cancelled():
+                        task.exception()
+
+                task.add_done_callback(finished)
+
+    loops = [asyncio.create_task(f()) for f in (heartbeat, listen)]
+    try:
+        done, _ = await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
+        for j in done:
+            if exc := j.exception():
+                print("连接结束", type(exc).__name__, flush=True)
+    finally:
+        for j in loops:
+            j.cancel()
+        pending = list(jobs.values())
+        for _, stop, _ in pending:
+            stop.set()
+        await asyncio.gather(
+            *loops, *(job for _, _, job in pending), return_exceptions=True
+        )
+
+
+async def main():
+    task = asyncio.current_task()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    url = os.environ["LUMINE_WORKER_URL"]
+    token = os.environ["LUMINE_WORKER_TOKEN"]
+    endpoint = urlsplit(url)
+    if endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
+        raise SystemExit("地址中不得包含凭据或查询参数")
+    if endpoint.scheme != "wss" and not (
+        endpoint.scheme == "ws"
+        and endpoint.hostname in ("127.0.0.1", "localhost", "::1")
+    ):
+        raise SystemExit("远程连接请使用 wss")
+    path = os.getenv("LLM_CLI_CODEX_PATH", "~/.local/bin/codex")
+    dirs = list(filter(None, os.getenv("LUMINE_WORKER_DIRS", "").split(os.pathsep)))
+    delay = 1
+    while True:
+        since = asyncio.get_running_loop().time()
+        try:
+            async with websockets.connect(
+                url,
+                additional_headers={
+                    "Authorization": "Bearer " + token,
+                    "X-Lumine-Protocol": PROTOCOL,
+                    "X-Lumine-Worker": VERSION,
+                },
+                max_size=4 * 1024**2,
+                ping_timeout=15,
+            ) as ws:
+                print("Worker 已连接", flush=True)
+                await serve(ws, path, dirs)
+        except (
+            websockets.WebSocketException,
+            OSError,
+            TimeoutError,
+            ValueError,
+        ) as exc:
+            print("Worker 已断开", type(exc).__name__, flush=True)
+        if asyncio.get_running_loop().time() - since > 30:
+            delay = 1
+        await asyncio.sleep(random.uniform(0.5, 1.5) * delay)
+        delay = min(40, delay * 2)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        pass

@@ -14,8 +14,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install locked toolchain
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install uv==0.9.26
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          npm install --prefix "$RUNNER_TEMP/tools" pnpm@10.29.3
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Backend, PostgreSQL 19 migrations and distributed execution
+        run: |
+          uv sync --frozen
+          uv run ruff check src tests migrations
+          uv run pytest
+      - name: Build console and run desktop and mobile Playwright tests
+        run: |
+          cd web
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm exec playwright install --with-deps chromium
+          cd ..
+          PYTHONPATH=src uv run python tests/lab.py
+
   check:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -51,7 +78,10 @@ jobs:
               creds = {"email": email, "password": os.environ["SMOKE_PASSWORD"]}
               client.headers["X-Lumine"] = "agent"
               login = "/api/v1/auth/login"
-              assert client.post(login, json={**creds, "passwordConfirm": creds["password"]}).json()["requiresRelogin"]
+              assert client.post(login, json={**creds, "passwordConfirm": creds["password"]}).status_code == 403
+              from lumine.users import hash_password
+              with Store().connect() as db:
+                  db.execute("UPDATE users SET password_hash=%s WHERE id=%s", (hash_password(creds["password"]),uid))
               assert client.post(login, json=creds).is_success
               assert client.get("/api/tasks").json()["tasks"] == []
               assert 'id="app"' in client.get("/").text
@@ -72,6 +102,7 @@ jobs:
           PY
 
   publish:
+    needs: [verify, check]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 35

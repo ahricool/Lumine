@@ -31,6 +31,7 @@ def admin(dsn):
 def client(dsn, monkeypatch):
     monkeypatch.setenv("LUMINE_PROVIDER", "api")
     monkeypatch.setenv("LUMINE_API_KEY", "fixture")
+    monkeypatch.setenv("LUMINE_BASE_URL", "http://127.0.0.1:1/v1")
     with TestClient(
         create_app(dsn), headers=HEADERS, base_url="https://testserver"
     ) as client:
@@ -38,10 +39,14 @@ def client(dsn, monkeypatch):
 
 
 def sign_in(client, credentials):
-    result = client.post(
-        AUTH + "/login", json={**credentials, "passwordConfirm": PASSWORD}
-    )
-    assert result.json() == {"ok": True, "requiresRelogin": True}
+    with client.app.state.store.connect() as db:
+        db.execute(
+            "UPDATE users SET password_hash=%s WHERE email=%s AND password_hash IS NULL",
+            (
+                users.hash_password(credentials["password"]),
+                credentials["email"].lower(),
+            ),
+        )
     assert not client.get(AUTH + "/status").json()["loggedIn"]
     login = client.post(AUTH + "/login", json=credentials)
     assert login.json() == {"ok": True}
@@ -66,13 +71,13 @@ def test_anonymous_tasks(client):
 
 def test_login_profile_and_password(client, admin, migration):
     lookup = {"email": " " + admin["email"] + " "}
-    assert client.post(AUTH + "/lookup", json=lookup).json()["needsPasswordSetup"]
-    assert client.post(AUTH + "/login", json=admin).status_code == 400
+    assert client.post(AUTH + "/lookup", json=lookup).status_code == 403
+    assert client.post(AUTH + "/login", json=admin).status_code == 403
     assert (
         client.post(
             AUTH + "/login", json={**admin, "password": "a", "passwordConfirm": "a"}
         ).status_code
-        == 400
+        == 403
     )
     user = sign_in(client, admin)
     assert user["role"] == "admin" and user["email"] == admin["email"].lower()
@@ -108,7 +113,7 @@ def test_login_profile_and_password(client, admin, migration):
         command.downgrade(migration, "0001_tasks")
 
 
-def test_only_first_setup_wins(client, admin):
+def test_concurrent_first_setup_forbidden(client, admin):
     def setup(pwd):
         return client.post(
             AUTH + "/login", json={**admin, "password": pwd, "passwordConfirm": pwd}
@@ -116,8 +121,7 @@ def test_only_first_setup_wins(client, admin):
 
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(setup, ["first-choice", "second-choice"]))
-    assert sum(r.json().get("requiresRelogin", False) for r in results) == 1
-    assert sum(r.is_success for r in results) == 1
+    assert all(r.status_code == 403 for r in results)
 
 
 def test_limits_failed_logins(client):
@@ -200,7 +204,9 @@ def test_user_isolation_and_avatar(client, admin, dsn, monkeypatch):
 
 def test_retry_setup_never_creates_session(client, admin):
     payload = {**admin, "passwordConfirm": PASSWORD}
-    assert client.post(AUTH + "/login", json=payload).json()["requiresRelogin"]
+    assert client.post(AUTH + "/login", json=payload).status_code == 403
+    sign_in(client, admin)
+    client.post(AUTH + "/logout")
     # A delayed retry of the same setup request must not act as the next login.
     result = client.post(AUTH + "/login", json=payload)
     assert result.status_code == 409

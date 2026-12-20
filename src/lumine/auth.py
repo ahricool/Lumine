@@ -99,7 +99,7 @@ def current_user(request: Request):
     with request.app.state.store.connect() as db:
         row = db.execute(
             """SELECT id, username, email, role, gender, avatar_version FROM users
-               WHERE id=%s AND session_version=%s AND password_hash IS NOT NULL""",
+               WHERE enabled AND id=%s AND session_version=%s AND password_hash IS NOT NULL""",
             (claims["uid"], claims["ver"]),
         ).fetchone()
     if not row:
@@ -139,13 +139,15 @@ def lookup(request: Request, body: Email):
     request.app.state.sessions.attempt(request, count=False)
     with request.app.state.store.connect() as db:
         user = db.execute(
-            "SELECT password_hash IS NULL FROM users WHERE email=%s",
+            "SELECT password_hash IS NULL FROM users WHERE enabled AND email=%s",
             (body.email.lower(),),
         ).fetchone()
     if not user:
         request.app.state.sessions.attempt(request)
         raise HTTPException(401, "邮箱未注册")
-    return {"ok": True, "needsPasswordSetup": user[0]}
+    if user[0]:
+        raise HTTPException(403, "请联系管理员初始化密码")
+    return {"ok": True, "needsPasswordSetup": False}
 
 
 def new_hash(password, confirm):
@@ -163,27 +165,20 @@ def login(request: Request, response: Response, body: Login):
     ip = sessions.attempt(request)
     with request.app.state.store.connect() as db:
         row = db.execute(
-            "SELECT id, password_hash, session_version FROM users WHERE email=%s",
+            "SELECT id, password_hash, session_version FROM users WHERE enabled AND email=%s",
             (body.email.lower(),),
         ).fetchone()
         if not row:
             raise HTTPException(401, "邮箱或密码错误")
         uid, stored, version = row
         if stored is None:
-            hashed = new_hash(body.password, body.passwordConfirm)
-            if not db.execute(
-                "UPDATE users SET password_hash=%s WHERE id=%s AND password_hash IS NULL",
-                (hashed, uid),
-            ).rowcount:
-                raise HTTPException(409, "密码已设置，请重新登录")
+            raise HTTPException(403, "请联系管理员初始化密码")
         elif body.passwordConfirm is not None:
             # A retried setup request must never double as a login.
             raise HTTPException(409, "密码已设置，请重新登录")
         elif not matches(body.password, stored):
             raise HTTPException(401, "邮箱或密码错误")
     sessions.clear(ip)
-    if stored is None:
-        return {"ok": True, "requiresRelogin": True}
     sessions.issue(request, response, uid, version)
     return {"ok": True}
 

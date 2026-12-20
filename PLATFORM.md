@@ -1,0 +1,166 @@
+# Lumine 控制中心
+
+## 使用方式
+
+管理员配置资源，普通用户使用授权范围内的资源。登录后在「主机」接入设备，在「Agent」指定主机、模型、角色和运行限制。「设置」管理默认分配策略、全局及账号并发、项目和工作空间。「新建任务」可仅保存或创建并运行。普通文本任务执行一次，RSI 任务可指定轮数、节点数、必含词与长度上限。工作台提供执行记录、模型回执、实时事件、交付文本和控制操作。
+
+主机容量、Agent 容量、账号配额、系统容量均按 **Run** 计数。一个 RSI Run 仍可并行请求最多三个分支。两台主机容量为 2 和 1 时，全局及管理员配额都至少设为 3。若 A 上两个 Agent 和 B 上一个 Agent 的容量均为 1，三个 Run 可以同时进行。停止接单或维护适合排空主机。停用或归档 Worker 主机会断开连接，先等执行结束可避免待确认任务。
+
+### 容量配置
+
+| 范围 | 控制项与生效时机 |
+| --- | --- |
+| 全局和账号 | 「设置」中的系统 Run 容量和「用户与权限」中的账号配额。账号配额为 0 时暂停新分配 |
+| Host 和 Agent | 各自的最大并发 Run。领取时同时检查系统、账号、主机和 Agent |
+| 实际请求 | Host 的调用容量在 Direct、候选、评估和两次策略改写之前检查。等待计入 Run 时间，允许暂停与取消 |
+| 账号和凭据 | 相同 API 密钥、同一 SSH 主机公钥与用户名组合共享上限。公钥按解析后的密钥匹配，忽略行尾注释和分隔空白。不同令牌或 Worker 使用同一模型账号时，显式填写同一账号池名及容量。控制中心无法从本地 CLI 登录反推账号 |
+| 单次预算 | Agent 与任务的时限和调用次数取较小值。RSI 策略宽度控制待执行分支数，仍受实际调用名额约束 |
+
+默认 SSH 主机仍受 `LUMINE_CODEX_CONCURRENCY` 硬上限约束，默认为 1。这个值应在所有副本上一致，重启后生效。希望 5 个 Run 排队使用 1 个 Codex 名额时，把系统、用户、主机、Agent 的 Run 上限调到至少 5，实际调用上限保留 1。新建默认 Codex 资源时可设置 `LUMINE_DEFAULT_RUN_CAPACITY=5`，留空则沿用旧配置的初值。已创建资源的 Run 容量通过 Web 管理。
+
+未配置调用上限的额外 Codex 主机按其 Run 容量初始化计算，HTTP 按 Run 容量的 3 倍计算。未配置账号池容量时取主机调用容量。同池或同凭据配置冲突时取未归档成员较小值，包括暂时空闲的主机。减少容量不终止现有调用，超额期间暂停新调用。切换凭据、池、主机身份前先排空并核对未知调用。在途和结果未知分别计数，仍可能执行的未知调用继续占用名额。
+
+### 账号和访问
+
+- 使用服务端 `python -m lumine.users add_user --email <邮箱> --username <昵称> --role user` 创建用户，使用下方 set_password 流程初始化。网页不接受仅凭邮箱设密。角色或启停变化会使已有会话失效。
+- 管理员打开「设置 → 用户与权限」，选择账号，设置角色、状态和配额，分别授权 Host 和 Agent。资源编辑中可选管理员专用、指定用户、共享。新增资源默认管理员专用，原有资源保留配置，共享的默认资源可按需收紧。可查看授权审计、Run 占用和累计调用。
+- 普通用户须同时具备两层授权。任务内容、事件、运行记录和交付按所有者限制，管理员也不能跨账号读取。撤权或停用阻止新分配，队列保留并标示等待原因。已领取的 Run 继续到本次结束，重新领取时再检查权限。紧急停机前考虑正在执行的外部调用。
+
+## 升级与回退
+
+1. 先停止新提交，暂停在运行的旧任务并核对检查点，备份 PostgreSQL、旧数据卷和配置。不要让旧版进程与新调度器同时写入。保留原 Compose 项目名、数据库卷、数据库密码和会话密钥。
+2. 在隔离库验证后，按 [部署约定](agent.md) 执行版本发布。数据库入口为 `uv run alembic upgrade head`。全新环境先设置独立的 `POSTGRES_PASSWORD` 和 `SECRET_KEY`。容器内使用只读挂载，文件需允许 UID/GID 10001 读取。多个控制中心使用同一个数据库、同一套模型及资源配置和相同的会话密钥。
+3. `0003_platform` 保留 users、tasks 和旧 JSON 历史。旧版运行中与排队中的任务缺少可验证租约，标为中断后由用户确认。旧数据没有创建时间，迁移时填入升级时间。既有密码不重置。预建未设密账号由管理员在服务端初始化。
+
+```sh
+docker compose run --rm --no-deps lumine .venv/bin/python -m lumine.users set_password --email '<管理员邮箱>'
+```
+
+4. 首次启动从既有 `.env` 创建共享的默认主机和 Agent。Codex 初始容量取 `LUMINE_CODEX_CONCURRENCY`，API 初始容量为 2。启动时同步默认连接类型、地址和端口，后续容量由控制台维护。保留原有的 SSH 和 API 登录配置。只有额外资源、没有可用默认模型的部署可显式设置 `LUMINE_ALLOW_UNCONFIGURED_DEFAULT=true`，允许镜像预检跳过默认模型。未配置的默认主机仍显示不可用，可停用。
+5. 从 `0002_users`、`0003_platform` 或 `0004_reliability` 均按顺序迁至 `0005_delivery`。升级前停止接单并排空已有执行，停掉旧版应用和 Worker 后备份，先在备份副本上演练。禁止新旧写进程混跑。迁移增加账号状态、审计详情、排队和调用索引、分配执行者、Worker 协议以及调用状态。旧使用量和运行快照保留，可能未完成的调用进入核对流程。历史探索树首次保存后进入 rsi_history，不要求离线重写全部任务。
+6. 旧 Codex 检查点只有在签名匹配、原模型名与提供商可核验时才补全 actual_model。默认模型标签不构成身份。真实模型、提供商或评估版本不一致时停止复用。保留旧任务并按错误原因恢复原配置，无法核验时新建任务。
+7. 核对健康接口、匿名访问限制、历史任务、Worker 心跳和测试任务。0005 是数据修复，回到 0004 时保留已修复记录。存在调用等数据时禁止继续破坏性降级。需要回滚时停写，保留新库备份，再恢复升级前的数据库与对应旧镜像。原 US、SG、Tailscale、证书、监听地址、端口和防火墙逻辑保持不变。
+
+### 0005 升级后的人工核对
+
+- 对没有 Run 的旧版中断任务，以及已取消但仍有剩余轮次或调用记录的旧任务，迁移补建已结束的 Run 和一条 `legacy` 待核对记录。它代表缺失的交付证据，无法还原真实调用数、时间、主机或费用。先查原服务记录，再决定是否允许重发。已取消的空白任务无需核对。
+- 0003 并发请求可能乱序返回。迁移优先核对没有结束时间的记录。若它们不足以解释未完成数，保留同次执行的所有不确定旧记录供人工判断。已经完成的人工核对和新版回执会保留。
+- Direct 最终结果和调用检查点均已提交时，后到的暂停、取消、超时或租约失效不会触发重发。升级会为符合条件的最后一次执行补齐产物。主动选择再次运行仍会产生新请求。
+
+## 接入 Worker
+
+每台 Linux 或 macOS 执行机使用自己的 Codex 登录和独立令牌。推荐使用专用低权限系统账号。控制中心的 Web 表单只填配置引用，不填密钥。修改服务端环境后重启所有应用实例。
+
+1. 生成独立的随机值 `openssl rand -hex 32`，在控制中心 `.env` 中设置 `LUMINE_RESOURCE_EAST_TOKEN`，至少 32 个字符。安全地将同一个值交给对应设备。其他设备换用新引用和新令牌。
+2. 在「主机 → 新增主机」选择 Worker，引用填 `EAST`，保存并记下主机 ID。每台主机一个连接，Worker 从执行机主动发起连接。无需向控制中心开放执行机的入站端口。
+3. 安装 uv、Python 3.11 或更高版本及已登录的 Codex CLI。将同一版本的 `src/lumine/worker.py`、`probe.py` 和 `codex_host.py` 放在同一目录。也可以使用项目 checkout。通过本机服务管理器的受保护环境文件设置以下变量。不要提交环境文件。
+
+```dotenv
+LUMINE_WORKER_URL=wss://lumine.ahri.cool/api/worker/<主机ID>
+LUMINE_WORKER_TOKEN=<该主机的独立令牌>
+LLM_CLI_CODEX_PATH=~/.local/bin/codex
+# 可选，冒号分隔，填已有且当前用户可写的绝对目录
+LUMINE_WORKER_DIRS=/srv/lumine/tmp
+```
+
+4. 在脚本目录执行 `uv run --env-file /path/to/worker.env worker.py`。可将同一命令交给 systemd 或 launchd 托管，设置异常退出后重启。Worker 自行重连，令牌放在 Authorization 请求头中。仅本机回环测试使用 ws。主机页面的连接测试会主动请求一次资源采集。CLI 版本检查不消耗模型预算，登录是否有效需通过实际任务确认。
+5. 使用现有 HTTPS 网关时，先核实上游支持 WebSocket Upgrade，SSE 不缓冲，并保留原来源地址与 HTTPS 头。以下指令可合入现有代理 location，保留该站点原有的唯一 proxy_pass。将 map 放在 http 层。此处只给出运维说明，本次开发没有更改网关。
+
+```nginx
+map $http_upgrade $lumine_connection {
+    default upgrade;
+    '' close;
+}
+# 以下指令放入已有 location
+proxy_http_version 1.1;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $lumine_connection;
+proxy_buffering off;
+proxy_read_timeout 90s;
+```
+
+### Worker 服务与版本升级
+
+本版要求控制协议 2、Worker 2.x。旧版连接将被拒绝。先对主机开启维护或停止接单，等 Run 和调用排空后替换三个脚本，再启动新版服务。确认主机页显示版本、协议、心跳、延迟和 CLI，再执行隔离文本任务，最后恢复接单。同一主机新连接替换旧连接，旧会话回执失效。网络故障自动随机退避重连，退避基数从 1 秒增加至 40 秒。不要同时运行两份相同主机身份的服务。
+
+Linux 模板为 [lumine-worker.service](scripts/lumine-worker.service)。示例用户为 lumine，三个脚本位于 /opt/lumine，环境文件为 /etc/lumine/worker.env，权限 0600 并归服务用户。核对 uv 与 CLI 的实际绝对路径后在目标执行机安装。
+
+```sh
+sudo install -m 0644 scripts/lumine-worker.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lumine-worker.service
+sudo systemctl status lumine-worker.service
+```
+
+macOS 使用已登录 Codex 的用户执行。将 [launchd 模板](scripts/cool.ahri.lumine.worker.plist) 中的 /Users/lumine 换成实际家目录，按需替换 /opt/homebrew/bin/uv。脚本放在 ~/lumine，环境文件放在 ~/.config/lumine/worker.env 并设为 0600。LaunchAgent 随用户登录启动。
+
+```sh
+mkdir -p ~/Library/LaunchAgents
+file="$HOME/Library/LaunchAgents/cool.ahri.lumine.worker.plist"
+cp scripts/cool.ahri.lumine.worker.plist "$file"
+plutil -lint "$file"
+launchctl bootstrap "gui/$(id -u)" "$file"
+launchctl print "gui/$(id -u)/cool.ahri.lumine.worker"
+```
+
+## 其他 Runtime
+
+- SSH 主机在页面填写地址、端口和引用。配置 `LUMINE_RESOURCE_BUILD_USERNAME`、`LUMINE_RESOURCE_BUILD_HOST_KEY` 和 `LUMINE_RESOURCE_BUILD_PRIVATE_KEY` 或 `LUMINE_RESOURCE_BUILD_PASSWORD`。使用经可信渠道核实的完整公钥。私钥用单引号包裹的多行 OpenSSH 格式。可设置 `LUMINE_RESOURCE_BUILD_CODEX_PATH`。原默认 SSH 也支持 `LLM_CLI_SSH_PRIVATE_KEY`。
+- HTTP 主机是外部服务的逻辑资源，引用 `CLOUD` 对应 `LUMINE_RESOURCE_CLOUD_BASE_URL`、`LUMINE_RESOURCE_CLOUD_MODEL`、`LUMINE_RESOURCE_CLOUD_API_KEY`。地址包括服务的 API 根路径，不含查询参数或凭据。探测使用 GET /models。404 或 405 表示无目录，显示待实际调用确认。RSI 需要支持 JSON Schema。只展示返回的 total_tokens 和明确以美元报告的 cost_usd，未返回则显示空值。
+- 一个连接配置关联一个 Runtime，需要其他连接可再建资源。Agent 可设置图标、描述、角色、系统提示、模型及版本、临时目录、调用上限、时限、并发和标签。Codex 模型留空时使用执行账号默认值。指定模型时校验 CLI 返回的名称。模型别名、权重或评估环境变化时更新版本。
+- 仅开放纯文本模式。权限模型保留只读、工作区写入、网络和命令执行等级，当前适配器拒绝启用这些权限和工具。项目与工作空间提供逻辑归属与主机偏好。Codex 每次调用使用独立临时目录，Worker 只允许本机配置的临时根目录。无持久共享文件、外部命令、Git 修改或实时向正在推理的模型插话功能。等待确认表示上次执行结果不确定。
+
+## 执行与恢复
+
+| 模块 | 职责 |
+| --- | --- |
+| resources、inventory、transport | 主机及 Agent 配置、授权过滤、SSH 公钥校验、并行健康检查和系统采集 |
+| bridge、worker | 认证长连接、短期 PostgreSQL 请求转交、心跳、断线及取消处理 |
+| runtime、model | 模型配置、适配器生命周期、实际模型校验、用量、生成及评估提示 |
+| scheduler、runner、execution | 分配与租约、进程生命周期、调用预算及单次执行 |
+| engine | 未改动的 DREAM-RSI 探索树、回放和策略比较 |
+| store、console、api | 数据库读写、用户范围、审计、分页、实时事件和中文 Web 控制台 |
+
+- tasks 保存目标和 RSI 检查点。task_runs 独立保存运行状态、截止时间、执行者、租约期限和递增版本。run_allocations 保留逐次分配的配置快照。run_events、artifacts、usage_records、audit_logs 分别记录事件、交付、用量和管理操作。主机连接与模型配置保存在 hosts 与 agents 的配置中，连接配置只保存服务端引用。调用记录含仅服务端使用的凭据等值摘要，接口不返回该值。
+- 领取时短暂持有事务级 advisory lock，配合行锁、SKIP LOCKED 与每任务唯一未结束 Run 索引。先选最久未分配的用户，再按用户内优先级降序、入队顺序分配。已有执行不会被抢占。按权限、健康、接单状态、容量、运行环境、模型、标签、目录与历史签名过滤。最低负载按主机和 Agent 的占用比例排序，轮询使用数据库游标，工作区优先使用上次主机。没有候选时保留队列并记录原因。
+- 领取后释放调度事务，再开始模型调用。执行租约 15 秒，运行时约每 0.6 秒检查控制指令并续租。所有进度写入先锁定 Run，核验 worker、epoch、未过期时间和合法状态。线上请求先登记调用，结果与检查点提交后才扣减未完成数。初次分配和故障再分配共享原时间与调用上限。手动继续、确认、重试会创建新 Run，预算重新计量。
+- 正常路径为待运行 → 排队 → 已分配 → 启动 → 运行 → 完成。暂停和取消分别经过暂停中和取消中，排队时可直接停止。失败和超时可主动重试。租约过期且没有未保存的调用时从安全检查点重新排队。未确认结果的调用进入等待确认。可能已产生费用，务必核对后再确认。数据库只保证有效执行权唯一，不能保证外部模型只计费一次。
+- Worker 每约 7 秒报告心跳，20 秒没有更新时停止向该主机调度。SSH 与 API 默认每 30 秒探测一次。每台设备的请求单独处理。控制中心实例可不同于持有 WebSocket 的实例。worker_requests 暂存未发出的提示和待取回的结果，发送后清除提示，完成或断开后删除请求。已发送请求不会在重新连接后重发。数据库及备份应按用户数据保护。
+- 浏览器使用 SSE 和 Last-Event-ID 续传。事件按用户串行分配 ID，历史按游标分页。界面定时刷新资源概况，执行记录根据事件更新。任务不依赖浏览器页面常驻。工作台用 after 和 before 补齐跨页差量，并重新读取断线前最后一个 Run 的终态。历史选择与整任务时间线可分别查看。
+- 实际模型名称或提供商变化时丢弃不兼容结果。物理地址独立于任务、模型版本、角色提示、工作区和评分版本。旧签名只能在可核验的原配置下恢复。新任务指定的主机和 Agent 是硬约束，需要自动换机时选择自动分配。
+
+### 故障处置和存储
+
+1. 在工作台选中原 Run，核对调用编号、执行版本、主机、模型、执行时间及服务商账单。等待 SSH 本地并发名额的请求保留预约状态，发送前取消不计调用。HTTP 成功状态码伴随损坏或缺失的结果时同样需要人工核对。RSI 会停止同批其余分支，已发出且无法确认终止的请求各自保留核对记录。调用已发送后若连接丢失、网关超时、进程崩溃或回执未提交检查点，暂停、取消、超时都不会消除核对要求。
+2. 对仍可能执行的请求，先在执行机或服务商确认已终止。若已收到回执但保存失败，可能已经产生费用。数据库只保证同一 Run 的有效执行权唯一。确认后重试可能再次计费。无法确认时保留未知状态，勿直接修改数据库释放名额。
+3. 在工作台选择「核对后重试」或「核对后放弃」。系统校验原 Run 和全部待核对调用的 ID，仅允许消费一次。放弃会永久禁止该任务再执行，保留原调用和审计。旧页面遇到冲突应重新读取状态。仅明确失败、未发送或已确认取消的请求允许普通重试或继续。
+4. 连接池每实例默认最多 12 条，`LUMINE_DB_POOL_SIZE` 最小按 2 处理。每实例另预留一个 LISTEN 连接和数据库管理余量。通知只触发重新读取，断开时有低频轮询兜底。调度每批最多锁定 32 个候选，按用户轮次穿插选取。阻塞页延后复查。
+5. `LUMINE_EVENT_RETENTION_DAYS=0` 默认永久保留。正整数时仅分批删除超过期限且已完成、已取消、失败或超时的 Run 的调用、模型、输出、连接、检查点及容量等待**事件**。不删除任务、实际检查点、用量、产物和审计。启用前备份，超过保留期的细节不能由 SSE 恢复。
+
+## 可复现验证
+
+```sh
+uv sync --frozen
+uv run pytest
+uv run ruff check src tests migrations
+(cd web && pnpm install --frozen-lockfile && pnpm build)
+docker build -t lumine:platform-check .
+```
+
+浏览器验证从仓库根目录启动。脚本创建本机隔离环境，通过标准输入向 Playwright 传入一次性随机测试密码，结束后自动释放服务和临时数据库。
+
+```sh
+(cd web && pnpm exec playwright install chromium)
+PYTHONPATH=src uv run python tests/lab.py
+```
+
+已有本地 Chromium 时，可通过 CHROMIUM 指向可执行文件。设置 CAPTURE 为已有目录可保存界面截图。
+
+负载测试执行 `PYTHONPATH=src uv run python tests/load.py 1000`。运行前确保 Docker 可启动临时 PostgreSQL 19。WSS 测试需 PATH 中的 OpenSSL 支持 req -addext，证书仅供回环测试使用。CI 使用锁文件，在 PR 和 main 先执行 verify 和 check，main 的镜像发布依赖这两项。最新版本结果见 [可靠性验证记录](RELIABILITY.md)。
+
+### 2026-12-20 初版平台记录（0003）
+
+- 原版 72 项测试通过，新增 5 项在原版全部失败。修复后全量 84 项通过。Ruff、前端构建、Docker 镜像与独立 Compose 冒烟通过。PostgreSQL 19 升级到 0003_platform，重启容器后仍保留排队任务。
+- 两个独立 SSH 测试服务分别用密码、私钥认证。共三个 Agent 和十个任务，实测主机峰值 2 和 1。断掉 A 后 B 继续执行。两个真实 Uvicorn 进程、两个出站 Worker、真实 WebSocket 及本地模拟 CLI 和 HTTP 服务验证了执行、掉线、回执与 RSI 回放。强制终止控制中心后先验证有效租约，再人为推进租约过期，核对保存的节点、待确认恢复和事件续传。
+- Playwright 在 1366 和 390 像素验证登录、总览、主机、Agent、设置、任务、工作台、RSI、异常、长文本与浏览器网络断开后重连。另在本机通过 Worker 调用已登录的真实 Codex CLI 0.179.0，一次直接文本任务返回预期答案。未使用真实外部 Chat Completions 账号，未在跨物理机或线上 SG 网关测试。
+- 后续优先补充真实跨机和 WSS 长稳验证、持久文件隔离及可审计工具，再扩展其他 CLI、Git 工作流与协作。当前 Worker 以 Linux 和 macOS 为目标，Windows、持久 Git 工作区、任意命令执行及完整 IAM 尚未实现。

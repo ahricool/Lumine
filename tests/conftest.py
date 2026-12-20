@@ -15,6 +15,10 @@ from psycopg.conninfo import make_conninfo
 
 @pytest.fixture(scope="session")
 def postgres():
+    yield from isolated_postgres()
+
+
+def isolated_postgres(*options):
     password = secrets.token_hex(24)
     container = subprocess.check_output(
         [
@@ -29,6 +33,7 @@ def postgres():
             "-e",
             "POSTGRES_PASSWORD",
             "postgres:19-alpine",
+            *options,
         ],
         env={**os.environ, "POSTGRES_PASSWORD": password},
         text=True,
@@ -92,10 +97,13 @@ def sign_in(dsn):
     async def login(client):
         credentials = {"email": email, "password": "test-only"}
         path = "/api/v1/auth/login"
-        result = await client.post(
-            path, json={**credentials, "passwordConfirm": "test-only"}
-        )
-        assert result.json()["requiresRelogin"]
+        from lumine.users import hash_password
+
+        with psycopg.connect(dsn) as db:
+            db.execute(
+                "update users set password_hash=%s where email=%s",
+                (hash_password("test-only"), email),
+            )
         assert (await client.post(path, json=credentials)).status_code == 200
 
     return login

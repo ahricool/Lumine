@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError
 
 from .engine import DIRECTIONS, Policy
+from .transport import DeliveryUnknown
 
 
 class Review(BaseModel):
@@ -20,6 +21,10 @@ class ModelError(Exception):
     pass
 
 
+class Uncertain(ModelError):
+    """Transport lost after dispatch. Do not infer remote termination."""
+
+
 class Truncated(ModelError):
     """A cut-off proposal is an evaluated failure, not a valid answer."""
 
@@ -29,7 +34,14 @@ def output_schema(schema):
 
 
 class Agent:
-    def __init__(self):
+    def __init__(self, *, ssh=None, api=None):
+        if ssh:
+            self.provider, self.name, self.url, self.ssh = "codex", "默认模型", "", ssh
+            return
+        if api:
+            self.provider = "api"
+            self.url, self.name, self.key = api
+            return
         if env_file := os.getenv("LUMINE_ENV_FILE"):
             load_dotenv(env_file, interpolate=False)
         self.provider = os.getenv("LUMINE_PROVIDER", "api")
@@ -58,13 +70,24 @@ class Agent:
             return "请在 .env 中填写 LUMINE_API_KEY 并重启服务。"
         try:
             url = httpx.URL(self.url)
-            if url.scheme in ("http", "https") and url.host and not url.userinfo:
+            if (
+                url.scheme in ("http", "https")
+                and url.host
+                and not url.userinfo
+                and not url.query
+                and not url.fragment
+            ):
                 return None
         except httpx.InvalidURL:
             pass
         return "请检查 .env 中的模型服务地址。"
 
     async def chat(self, system: str, prompt: str, schema=None, *, task=None) -> str:
+        from .resources import scrub
+        from .runtime import report
+
+        if not schema and getattr(self, "persona", ""):
+            system = self.persona + "\n" + system
         if self.config_error:
             raise ModelError(self.config_error)
         if self.provider == "codex":
@@ -73,8 +96,12 @@ class Agent:
                     f"只处理以下文本，不使用任何工具。{system}\n\n{prompt}",
                     output_schema(schema) if schema else None,
                 )
+            except DeliveryUnknown as exc:
+                raise Uncertain(str(exc)) from None
             except ValueError as exc:
                 raise ModelError(str(exc)) from None
+            if self.ssh.model and self.ssh.model != model:
+                raise ModelError("Codex 返回模型与指定值不一致")
             if task is not None:
                 if "codex_provider" not in task:
                     task.update(model=model, codex_provider=provider)
@@ -82,7 +109,8 @@ class Agent:
                     raise ModelError(
                         "宿主机 Codex 默认模型或服务已切换，请恢复原设置或新建任务。"
                     )
-            return answer
+            report(task, model, None)
+            return scrub(answer)
 
         headers = {"Authorization": f"Bearer {self.key}"}
         body = {
@@ -104,26 +132,44 @@ class Agent:
                 },
             }
         try:
-            async with httpx.AsyncClient(timeout=150, trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=getattr(self, "timeout", 150), trust_env=False
+            ) as client:
                 response = await client.post(
                     self.url + "/chat/completions", json=body, headers=headers
                 )
                 response.raise_for_status()
-                data = response.json()["choices"][0]
+                raw = response.json()
+                data = raw["choices"][0]
                 output = data["message"]["content"].strip()
+                if not output and data.get("finish_reason") != "length":
+                    raise Uncertain("模型响应缺少有效内容，执行结果未知。")
+                model = raw.get("model")
+                report(
+                    task, model if isinstance(model, str) else None, raw.get("usage")
+                )
                 if not schema and data.get("finish_reason") == "length":
-                    raise Truncated(output)
-                if not output or data.get("finish_reason") == "length":
+                    raise Truncated(scrub(output))
+                if data.get("finish_reason") == "length":
                     raise ModelError("模型未返回完整内容。请缩小任务范围或更换模型。")
-                return output
+                return scrub(output)
         except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status == 408 or status >= 500:
+                raise Uncertain(f"模型网关返回 HTTP {status}，执行结果未知。") from None
             raise ModelError(
                 f"模型请求失败（HTTP {exc.response.status_code}），请检查模型配置和上下文长度。"
             ) from None
         except httpx.HTTPError:
-            raise ModelError("模型服务不可达或已超时，请检查服务端模型地址。") from None
+            raise Uncertain("模型服务不可达或已超时，请检查服务端模型地址。") from None
         except (KeyError, IndexError, AttributeError, TypeError, ValueError):
-            raise ModelError("模型响应不符合 Chat Completions 格式。") from None
+            raise Uncertain(
+                "模型响应不符合 Chat Completions 格式，执行结果未知。"
+            ) from None
+
+    async def direct(self, task):
+        prompt = f"任务：{task['goal']}\n验收标准：{task['criteria']}"
+        return await self.chat("直接输出成果，只处理文本。", prompt, task=task)
 
     async def propose(self, task: dict, branch: int, parent: dict | None) -> str:
         instruction = (

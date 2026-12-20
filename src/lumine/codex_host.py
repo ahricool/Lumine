@@ -18,6 +18,7 @@ def main(timeout=180):
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     # A single JSON line carries all data. EOF after that means the caller left.
     request = json.loads(sys.stdin.buffer.readline())
+    timeout = max(1, min(int(request.get("timeout", timeout)), 86400))
     args = [
         os.path.expanduser(request["path"]),
         "exec",
@@ -40,6 +41,8 @@ def main(timeout=180):
         "--output-last-message",
         "answer.txt",
     ]
+    if request.get("model"):
+        args.extend(["--model", request["model"]])
     for feature in (
         "shell_tool",
         "unified_exec",
@@ -51,7 +54,9 @@ def main(timeout=180):
         "memories",
     ):
         args.extend(["--disable", feature])
-    with tempfile.TemporaryDirectory(prefix="lumine-") as work:
+    with tempfile.TemporaryDirectory(
+        prefix="lumine-", dir=request.get("directory")
+    ) as work:
         # User config supplies the model. Disable configured MCP tools for this call.
         servers = subprocess.check_output(
             [args[0], "mcp", "list", "--json", "--disable=plugins", "--disable=apps"],
@@ -89,7 +94,7 @@ def main(timeout=180):
                     if select.select([sys.stdin], [], [], 0.2)[0]:
                         return 130
                 if proc.returncode:
-                    return 1
+                    return 125 if proc.returncode < 0 else 1
                 answer = Path(work, "answer.txt").read_text(encoding="utf-8")
                 # Only inspect the CLI header, never model-generated text.
                 log.seek(0)
