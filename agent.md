@@ -83,6 +83,23 @@ Lumine 是支持多主机、多 Agent 的自托管浏览器应用。平台配置
 - 2026-12-19 全局字体改用与 cool 的 LXWG 选项相同的 [LXGW WenKai Mono Regular v1.530](https://github.com/lxgw/LxgwWenKai/releases/tag/v1.530)。沿用 cool 的 WOFF2 分片方案，登录用字放入基础分片，其余界面用字和高频汉字集中在常用分片。Vite 为文件名添加内容哈希，浏览器按 `unicode-range` 加载。保留 [OFL 许可](web/public/fonts/lxgw-wenkai-mono-OFL.txt)。普通构建使用已提交的分片。需更新时，在仓库根目录运行 `uv run web/scripts/build_webfonts.py /path/to/LXGWWenKaiMono-Regular.ttf /path/to/unicode.json`，第二个文件来自 `@fontsource/noto-sans-sc@5.3.0`。
 - 72 项测试、Ruff、前端和 Docker 构建通过。镜像含许可与 90 个分片，构建产物保留原字体的 46,946 个码点及 24 条变体映射。Playwright 在 1366 和 390 像素宽度下模拟账号与任务，登录页字体为 111,116 字节，示例控制台为 266,200 字节，输入 U+30EDE 后仅追加一个分片。阻断字体请求后可用系统字体进入密码步骤。实际流量随内容和缓存变化。
 
+## 2026-12-19 US 部署与资源采样
+
+以下记录来自引入控制中心之前的单进程版本。四次部署均核对了镜像摘要和提交。当前部署步骤见[配置与部署](#配置与部署)。
+
+| 提交与发布记录 | 当时的验证结果 |
+| --- | --- |
+| [`d75fc55`](https://github.com/ahricool/Lumine/actions/runs/50461735479) | PostgreSQL 19.0 与应用健康，迁移版本为 `0001_tasks`。首次真实 Codex 调用失败，原因未确定。宿主机复核和容器经 SSH 重试成功，CLI 0.179.0 的文本与结构化输出分别耗时约 39 秒和 17 秒。未创建生产任务或运行完整探索轮次。 |
+| [`15edec0`](https://github.com/ahricool/Lumine/actions/runs/50476027713) | 升级到 `0002_users` 前备份了数据库、配置和防火墙规则。容器替换期间公网短暂返回 503，随后恢复。US 公网直连和非 SG 节点经 Tailscale 直连均超时。 |
+| [`fc8398f`](https://github.com/ahricool/Lumine/actions/runs/50477222764) | 公网脚本内嵌的花朵与独立 favicon 均匹配合入文件。Playwright 确认登录页图标、标签页 SVG 和 ahri.cool 场景加载成功。 |
+| [`3fbc159`](https://github.com/ahricool/Lumine/actions/runs/50486816842) | US 日志确认公网探测经 SG 的 Tailscale 地址进入。Playwright 在公网登录页确认品牌粉色和 111,116 字节的基础字体，请求任务用字后又加载了 155,084 字节的常用分片。未用生产账号登录。 |
+
+当时 SG 的 Nginx 将 HTTP 重定向到 HTTPS，经 `tailscale0` 直连 US，无公网回退。已停用旧的 `lumine-us-tunnel.service`。重载访问规则后验证了来源限制和开机启用状态，未重启整机。
+
+**单并发采样**（`d75fc55`）　US 主机有 2 vCPU、952 MiB 内存和 2 GiB Swap。部署前可用内存约 541 MiB，部署后空闲 15 秒内平均约 467 MiB，Swap 用量从 217 MiB 增至 347 MiB。应用和数据库容器的工作集均值分别约 19 MiB 和 16 MiB，随后测得两者已换出的内存分别约 74 MiB 和 21 MiB。
+
+单个 Codex 进程的 RSS 采样峰值约 136 MiB。调用期间磁盘等待明显，未观察到 OOM 或容器重启。该次采样仅覆盖旧版单并发调用。提高并发前，需在目标版本和实际负载下复测可用内存、换页和磁盘等待。
+
 ## 2026-12-20 控制中心
 
 - 以 main 的 `3fbc159` 为开发基线，保留既有 Docker、用户、FA 品牌粉、花朵、霞鹜文楷和 DREAM-RSI。沿用 12 月 19 日已验证的 US 仅允许 SG 经 Tailscale 转发的架构。旧部署记录中的公网直连与网页首次设密流程已停用。未连接或变更生产服务器。
