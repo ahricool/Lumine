@@ -327,10 +327,23 @@ onUnmounted(() => {
                   !data.alerts.length &&
                   !data.stats.failed &&
                   !data.stats.waiting &&
-                  !hosts.some((h) => h.config.enabled && (!h.online || h.health.error))
+                  !hosts.some(
+                    (h) =>
+                      h.config.enabled &&
+                      (!h.online || h.health.error || h.deployment?.outdated || h.deployment?.error),
+                  )
                 "
               >
                 暂无异常
+              </p>
+              <p
+                v-for="h in hosts.filter(
+                  (h) => h.config.enabled && (h.deployment?.outdated || h.deployment?.error),
+                )"
+              >
+                <button class="link" @click="go(1)">
+                  {{ h.config.name }} · {{ h.deployment?.error || 'Worker 版本不一致，请手动更新' }} ›
+                </button>
               </p>
               <p v-for="h in hosts.filter((h) => h.config.enabled && (!h.online || h.health.error))">
                 <button class="link" @click="go(1)">

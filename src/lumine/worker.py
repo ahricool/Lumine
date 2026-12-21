@@ -159,8 +159,9 @@ async def serve(ws, path, dirs):
 async def main():
     task = asyncio.current_task()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
-    url = os.environ["LUMINE_WORKER_URL"]
-    token = os.environ["LUMINE_WORKER_TOKEN"]
+    config = json.loads(sys.stdin.readline()) if sys.argv[1:] == ["--managed"] else {}
+    url = config.get("url") or os.environ["LUMINE_WORKER_URL"]
+    token = config.get("token") or os.environ["LUMINE_WORKER_TOKEN"]
     endpoint = urlsplit(url)
     if endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
         raise SystemExit("地址中不得包含凭据或查询参数")
@@ -169,7 +170,7 @@ async def main():
         and endpoint.hostname in ("127.0.0.1", "localhost", "::1")
     ):
         raise SystemExit("远程连接请使用 wss")
-    path = os.getenv("LLM_CLI_CODEX_PATH", "~/.local/bin/codex")
+    path = config.get("path") or os.getenv("LLM_CLI_CODEX_PATH", "~/.local/bin/codex")
     dirs = list(filter(None, os.getenv("LUMINE_WORKER_DIRS", "").split(os.pathsep)))
     delay = 1
     while True:
@@ -181,6 +182,7 @@ async def main():
                     "Authorization": "Bearer " + token,
                     "X-Lumine-Protocol": PROTOCOL,
                     "X-Lumine-Worker": VERSION,
+                    "X-Lumine-Revision": config.get("revision", ""),
                 },
                 max_size=4 * 1024**2,
                 ping_timeout=15,

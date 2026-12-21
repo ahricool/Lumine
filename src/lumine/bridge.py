@@ -12,6 +12,7 @@ from uuid import uuid4
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from psycopg.types.json import Jsonb
 
+from .provision import in_use, token_hash
 from .resources import scrub
 from .runtime import receipt
 from .signals import notify
@@ -146,8 +147,9 @@ class Link:
         self.store = store
         self.host = host
         self.session = uuid4().hex
+        self.pending = None
 
-    def attach(self, auth, protocol, version):
+    def attach(self, auth, protocol, version, revision=""):
         if str(protocol) != "2" or not re.fullmatch(
             r"2[.]\d{1,5}(?:[.]\d{1,5})?", version
         ):
@@ -159,21 +161,47 @@ class Link:
             if not row:
                 return False
             cfg = row["config"]
-            token = os.getenv("LUMINE_RESOURCE_" + cfg["reference"] + "_TOKEN", "")
             if (
                 cfg["transport"] != "worker"
                 or cfg["archived"]
                 or not cfg["enabled"]
-                or len(token) < 32
-                or not secrets.compare_digest(
-                    auth.encode(), ("Bearer " + token).encode()
-                )
+                or not auth.startswith("Bearer ")
             ):
                 return False
+            managed = db.execute(
+                """SELECT token_hash,pending_hash,target,installed,state
+                FROM worker_deployments WHERE host_id=%s FOR UPDATE""",
+                (self.host,),
+            ).fetchone()
+            supplied = auth[7:]
+            if managed:
+                if not re.fullmatch("[0-9a-f]{40}", revision):
+                    return False
+                value = token_hash(supplied)
+                if secrets.compare_digest(value, managed["pending_hash"] or ""):
+                    # A delayed first connection must not displace a live
+                    # session after the deployment timed out and work resumed.
+                    if revision != managed["target"] or (
+                        managed["state"] == "failed" and in_use(db, self.host)
+                    ):
+                        return False
+                    self.pending = value
+                elif (
+                    not secrets.compare_digest(value, managed["token_hash"] or "")
+                    or revision != managed["installed"]
+                ):
+                    return False
+            else:
+                token = os.getenv("LUMINE_RESOURCE_" + cfg["reference"] + "_TOKEN", "")
+                if len(token) < 32 or not secrets.compare_digest(
+                    supplied.encode(), token.encode()
+                ):
+                    return False
+                revision = None
             db.execute("DELETE FROM worker_links WHERE host_id=%s", (self.host,))
             db.execute(
-                "INSERT INTO worker_links(host_id,session,heartbeat,protocol,version) VALUES(%s,%s,now(),2,%s)",
-                (self.host, self.session, version),
+                "INSERT INTO worker_links(host_id,session,heartbeat,protocol,version,revision) VALUES(%s,%s,now(),2,%s,%s)",
+                (self.host, self.session, version, revision),
             )
             db.execute(
                 """UPDATE hosts SET checked_at=NULL,health='{}' WHERE id=%s""",
@@ -227,10 +255,19 @@ class Link:
                     WHERE id=%s AND EXISTS(SELECT 1 FROM worker_links WHERE session=%s)""",
                     (Jsonb(health), self.host, self.session),
                 )
-                db.execute(
+                current = db.execute(
                     "UPDATE worker_links SET heartbeat=now() WHERE session=%s",
                     (self.session,),
-                )
+                ).rowcount
+                if current and self.pending:
+                    db.execute(
+                        """UPDATE worker_deployments SET installed=target,
+                        token_hash=pending_hash,pending_hash=NULL,state='ready',error=NULL,
+                        updated_at=now() WHERE host_id=%s AND pending_hash=%s
+                        AND state IN ('deploying','connecting','failed')""",
+                        (self.host, self.pending),
+                    )
+                    self.pending = None
             elif msg["type"] in ("started", "result", "cancelled", "unknown", "failed"):
                 if not all(
                     type(msg.get(k)) is int and 0 < msg[k] < 2**63
@@ -318,6 +355,7 @@ async def worker(socket: WebSocket, host: int):
         socket.headers.get("authorization", ""),
         socket.headers.get("x-lumine-protocol"),
         socket.headers.get("x-lumine-worker", ""),
+        socket.headers.get("x-lumine-revision", ""),
     ):
         await socket.close(code=1008)
         return

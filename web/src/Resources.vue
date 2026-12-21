@@ -76,6 +76,48 @@ const newSpec = (): Spec => ({
 })
 const h = ref(newHost()),
   a = ref(newSpec())
+const deploymentStates = {
+  queued: '排队部署',
+  deploying: '正在部署',
+  connecting: '等待回连',
+  ready: '已部署',
+  failed: '部署失败',
+}
+const managed = ref(true)
+const sshPassword = ref('')
+const defaults = () => ({
+  username: 'root',
+  origin: (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host,
+  codex_path: '~/.local/bin/codex',
+  host_key: '',
+})
+const setup = ref(defaults())
+const fingerprint = ref('')
+const automatic = computed(() => !p.agents && h.value.transport === 'worker' && managed.value)
+function resetKey() {
+  setup.value.host_key = fingerprint.value = ''
+}
+function inspectKey() {
+  const { address, port } = h.value
+  const config = setup.value
+  perform(async () => {
+    const result = await request('/hosts/ssh-key', { address, port })
+    if (h.value.address !== address || h.value.port !== port || config !== setup.value) return
+    setup.value.host_key = result.host_key
+    fingerprint.value = result.fingerprint
+  })
+}
+function deploy(host: Host) {
+  const target = host.deployment!.target
+  if (
+    !window.confirm('将 ' + host.config.name + ' 的 Worker 部署到 ' + target.slice(0, 10) + '，并重启进程？')
+  )
+    return
+  perform(async () => {
+    await request('/hosts/' + host.id + '/deploy', { target })
+    message.value = host.config.name + ' · 已加入部署队列'
+  })
+}
 const form = computed(() => (p.agents ? a.value : h.value))
 const keywords = ref(''),
   search = ref(''),
@@ -128,6 +170,18 @@ function edit(id?: number, duplicate = false) {
   editing.value = duplicate ? undefined : id
   const old = p.data.hosts.find((x) => x.id === id)
   h.value = old ? { ...old.config } : newHost()
+  const deployment = old?.deployment
+  managed.value = !id || !!deployment
+  sshPassword.value = ''
+  fingerprint.value = deployment?.fingerprint || ''
+  setup.value = deployment
+    ? {
+        username: deployment.username,
+        origin: deployment.origin,
+        codex_path: deployment.codex_path,
+        host_key: deployment.host_key,
+      }
+    : defaults()
   const agent = p.data.agents.find((x) => x.id === id)
   a.value = agent ? { ...agent.config } : newSpec()
   if (duplicate) {
@@ -153,9 +207,16 @@ async function perform(fn: () => Promise<void>) {
     busy.value = false
   }
 }
-function save(config: HostConfig | Spec, id?: number) {
+function save(config: HostConfig | Spec, id?: number, withDeployment = false) {
   perform(async () => {
-    const result = await request('/' + (p.agents ? 'agents' : 'hosts') + (id ? '?key=' + id : ''), config)
+    const body = withDeployment
+      ? {
+          ...config,
+          reference: id ? h.value.reference : undefined,
+          deployment: { ...setup.value, password: sshPassword.value || undefined },
+        }
+      : config
+    const result = await request('/' + (p.agents ? 'agents' : 'hosts') + (id ? '?key=' + id : ''), body)
     dialog.value?.close()
     message.value = '已保存 ' + config.name + (p.agents ? '' : ' · 主机 #' + result.id)
   })
@@ -173,7 +234,11 @@ function submit() {
   }
   form.value.tags = tags(keywords.value)
   h.value.runtime = h.value.transport === 'http' ? 'api' : 'codex'
-  save(form.value, editing.value)
+  if (automatic.value && !setup.value.host_key) {
+    error.value = '请先读取并核对 SSH 主机指纹'
+    return
+  }
+  save(form.value, editing.value, automatic.value)
 }
 function probe(x: Host) {
   perform(async () => {
@@ -321,6 +386,38 @@ const current = (id: number) =>
             >最近执行成功 {{ when(x.last_execution) }} · 最近断线 {{ x.last_disconnect || '无记录' }}</small
           >
         </div>
+        <div v-if="admin && x.deployment" class="resource">
+          <div class="row">
+            <b>{{ deploymentStates[x.deployment.state] }}</b>
+            <span class="badge" v-if="x.deployment.outdated">有更新</span>
+            <button
+              class="push"
+              v-if="!archived && x.config.enabled"
+              :disabled="busy || x.deploying || !!x.used || !!x.held || !x.deployment.target"
+              @click="deploy(x)"
+            >
+              {{
+                x.deployment.outdated
+                  ? '更新 Worker'
+                  : x.deployment.state === 'failed'
+                    ? '重试部署'
+                    : '重新部署'
+              }}
+            </button>
+          </div>
+          <small
+            >Worker {{ x.deployment.current?.slice(0, 10) || '—' }} · 后端
+            {{ x.deployment.target.slice(0, 10) || '版本未知' }}</small
+          >
+          <p v-if="x.deployment.outdated && !x.deploying">
+            版本不一致，请手动更新至后端对应的提交（Worker {{ x.deployment.expected_version }}）。
+          </p>
+          <p v-if="x.online && !data.agents.some((a) => a.host_id === x.id && !a.config.archived)">
+            请在 Agent 管理中为这台主机添加 Agent。
+          </p>
+          <p v-if="x.deployment.error" class="negative">{{ x.deployment.error }}</p>
+          <p v-if="x.used || x.held">运行和待核对调用结束后可部署。</p>
+        </div>
         <p v-if="x.health.warning" class="negative">{{ x.health.warning }}</p>
         <p class="negative" v-if="x.health.error">{{ x.health.error }}</p>
         <p v-if="x.health.unsupported">服务未提供模型目录，实际可用性待调用确认</p>
@@ -394,7 +491,7 @@ const current = (id: number) =>
     </div>
     <button class="link" v-if="more" @click="logs(logId, failedOnly, history.at(-1)?.id)">更早记录</button>
   </dialog>
-  <dialog ref="dialog">
+  <dialog ref="dialog" @close="sshPassword = ''">
     <form class="pad" @submit.prevent="submit">
       <div class="row">
         <h2>{{ editing ? '编辑' : '新增' }}{{ agents ? ' Agent' : '主机' }}</h2>
@@ -464,21 +561,80 @@ const current = (id: number) =>
             v-model.trim="h.pool"
             placeholder="同一账号在多机上使用时填写相同名称"
         /></label>
-        <small>每次生成、评分和改写都占一个名额。默认 Codex 主机还受服务端并发上限约束。</small>
+        <small>每次生成、评分和改写都占一个名额。</small>
         <label
-          >连接方式<select :disabled="env" v-model="h.transport">
+          >连接方式<select :disabled="env || (!!editing && managed)" v-model="h.transport">
             <option value="worker">Worker · WebSocket · Codex</option>
             <option value="ssh">SSH · Codex</option>
             <option value="http">HTTP · Chat Completions</option>
           </select></label
         >
+        <label v-if="h.transport === 'worker' && !editing"
+          >部署方式<select aria-label="部署方式" v-model="managed">
+            <option :value="true">纳管 · 保存后部署</option>
+            <option :value="false">自行部署 · 令牌接入</option>
+          </select></label
+        >
+        <template v-if="automatic">
+          <small
+            >主机自身也需添加。SSH 仅用于部署，任务通过 WebSocket 执行。版本变化后由管理员手动更新。</small
+          >
+          <div class="row">
+            <label
+              >SSH 地址<input
+                v-model.trim="h.address"
+                :disabled="!!editing"
+                required
+                @input="resetKey"
+                placeholder="容器可访问的地址"
+            /></label>
+            <label
+              >SSH 端口<input
+                v-model.number="h.port"
+                type="number"
+                min="1"
+                max="65535"
+                :disabled="!!editing"
+                required
+                @input="resetKey"
+            /></label>
+          </div>
+          <div class="row fingerprint">
+            <button class="link" type="button" :disabled="busy || !h.address" @click="inspectKey">
+              读取主机指纹
+            </button>
+            <small style="overflow-wrap: anywhere">{{
+              fingerprint || '请与设备的 SSH 指纹核对后保存'
+            }}</small>
+          </div>
+          <div class="row">
+            <label
+              >SSH 账号<input :disabled="!!editing" v-model.trim="setup.username" autocomplete="off" required
+            /></label>
+            <label
+              >SSH 密码<input
+                v-model="sshPassword"
+                type="password"
+                autocomplete="new-password"
+                :required="!editing"
+                :placeholder="editing ? '留空保留原密码' : '加密保存到数据库'"
+            /></label>
+          </div>
+          <label
+            >Worker 回连地址<input v-model.trim="setup.origin" required placeholder="wss://lumine.ahri.cool"
+          /></label>
+          <p v-if="error && !setup.host_key" class="error">{{ error }}</p>
+          <small>填写执行机可访问的 WebSocket 服务地址，无需路径。仅回环地址支持 ws。</small>
+          <label>Codex 路径<input v-model.trim="setup.codex_path" required /></label>
+          <small v-if="editing">保存配置后，点击主机卡片上的部署或更新按钮使配置生效。</small>
+        </template>
         <div class="row" v-if="h.transport === 'ssh'">
           <label>地址<input :disabled="env" required v-model="h.address" /></label
           ><label
             >端口<input :disabled="env" type="number" v-model.number="h.port" min="1" max="65535"
           /></label>
         </div>
-        <label
+        <label v-if="!automatic"
           >服务端配置引用<input
             :disabled="env"
             v-model.trim="h.reference"
@@ -486,7 +642,7 @@ const current = (id: number) =>
             placeholder="例如 EAST"
             required
         /></label>
-        <p>
+        <p v-if="!automatic">
           {{
             env
               ? '连接参数由 .env 管理。'
@@ -522,8 +678,10 @@ const current = (id: number) =>
       </div>
       <label>标签<input v-model="keywords" placeholder="用逗号分隔" /></label
       ><label>描述<textarea v-model="form.description" maxlength="500" /></label>
-      <p class="error" v-if="error">{{ error }}</p>
-      <button class="btn primary" :disabled="busy">保存</button>
+      <p class="error" v-if="error && (!automatic || setup.host_key)">{{ error }}</p>
+      <button class="btn primary" :disabled="busy">
+        {{ automatic && !editing ? '保存并部署' : '保存' }}
+      </button>
     </form>
   </dialog>
 </template>

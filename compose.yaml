@@ -31,7 +31,6 @@ services:
       PGUSER: lumine
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       LUMINE_ENV_FILE: /app/.env
-      LUMINE_SSH_HOST_KEY: ${LUMINE_SSH_HOST_KEY:-${LOCAL_SSH_HOST_KEY:-}}
     volumes:
       - ./.env:/app/.env:ro
       - agent:/app/data:ro

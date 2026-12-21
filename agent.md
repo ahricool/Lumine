@@ -21,9 +21,9 @@ Lumine 是支持多主机、多 Agent 的自托管浏览器应用。平台配置
 
 - 首次使用执行 `cp -n .env.example .env` 和 `chmod 600 .env`，用 `openssl rand -hex 32` 生成 `POSTGRES_PASSWORD`。初始化后修改密码需同步更新数据库角色和配置。凭据、用户任务和模型输出不得写进本文件或提交到 Git。
 - `LUMINE_PROVIDER=api` 使用外部 Chat Completions 服务，填写 `LUMINE_API_KEY`。服务需支持 JSON Schema 结构化输出。切换同名模型版本时更新 `LUMINE_MODEL_REVISION`，历史签名不匹配的任务仅可查看。
-- `LUMINE_CODEX_CONCURRENCY` 是默认 SSH Codex 跨实例的实际调用硬上限。`LUMINE_DEFAULT_RUN_CAPACITY` 仅初始化该主机及 Agent 的 Run 容量。所有适配器调用均须先取得主机、账号池和凭据的共享名额。RSI 仅决定期望分支宽度。
-- `LUMINE_PROVIDER=codex` 通过 `host.docker.internal:22` 调用宿主机已登录的 Codex，使用 `.env` 中的 `LLM_CLI_SSH_USERNAME` 和 `LLM_CLI_SSH_PASSWORD`。宿主机需开启 SSH，安装 python3 并确认 `LLM_CLI_CODEX_PATH`。部署脚本读取本机 SSH 主机公钥，直接使用 Compose 或远程主机时需配置 `LUMINE_SSH_HOST_KEY`。两种模型方式不自动切换。
-- Codex 模式使用 SSH 登录用户保存的默认模型。切换默认值后直接新建任务即可，无需重启。首次成功调用会记录 CLI 报告的模型和提供商。后续调用若发现切换，丢弃该次结果并停止任务。恢复原设置后可继续。无法核对旧版模型签名的任务保留为只读。Linux 部署时确认 `LLM_CLI_SSH_HOST` 能从容器访问宿主机，可使用 Docker 网桥网关地址。
+- `LUMINE_PROVIDER=codex` 不自动注册宿主机。控制中心所在主机也要由管理员在「主机」手动添加 Worker，再创建绑定该主机的 Agent。纳管时 SSH 用于读取公钥和部署，任务、心跳与取消经 Worker 的出站 WebSocket 传递。操作步骤见 [平台说明](PLATFORM.md#接入-worker)。
+- 纳管账号和加密密码单独保存在 PostgreSQL。用 `openssl rand -hex 32` 生成独立的 `LUMINE_DEPLOY_KEY`，或沿用固定的 `SECRET_KEY`，所有副本使用相同密钥。密码不得进入主机配置、任务快照、审计、日志或浏览器回包。
+- 主机和 Agent 容量在控制台配置。所有适配器调用均须先取得主机、账号池和凭据的共享名额。RSI 仅决定期望分支宽度。切换 Codex 默认模型后直接新建任务。后续调用发现模型或提供商切换时停止任务，恢复原设置后可继续。
 - 应用只读挂载 `.env`。默认一个控制中心进程，支持多实例，在 http://127.0.0.1:8310 访问。写请求需 `X-Lumine: agent`，任务接口还需登录。关闭浏览器不会停止任务。
 - [GitHub Actions](.github/workflows/docker-image.yml) 在 PR 上构建并验证镜像，仅在 main 推送或手动运行时发布多架构镜像。部署前暂停任务，确认目标提交已发布，在干净的 main 执行 `bash deploy.sh`。脚本快进后拉取完整提交对应的镜像，核验 OCI revision，以固定摘要检查配置、等待数据库就绪、执行迁移，成功后才替换应用。私有镜像需要先登录 GHCR。
 
@@ -123,3 +123,9 @@ Lumine 是支持多主机、多 Agent 的自托管浏览器应用。平台配置
 ## 后续方向
 
 先稳定可观测的通用任务循环，再扩展策略表达能力、可插拔的确定性评估器和隔离工具执行。持续限制调用预算、文件权限与网络边界。
+
+## 2026-12-21 Worker 纳管
+
+- 基线 `8a0b4d3` 拒绝纳管凭据且自动创建默认 SSH 执行机。迁移至 `0006_workers` 后，首次添加由 APScheduler 领取部署任务。更新需管理员确认目标提交。仅比较版本、重启后端或回连都不会触发更新。
+- 两轮复查分别覆盖部署凭据与进程替换，以及跨实例领取、超时、旧令牌和旧版默认资源。保持按提交隔离的运行目录，先安装依赖，再核对进程锁、PID 和路径。只有目标 Worker 首次有效心跳才确认部署。
+- 本地 135 项 pytest、Ruff、前端构建、1366 和 390 像素 Playwright、Docker 构建与独立 Compose 迁移重启检查通过。临时 Git 仓库与回环 SSH 验证了首次部署、版本提示、手动升级和 WebSocket 任务。使用已有 uv、Python 和离线依赖、模拟 CLI。新机器下载安装、真实模型和生产 WSS 网关仍需实机验证。

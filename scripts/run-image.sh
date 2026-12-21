@@ -12,10 +12,6 @@ if [[ ! -f .env ]]; then
   echo "请先复制 .env.example 为 .env 并填写配置。" >&2
   exit 1
 fi
-if [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]]; then
-  LOCAL_SSH_HOST_KEY=$(cat /etc/ssh/ssh_host_ed25519_key.pub)
-  export LOCAL_SSH_HOST_KEY
-fi
 
 compose=(docker compose)
 revision=$(git rev-parse HEAD)
@@ -48,7 +44,7 @@ export LUMINE_IMAGE="$pinned"
 from lumine.model import Agent
 import os
 error = Agent().config_error
-if os.getenv("LUMINE_ALLOW_UNCONFIGURED_DEFAULT", "false").lower() != "true":
+if os.getenv("LUMINE_PROVIDER") != "codex" and os.getenv("LUMINE_ALLOW_UNCONFIGURED_DEFAULT", "false").lower() != "true":
     raise SystemExit(error)
 '
 # Preflight the optional SG route before touching the database.

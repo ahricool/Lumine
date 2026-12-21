@@ -132,6 +132,7 @@ def test_two_hosts_three_agents_ten_tasks_and_disconnect(
             )
             await sign_in(c)
             agents = []
+            hosts = []
             active = [0, 0]
             peak = [0, 0]
             sessions = [set(), set()]
@@ -211,6 +212,7 @@ def test_two_hosts_three_agents_ten_tasks_and_disconnect(
                         },
                     )
                 ).json()["id"]
+                hosts.append(host)
                 info = await c.post(f"/api/hosts/{host}/probe")
                 assert info.json()["version"] == "1.2.3", info.text
                 for n in range(2 - i):
@@ -248,7 +250,7 @@ def test_two_hosts_three_agents_ten_tasks_and_disconnect(
             listeners[0].close()
             for chan in list(sessions[0]):
                 chan.close()
-            assert not (await c.post("/api/hosts/2/probe")).json()["online"]
+            assert not (await c.post(f"/api/hosts/{hosts[0]}/probe")).json()["online"]
             await until(c, bad, ["waiting"])
             await until(c, good, ["completed"])
             slow = await submit(c, agents[2], "SLOW", seconds=1)

@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import bridge, console
 from .auth import Sessions, User, router
 from .model import Agent
+from .provision import Provisioner
 from .resources import Strategy, Tags, scrub
 from .runner import Runner
 from .store import STATES, Store, fetch
@@ -52,7 +53,7 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     @asynccontextmanager
     async def lifespan(app):
         nonlocal runner
-        runner = Runner(Store(dsn), agent or Agent())
+        runner = Runner(Store(dsn), agent or Agent(), control_center=True)
         app.state.store = runner.store
         app.state.runner = runner
         runner.store.open_pool()
@@ -61,9 +62,12 @@ def create_app(dsn: str = "", agent: Agent | None = None):
             asyncio.create_task(runner.inventory.poll()) if agent is None else None
         )
         app.state.sessions = Sessions()
+        provisioner = Provisioner(runner.store)
+        provisioner.start()
         try:
             yield
         finally:
+            await provisioner.close()
             if inventory:
                 inventory.cancel()
                 await asyncio.gather(inventory, return_exceptions=True)
@@ -103,6 +107,10 @@ def create_app(dsn: str = "", agent: Agent | None = None):
         return response
 
     def require_model():
+        if runner.worker_only:
+            raise HTTPException(
+                409, "默认 SSH 执行已停用，请手动添加 Worker 和 Agent 后新建任务"
+            )
         if runner.agent.config_error:
             raise HTTPException(503, runner.agent.config_error)
 
@@ -170,7 +178,9 @@ def create_app(dsn: str = "", agent: Agent | None = None):
             {
                 "model": runner.agent.name,
                 "provider": runner.agent.provider,
-                "config_error": runner.agent.config_error,
+                "config_error": None
+                if runner.worker_only
+                else runner.agent.config_error,
                 "tasks": rows[:limit],
                 "more": len(rows) > limit,
             }
@@ -179,7 +189,8 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     @app.post("/api/tasks", status_code=201)
     def create(config: NewTask, user: User):
         if not config.strategy and (
-            config.agent_id
+            (runner.worker_only)
+            or config.agent_id
             or config.host_id
             or config.runtime
             or config.tags

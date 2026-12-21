@@ -20,15 +20,16 @@ EVALUATION_VERSION = 1
 
 
 class Runner:
-    def __init__(self, store, agent):
+    def __init__(self, store, agent, *, control_center=False):
         self.store = store
         self.agent = agent
+        self.worker_only = control_center and agent.provider == "codex"
         self.jobs = {}
         self.running = set()
         self.queue = Scheduler(self)
         self.inventory = Inventory(store, agent)
         self.background = None
-        seed(store, agent)
+        seed(store, agent, control_center=control_center and isinstance(agent, Agent))
         # Explicitly injected test/embedded adapters implement their own availability.
         if not isinstance(agent, Agent):
             with store.connect() as db:
@@ -53,6 +54,8 @@ class Runner:
         )
 
     def incompatibility(self, task):
+        if self.worker_only and not task.get("strategy"):
+            return "默认 SSH 执行已停用，请用 Worker 新建任务"
         prior = (
             task.get("history")
             or (task.get("world") or {}).get("nodes")

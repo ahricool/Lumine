@@ -40,6 +40,20 @@ export type Host = {
   pool_limit: number
   active: number
   held: number
+  deploying: boolean
+  deployment?: {
+    username: string
+    host_key: string
+    fingerprint: string
+    origin: string
+    codex_path: string
+    state: 'queued' | 'deploying' | 'connecting' | 'ready' | 'failed'
+    current?: string
+    target: string
+    outdated: boolean
+    expected_version: string
+    error?: string
+  }
   link?: { heartbeat: string; version: string; protocol: number }
   last_disconnect?: string
   last_execution?: string

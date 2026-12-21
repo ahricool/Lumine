@@ -1,0 +1,387 @@
+import asyncio
+
+import asyncssh
+import httpx
+
+from lumine.api import create_app
+from lumine.store import Store
+
+
+def test_no_implicit_ssh_host(dsn, monkeypatch):
+    monkeypatch.setenv("LUMINE_PROVIDER", "codex")
+
+    async def check():
+        app = create_app(dsn)
+        async with app.router.lifespan_context(app):
+            with Store(dsn).connect() as db:
+                assert not db.execute("SELECT id FROM hosts").fetchall()
+
+    asyncio.run(check())
+
+
+def test_deploy_from_console(dsn, sign_in, monkeypatch):
+    from lumine import provision
+    from lumine.bridge import Link
+    from lumine.users import hash_password
+
+    # Drive the two schedulers explicitly, without contacting a real SSH server.
+    monkeypatch.setattr(provision.Provisioner, "start", lambda self: None)
+    monkeypatch.setenv("SECRET_KEY", "x" * 64)
+    monkeypatch.setenv("LUMINE_PROVIDER", "codex")
+    monkeypatch.setattr(provision, "REVISION", "a" * 40)
+    password = "  test-only-long-password  "
+    key = asyncssh.generate_private_key("ssh-ed25519")
+
+    async def check():
+        app = create_app(dsn)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+                headers={"X-Lumine": "agent"},
+            ) as c,
+        ):
+            await sign_in(c)
+            cfg = {
+                "name": "primary",
+                "shared": True,
+                "runtime": "codex",
+                "transport": "worker",
+                "address": "127.0.0.1",
+                "deployment": {
+                    "username": "root",
+                    "password": password,
+                    "host_key": key.export_public_key().decode(),
+                    "origin": "ws://localhost:8310",
+                },
+            }
+            settings = cfg["deployment"]
+            for field, value in (
+                ("password", ""),
+                ("host_key", "invalid"),
+                ("origin", "ws://other"),
+                ("origin", "wss://user:secret@other"),
+            ):
+                bad = await c.post(
+                    "/api/hosts", json={**cfg, "deployment": {**settings, field: value}}
+                )
+                assert bad.status_code == 409 and password.strip() not in bad.text
+            r = await c.post("/api/hosts", json=cfg)
+            assert r.is_success, r.text
+            assert password.strip() not in r.text
+            host = r.json()["id"]
+            store = app.state.store
+            endpoint = f"/api/hosts/{host}/deploy"
+            with store.session() as db:
+                row = db.execute("SELECT * FROM worker_deployments").fetchone()
+                assert (
+                    row["username"] == "root"
+                    and password.strip().encode() not in row["password_ciphertext"]
+                )
+                for table in ("hosts", "audit_logs"):
+                    assert password.strip() not in str(
+                        db.execute(f"SELECT * FROM {table}").fetchall()
+                    )
+            assert password.strip() not in (await c.get("/api/overview")).text
+            a, b = await asyncio.gather(
+                *(asyncio.to_thread(provision.claim, store) for _ in range(2))
+            )
+            assert bool(a) != bool(b)
+            first = a or b
+            auth = "Bearer " + first["token"]
+            assert not Link(store, host).attach(auth, 2, "2.0.0", "b" * 40)
+            provision.finish(store, first, None)
+            with store.session() as db:
+                db.execute(
+                    "UPDATE worker_deployments SET updated_at=now()-interval '2 minutes'"
+                )
+            assert not provision.claim(store)
+            h = (await c.get("/api/overview")).json()["hosts"][0]
+            assert h["deployment"]["state"] == "failed"
+            assert (await c.post(endpoint, json={"target": "a" * 40})).is_success
+            assert not Link(store, host).attach(auth, 2, "2.0.0", "a" * 40)
+            monkeypatch.setattr(provision, "REVISION", "b" * 40)
+            assert not provision.claim(store)
+            assert (await c.get("/api/overview")).json()["hosts"][0]["deployment"][
+                "state"
+            ] == "failed"
+            assert (await c.post(endpoint, json={"target": "b" * 40})).is_success
+            second = provision.claim(store)
+            provision.finish(store, first, "late error")
+            link = Link(store, host)
+            assert link.attach("Bearer " + second["token"], 2, "2.0.0", "b" * 40)
+            link.accept({"type": "health", "data": {"version": "test"}})
+            provision.finish(store, second, None)
+            assert (await c.get("/api/overview")).json()["hosts"][0]["deployment"][
+                "state"
+            ] == "ready"
+            with store.session() as db:
+                db.execute(
+                    "INSERT INTO users(username,email,role,password_hash) VALUES('guest','guest@local','user',%s)",
+                    (hash_password("test-only"),),
+                )
+            await c.post("/api/v1/auth/logout")
+            assert (
+                await c.post(
+                    "/api/v1/auth/login",
+                    json={"email": "guest@local", "password": "test-only"},
+                )
+            ).is_success
+            public = await c.get("/api/overview")
+            assert public.json()["hosts"][0]["deployment"] is None
+            assert (
+                "host_key" not in public.text
+                and "password_ciphertext" not in public.text
+            )
+            assert (
+                await c.post(endpoint, json={"target": "b" * 40})
+            ).status_code == 403
+            assert (
+                await c.post("/api/hosts/ssh-key", json={"address": "localhost"})
+            ).status_code == 403
+
+    asyncio.run(check())
+
+
+def test_ssh_to_worker_and_explicit_upgrade(dsn, sign_in, tmp_path, monkeypatch):
+    import os
+    import shutil
+    import signal
+    import subprocess
+    from pathlib import Path
+
+    import uvicorn
+    from lab import port
+    from test_platform import fake_cli, submit, until
+
+    from lumine import provision
+
+    repo = tmp_path / "source"
+    home = tmp_path / "home"
+    home.mkdir()
+    cli = home / "codex"
+    fake_cli(cli)
+    for name in [
+        "src/lumine/worker.py",
+        "src/lumine/probe.py",
+        "src/lumine/codex_host.py",
+        "scripts/worker.sh",
+        "scripts/launch_worker.py",
+    ]:
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(name, repo / name)
+
+    def git(*args):
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=repo,
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "initial")
+    first = git("rev-parse", "HEAD")
+    git("commit", "--allow-empty", "-qm", "upgrade")
+    second = git("rev-parse", "HEAD")
+    monkeypatch.setattr(provision, "REPOSITORY", repo.as_uri())
+    monkeypatch.setattr(provision, "REVISION", first)
+    monkeypatch.setenv("LUMINE_PROVIDER", "codex")
+    monkeypatch.setenv("LUMINE_DEPLOY_KEY", "y" * 64)
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    calls = []
+    password = "  special $' pass  "
+
+    class Device(asyncssh.SSHServer):
+        def password_auth_supported(self):
+            return True
+
+        def validate_password(self, username, value):
+            return username == "root" and value == password
+
+    # Use the installed wheel contents so even fresh CI caches work offline.
+    from importlib.metadata import distribution
+    from zipfile import ZipFile
+
+    dist = distribution("websockets")
+    tag = dist.read_text("WHEEL").split("Tag: ")[1].splitlines()[0]
+    with ZipFile(tmp_path / f"websockets-{dist.version}-{tag}.whl", "w") as wheel:
+        for entry in dist.files:
+            if entry.parts[0].startswith("websockets") and entry.suffix != ".pyc":
+                wheel.write(dist.locate_file(entry), str(entry))
+
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "UV_OFFLINE": "1",
+        "UV_FIND_LINKS": str(tmp_path),
+        "UV_NO_INDEX": "1",
+        "UV_CACHE_DIR": subprocess.check_output(
+            ["uv", "cache", "dir"], text=True
+        ).strip(),
+        "UV_PYTHON_INSTALL_DIR": subprocess.check_output(
+            ["uv", "python", "dir"], text=True
+        ).strip(),
+    }
+
+    async def remote(channel):
+        assert password.strip() not in channel.command
+        calls.append(channel.command)
+        proc = await asyncio.create_subprocess_shell(
+            channel.command, env=env, cwd=home, stdin=asyncio.subprocess.PIPE
+        )
+        await proc.communicate((await channel.stdin.read()).encode())
+        channel.exit(proc.returncode)
+
+    async def check():
+        addr = port()
+        server = uvicorn.Server(
+            uvicorn.Config(
+                create_app(dsn), host="127.0.0.1", port=addr, log_level="warning"
+            )
+        )
+        task = asyncio.create_task(server.serve())
+        try:
+            async with asyncio.timeout(8):
+                while not server.started:
+                    await asyncio.sleep(0.05)
+            async with (
+                await asyncssh.listen(
+                    "127.0.0.1",
+                    0,
+                    server_factory=Device,
+                    server_host_keys=[key],
+                    process_factory=remote,
+                ) as listener,
+                httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{addr}",
+                    headers={"X-Lumine": "agent"},
+                    trust_env=False,
+                ) as c,
+            ):
+                await sign_in(c)
+                address = {"address": "127.0.0.1", "port": listener.get_port()}
+                result = await c.post("/api/hosts/ssh-key", json=address)
+                assert result.json()["fingerprint"] == key.get_fingerprint()
+                settings = {
+                    "username": "root",
+                    "host_key": result.json()["host_key"],
+                    "origin": f"ws://127.0.0.1:{addr}",
+                    "codex_path": str(cli),
+                }
+                cfg = {
+                    "name": "primary",
+                    "runtime": "codex",
+                    "transport": "worker",
+                    **address,
+                    "deployment": {**settings, "password": password},
+                }
+                result = await c.post("/api/hosts", json=cfg)
+                assert result.is_success, result.text
+                host = result.json()["id"]
+                endpoint = f"/api/hosts/{host}/deploy"
+
+                async def status():
+                    r = await c.get("/api/overview")
+                    assert password.strip() not in r.text and "ciphertext" not in r.text
+                    return r.json()["hosts"][0]
+
+                async def ready(rev):
+                    async with asyncio.timeout(25):
+                        while True:
+                            h = await status()
+                            d = h["deployment"]
+                            assert d["state"] != "failed", d["error"]
+                            if (
+                                h["online"]
+                                and d["state"] == "ready"
+                                and d["current"] == rev
+                            ):
+                                return h
+                            await asyncio.sleep(0.15)
+
+                h = await ready(first)
+                assert h["health"]["version"] == "1.2.3" and len(calls) == 1
+                pidfile = next(home.glob("svr/*/.worker.pid"))
+                original = pidfile.read_text()
+                agent = (
+                    await c.post("/api/agents", json={"name": "A", "host_id": host})
+                ).json()["id"]
+                await until(c, await submit(c, agent), ["completed"])
+                active = await submit(c, agent, "SLOW")
+                await until(c, active, ["running"])
+                assert (
+                    await c.post(endpoint, json={"target": first})
+                ).status_code == 409
+                assert (await c.post("/api/tasks/" + active + "/cancel")).is_success
+                await until(c, active, ["cancelled"])
+                monkeypatch.setattr(provision, "REVISION", second)
+                assert (await status())["deployment"]["outdated"]
+                await asyncio.sleep(2.25)
+                assert len(calls) == 1 and pidfile.read_text() == original
+                assert (
+                    await c.post(endpoint, json={"target": first})
+                ).status_code == 409
+                assert (
+                    await c.post(
+                        f"/api/hosts?key={host}",
+                        json={**h["config"], "deployment": settings},
+                    )
+                ).is_success
+                assert (
+                    await c.post(endpoint, json={"target": second})
+                ).status_code == 202
+                assert (
+                    await c.post(endpoint, json={"target": second})
+                ).status_code == 409
+                assert not (await ready(second))["deployment"]["outdated"]
+                assert len(calls) == 2 and pidfile.read_text() != original
+                await until(c, await submit(c, agent), ["completed"])
+                assert len(calls) == 2
+                assert password.strip() not in (await c.get("/api/users")).text
+                assert (
+                    password.strip()
+                    not in (Path(pidfile.parent) / ".worker.log").read_text()
+                )
+        finally:
+            for pid in home.glob("svr/*/.worker.pid"):
+                try:
+                    os.kill(int(pid.read_text()), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            server.should_exit = True
+            await task
+
+    asyncio.run(check())
+
+
+def test_legacy_default_is_archived_without_ssh(dsn, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from lumine.model import Agent
+    from lumine.runner import Runner
+
+    monkeypatch.setenv("LUMINE_PROVIDER", "codex")
+    store = Store(dsn)
+    # A pre-upgrade ENV host with an Agent and a historical task.
+    runner = Runner(store, Agent())
+    task = runner.create({"title": "old"}, uid=1)
+    with TestClient(create_app(dsn, Agent())) as client:
+        assert client.get("/api/health").is_success
+        assert not client.app.state.runner.inventory.reserve()
+        assert not client.app.state.runner.compatible(task)
+        with store.session() as db:
+            for table in ("hosts", "agents"):
+                cfg = db.execute(f"SELECT config FROM {table}").fetchone()["config"]
+                assert cfg["archived"] and not cfg["enabled"]
+        assert store.get(task["id"])["title"] == "old"

@@ -15,7 +15,9 @@ from .runtime import build
 def resources(db):
     hosts = {
         h["id"]: h
-        for h in db.execute("""SELECT *,coalesce(checked_at>now()-CASE WHEN config->>'transport'='worker' THEN interval '20 seconds' ELSE interval '90 seconds' END,false) fresh,
+        for h in db.execute("""SELECT h.*, EXISTS(SELECT FROM worker_deployments d WHERE d.host_id=h.id
+        AND d.state IN ('queued','deploying','connecting')) deploying,
+        coalesce(checked_at>now()-CASE WHEN config->>'transport'='worker' THEN interval '20 seconds' ELSE interval '90 seconds' END,false) fresh,
         (select count(*) from task_runs where worker is not null and host_id=h.id) used
         FROM hosts h order by id""")
     }
@@ -35,6 +37,8 @@ def readiness(host, spec, runtime):
         or not cfg["accepting"]
     ):
         return "主机已停用、维护或停止接单"
+    if host.get("deploying"):
+        return "Worker 正在部署"
     if not spec["enabled"] or spec["archived"]:
         return "Agent 已停用"
     if spec["permission"] != "text" or spec["tools"]:
