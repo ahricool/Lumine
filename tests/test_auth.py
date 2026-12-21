@@ -1,13 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from types import SimpleNamespace
 
+import jwt
 import psycopg
 import pytest
 from alembic import command
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from lumine import users
+from lumine import auth, users
 from lumine.api import create_app
 from lumine.store import Store
 
@@ -53,6 +55,42 @@ def sign_in(client, credentials):
     cookie = login.headers["set-cookie"].lower()
     assert "httponly" in cookie and "secure" in cookie and "samesite=lax" in cookie
     return client.get(AUTH + "/status").json()["user"]
+
+
+def assert_session_lifetime(client, response):
+    claims = jwt.decode(
+        response.cookies["session"], client.app.state.sessions.key, algorithms=["HS256"]
+    )
+    assert claims["exp"] - claims["iat"] == 15 * 86400
+    assert "max-age=1296000" in response.headers["set-cookie"].lower()
+
+
+def test_session_lifetime_on_login_and_password_change(client, admin):
+    sign_in(client, admin)
+    assert_session_lifetime(client, client.post(AUTH + "/login", json=admin))
+    change = {
+        "currentPassword": admin["password"],
+        "newPassword": "updated",
+        "newPasswordConfirm": "updated",
+    }
+    assert_session_lifetime(client, client.post(AUTH + "/change-password", json=change))
+
+
+def test_legacy_session_expires_at_15_days(client, admin, monkeypatch):
+    sign_in(client, admin)
+    key = client.app.state.sessions.key
+    claims = jwt.decode(client.cookies["session"], key, algorithms=["HS256"])
+    issued = claims["iat"]
+    claims["exp"] = issued + 180 * 86400
+    legacy = jwt.encode(claims, key, algorithm="HS256")
+    client.cookies.clear()
+    client.cookies.set("session", legacy)
+    now = issued + 15 * 86400 - 1
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: now))
+    assert client.get(AUTH + "/profile").status_code == 200
+    now += 1
+    assert client.get(AUTH + "/profile").status_code == 401
+    assert not client.get(AUTH + "/status").json()["loggedIn"]
 
 
 def test_anonymous_tasks(client):
