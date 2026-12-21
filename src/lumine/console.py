@@ -10,10 +10,11 @@ from fastapi.responses import StreamingResponse
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
+from . import provision
 from .auth import User, current_user
 from .calls import capacities, configured_identity, effective_limit, pool_limits
 from .inventory import readiness, resources
-from .resources import AgentSpec, Host, Name, Strategy, scrub, visible
+from .resources import AgentSpec, Name, Strategy, scrub, visible
 from .runtime import build
 from .signals import notify
 from .store import STATES
@@ -172,6 +173,15 @@ def configure(request, user, table, body, key):
         if table == "hosts":
             if (body.runtime == "api") != (body.transport == "http"):
                 raise ValueError("Runtime 与连接方式不匹配")
+            if (
+                body.reference == "ENV"
+                and (
+                    body.transport == "ssh"
+                    or request.app.state.runner.agent.provider == "codex"
+                )
+                and (body.enabled or not body.archived)
+            ):
+                raise ValueError("默认 SSH 执行已停用，请手动新增 Worker")
             if body.transport == "ssh" and not body.address:
                 raise ValueError("请填写 SSH 地址")
             if (
@@ -224,6 +234,7 @@ def configure(request, user, table, body, key):
                 key = db.execute(
                     "INSERT INTO hosts(config) VALUES(%s) RETURNING id", (Jsonb(cfg),)
                 ).fetchone()["id"]
+            provision.configure(db, key, body, old)
         else:
             host = db.execute(
                 "SELECT config FROM hosts WHERE id=%s", (body.host_id,)
@@ -260,8 +271,28 @@ def configure(request, user, table, body, key):
 
 
 @router.post("/hosts")
-def host(request: Request, user: Admin, body: Host, key: int | None = None):
+def host(
+    request: Request, user: Admin, body: provision.HostInput, key: int | None = None
+):
     return configure(request, user, "hosts", body, key)
+
+
+@router.post("/hosts/ssh-key")
+async def ssh_key(user: Admin, body: provision.Target):
+    return await provision.inspect_key(body)
+
+
+class DeployRequest(BaseModel):
+    target: str
+
+
+@router.post("/hosts/{key}/deploy", status_code=202)
+def deploy_worker(request: Request, user: Admin, key: int, body: DeployRequest):
+    with request.app.state.store.session() as db:
+        guard_admin(db, user)
+        provision.enqueue(db, key, body.target)
+        audit(db, user, "hosts.deploy", key, {"target": body.target})
+    return {"ok": True}
 
 
 @router.post("/agents")
@@ -347,8 +378,10 @@ def overview(request: Request, user: User):
             for r in db.execute("""SELECT host_id,heartbeat,protocol,version
           FROM worker_links WHERE heartbeat>now()-interval '20 seconds'""")
         }
+        deployments = provision.overview(db) if privileged else {}
         limits = pool_limits(h["config"] for h in hosts.values())
         for h in hosts.values():
+            h["deployment"] = deployments.get(h["id"])
             h["link"] = links.get(h["id"])
             h["call_limit"] = capacities(h["config"])[0]
             h["pool_limit"] = effective_limit(

@@ -16,7 +16,7 @@
 | 账号和凭据 | 相同 API 密钥、同一 SSH 主机公钥与用户名组合共享上限。公钥按解析后的密钥匹配，忽略行尾注释和分隔空白。不同令牌或 Worker 使用同一模型账号时，显式填写同一账号池名及容量。控制中心无法从本地 CLI 登录反推账号 |
 | 单次预算 | Agent 与任务的时限和调用次数取较小值。RSI 策略宽度控制待执行分支数，仍受实际调用名额约束 |
 
-默认 SSH 主机仍受 `LUMINE_CODEX_CONCURRENCY` 硬上限约束，默认为 1。这个值应在所有副本上一致，重启后生效。希望 5 个 Run 排队使用 1 个 Codex 名额时，把系统、用户、主机、Agent 的 Run 上限调到至少 5，实际调用上限保留 1。新建默认 Codex 资源时可设置 `LUMINE_DEFAULT_RUN_CAPACITY=5`，留空则沿用旧配置的初值。已创建资源的 Run 容量通过 Web 管理。
+希望 5 个 Run 排队使用 1 个 Codex 名额时，把系统、用户、主机、Agent 的 Run 上限调到至少 5，实际调用上限保留 1。Worker 容量在控制台设置。
 
 未配置调用上限的额外 Codex 主机按其 Run 容量初始化计算，HTTP 按 Run 容量的 3 倍计算。未配置账号池容量时取主机调用容量。同池或同凭据配置冲突时取未归档成员较小值，包括暂时空闲的主机。减少容量不终止现有调用，超额期间暂停新调用。切换凭据、池、主机身份前先排空并核对未知调用。在途和结果未知分别计数，仍可能执行的未知调用继续占用名额。
 
@@ -36,10 +36,10 @@
 docker compose run --rm --no-deps lumine .venv/bin/python -m lumine.users set_password --email '<管理员邮箱>'
 ```
 
-4. 首次启动从既有 `.env` 创建共享的默认主机和 Agent。Codex 初始容量取 `LUMINE_CODEX_CONCURRENCY`，API 初始容量为 2。启动时同步默认连接类型、地址和端口，后续容量由控制台维护。保留原有的 SSH 和 API 登录配置。只有额外资源、没有可用默认模型的部署可显式设置 `LUMINE_ALLOW_UNCONFIGURED_DEFAULT=true`，允许镜像预检跳过默认模型。未配置的默认主机仍显示不可用，可停用。
-5. 从 `0002_users`、`0003_platform` 或 `0004_reliability` 均按顺序迁至 `0005_delivery`。升级前停止接单并排空已有执行，停掉旧版应用和 Worker 后备份，先在备份副本上演练。禁止新旧写进程混跑。迁移增加账号状态、审计详情、排队和调用索引、分配执行者、Worker 协议以及调用状态。旧使用量和运行快照保留，可能未完成的调用进入核对流程。历史探索树首次保存后进入 rsi_history，不要求离线重写全部任务。
+4. Codex 执行机需要手动添加，包括宿主机自身。升级时旧默认 SSH 资源归档，历史保留。旧的默认 SSH 任务请查看历史并使用已授权的 Worker 新建任务。显式配置的额外 SSH、API 与自行部署的 Worker 可继续使用。配置 API 密钥后仍可创建共享的默认 HTTP 主机与 Agent。只用额外资源的 API 部署可设置 `LUMINE_ALLOW_UNCONFIGURED_DEFAULT=true` 跳过默认模型预检。
+5. 从 `0002_users`、`0003_platform` 或 `0004_reliability` 均按顺序迁至 `0006_workers`。升级前停止接单并排空已有执行，停掉旧版应用和 Worker 后备份，先在备份副本上演练。禁止新旧写进程混跑。迁移增加账号状态、审计详情、排队和调用索引、分配执行者、Worker 协议以及调用状态。旧使用量和运行快照保留，可能未完成的调用进入核对流程。历史探索树首次保存后进入 rsi_history，不要求离线重写全部任务。
 6. 旧 Codex 检查点只有在签名匹配、原模型名与提供商可核验时才补全 actual_model。默认模型标签不构成身份。真实模型、提供商或评估版本不一致时停止复用。保留旧任务并按错误原因恢复原配置，无法核验时新建任务。
-7. 核对健康接口、匿名访问限制、历史任务、Worker 心跳和测试任务。0005 是数据修复，回到 0004 时保留已修复记录。存在调用等数据时禁止继续破坏性降级。需要回滚时停写，保留新库备份，再恢复升级前的数据库与对应旧镜像。原 US、SG、Tailscale、证书、监听地址、端口和防火墙逻辑保持不变。
+7. 核对健康接口、匿名访问限制、历史任务、Worker 心跳和测试任务。0006 有纳管记录时禁止降级删除。0005 是数据修复，回到 0004 时保留已修复记录。存在调用等数据时禁止继续破坏性降级。需要回滚时停写，保留新库备份，再恢复升级前的数据库与对应旧镜像。原 US、SG、Tailscale、证书、监听地址、端口和防火墙逻辑保持不变。
 
 ### 0005 升级后的人工核对
 
@@ -48,6 +48,17 @@ docker compose run --rm --no-deps lumine .venv/bin/python -m lumine.users set_pa
 - Direct 最终结果和调用检查点均已提交时，后到的暂停、取消、超时或租约失效不会触发重发。升级会为符合条件的最后一次执行补齐产物。主动选择再次运行仍会产生新请求。
 
 ## 接入 Worker
+
+### 控制中心纳管
+
+1. 使用包含完整 Git 提交号的后端镜像。Actions 发布镜像已写入 `LUMINE_REVISION`。本地从源码启动时读取 Git HEAD，自建镜像需传 `--build-arg LUMINE_REVISION=$(git rev-parse HEAD)`。提交需已推送至 Lumine 仓库。首次配置时单独生成并备份 `LUMINE_DEPLOY_KEY`，未设置时使用固定的 `SECRET_KEY`，至少 32 字节。密钥保存在服务端环境，丢失或更换时需重新录入密码。
+2. 每台执行机需有可供控制中心连接的 SSH、Git 和 curl，且能访问 GitHub、uv 与包源。预先在执行账号下安装并登录 Codex。控制中心所在的宿主机也需手动添加，SSH 地址填写容器能访问的地址，如 Docker Desktop 的 `host.docker.internal`。远程请用 HTTPS 打开管理页面。
+3. 管理员选择「主机 → 新增主机 → Worker → 纳管」，填写地址、端口、账号（默认 root）和密码。读取指纹并与设备 SSH 公钥核对。回连地址填执行机可达的 `wss://域名[:端口]`，仅回环测试可使用 `ws://127.0.0.1:8310`。系统自动附加 Worker 路径。确认 CLI 路径后选择「保存并部署」。
+4. PostgreSQL 的 `worker_deployments` 保存账号、加密密码、公钥和部署状态。APScheduler 每两秒领取队列中的请求。SSH 校验公钥后，在 `~/svr/Lumine-worker-<引用>` 独立克隆或拉取指定提交，不改控制中心目录。脚本按需安装 uv、Python 3.13 和 websockets，按提交隔离运行文件。仅替换此目录的受管进程。令牌通过标准输入传递，首次有效心跳后才记录成功。详情见该目录的 `.worker.log`。
+5. 等待心跳，确认 CLI 版本，再在「Agent」中绑定该主机并授权。任务和取消均经 WebSocket。主机页可更新密码，留空沿用原值。修改部署参数后手动重新部署。设备或执行账号变更时新增主机。禁用或归档会断开连接，仍需在设备上停止不再使用的进程。机器重启后可从控制台重新部署。
+6. 版本按后端提交和 Worker 版本比较。后端升级只在总览和主机页提示。停止接单、等运行结束并核对未知调用后，管理员点击「更新 Worker」并确认。目标提交已变、部署失败或心跳超时，核对原因后再手动重试。兼容的旧 Worker 仍可继续工作。部署期间不分配新任务。
+
+### 自行部署
 
 每台 Linux 或 macOS 执行机使用自己的 Codex 登录和独立令牌。推荐使用专用低权限系统账号。控制中心的 Web 表单只填配置引用，不填密钥。修改服务端环境后重启所有应用实例。
 
@@ -105,7 +116,7 @@ launchctl print "gui/$(id -u)/cool.ahri.lumine.worker"
 
 ## 其他 Runtime
 
-- SSH 主机在页面填写地址、端口和引用。配置 `LUMINE_RESOURCE_BUILD_USERNAME`、`LUMINE_RESOURCE_BUILD_HOST_KEY` 和 `LUMINE_RESOURCE_BUILD_PRIVATE_KEY` 或 `LUMINE_RESOURCE_BUILD_PASSWORD`。使用经可信渠道核实的完整公钥。私钥用单引号包裹的多行 OpenSSH 格式。可设置 `LUMINE_RESOURCE_BUILD_CODEX_PATH`。原默认 SSH 也支持 `LLM_CLI_SSH_PRIVATE_KEY`。
+- SSH 主机在页面填写地址、端口和引用。配置 `LUMINE_RESOURCE_BUILD_USERNAME`、`LUMINE_RESOURCE_BUILD_HOST_KEY` 和 `LUMINE_RESOURCE_BUILD_PRIVATE_KEY` 或 `LUMINE_RESOURCE_BUILD_PASSWORD`。使用经可信渠道核实的完整公钥。私钥用单引号包裹的多行 OpenSSH 格式。可设置 `LUMINE_RESOURCE_BUILD_CODEX_PATH`。
 - HTTP 主机是外部服务的逻辑资源，引用 `CLOUD` 对应 `LUMINE_RESOURCE_CLOUD_BASE_URL`、`LUMINE_RESOURCE_CLOUD_MODEL`、`LUMINE_RESOURCE_CLOUD_API_KEY`。地址包括服务的 API 根路径，不含查询参数或凭据。探测使用 GET /models。404 或 405 表示无目录，显示待实际调用确认。RSI 需要支持 JSON Schema。只展示返回的 total_tokens 和明确以美元报告的 cost_usd，未返回则显示空值。
 - 一个连接配置关联一个 Runtime，需要其他连接可再建资源。Agent 可设置图标、描述、角色、系统提示、模型及版本、临时目录、调用上限、时限、并发和标签。Codex 模型留空时使用执行账号默认值。指定模型时校验 CLI 返回的名称。模型别名、权重或评估环境变化时更新版本。
 - 仅开放纯文本模式。权限模型保留只读、工作区写入、网络和命令执行等级，当前适配器拒绝启用这些权限和工具。项目与工作空间提供逻辑归属与主机偏好。Codex 每次调用使用独立临时目录，Worker 只允许本机配置的临时根目录。无持久共享文件、外部命令、Git 修改或实时向正在推理的模型插话功能。等待确认表示上次执行结果不确定。
@@ -115,6 +126,7 @@ launchctl print "gui/$(id -u)/cool.ahri.lumine.worker"
 | 模块 | 职责 |
 | --- | --- |
 | resources、inventory、transport | 主机及 Agent 配置、授权过滤、SSH 公钥校验、并行健康检查和系统采集 |
+| provision、scripts/worker.sh、scripts/launch_worker.py | 部署队列、凭据、版本提示和执行机进程替换 |
 | bridge、worker | 认证长连接、短期 PostgreSQL 请求转交、心跳、断线及取消处理 |
 | runtime、model | 模型配置、适配器生命周期、实际模型校验、用量、生成及评估提示 |
 | scheduler、runner、execution | 分配与租约、进程生命周期、调用预算及单次执行 |

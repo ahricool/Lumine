@@ -1079,3 +1079,8 @@ details .resource.link {
   width: 100%;
   text-align: left;
 }
+
+.fingerprint {
+  margin: 12px 0;
+  gap: 6px 12px;
+}

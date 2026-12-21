@@ -138,15 +138,34 @@ def defaults(agent):
     return host.model_dump(), spec.model_dump()
 
 
-def seed(store, agent):
+def seed(store, agent, *, control_center=False):
     from psycopg.types.json import Jsonb
 
-    host, spec = defaults(agent)
     with store.connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(70701)")
         row = db.execute(
             "SELECT id,config FROM hosts WHERE config->>'reference'='ENV'"
         ).fetchone()
+        if control_center and (
+            agent.provider == "codex"
+            or (row and row[1]["transport"] == "ssh" and not getattr(agent, "key", ""))
+        ):
+            # Preserve historical allocations, but never use an implicit SSH executor.
+            if row:
+                db.execute(
+                    """UPDATE hosts SET config=config || '{"enabled":false,"archived":true}'::jsonb,
+                    checked_at=NULL,health='{}' WHERE id=%s""",
+                    (row[0],),
+                )
+                db.execute(
+                    """UPDATE agents SET config=config || '{"enabled":false,"archived":true}'::jsonb
+                    WHERE host_id=%s""",
+                    (row[0],),
+                )
+            return
+        if control_center and not row and not getattr(agent, "key", ""):
+            return
+        host, spec = defaults(agent)
         if row:
             old = row[1].copy()
             for k in ("runtime", "address", "port", "transport"):

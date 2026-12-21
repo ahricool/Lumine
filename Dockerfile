@@ -15,6 +15,8 @@ COPY alembic.ini ./
 COPY migrations/ migrations/
 COPY src/ src/
 COPY --from=ui /build/dist web/dist
+ARG LUMINE_REVISION
+ENV LUMINE_REVISION=$LUMINE_REVISION
 ENV USER=lumine PYTHONPATH=/app/src PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
 EXPOSE 8000
