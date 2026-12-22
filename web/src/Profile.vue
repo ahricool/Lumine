@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import AccountMenu from './AccountMenu.vue'
 import { LogOut, X } from 'lucide-vue-next'
 import { account, auth, type User } from './account'
 
@@ -84,15 +85,7 @@ function logout() {
 </script>
 
 <template>
-  <button
-    class="avatar"
-    aria-label="个人资料"
-    :title="user.username"
-    @click="openProfile"
-  >
-    <img v-if="user.avatarUrl" :src="user.avatarUrl" alt="" />
-    <template v-else>{{ Array.from(user.username)[0]?.toUpperCase() }}</template>
-  </button>
+  <AccountMenu :user="user" @profile="openProfile" />
   <dialog ref="modal" aria-labelledby="profile-title" @close="reset()">
     <div class="inline">
       <h2 id="profile-title">个人资料</h2>
@@ -157,24 +150,6 @@ function logout() {
 </template>
 
 <style scoped>
-.avatar {
-  width: 33px;
-  height: 33px;
-  border-radius: 50%;
-  margin-left: 15px;
-  display: inline-grid;
-  place-items: center;
-  background: var(--brand-soft);
-  color: var(--brand);
-  font-weight: 650;
-  overflow: hidden;
-  flex: none;
-}
-.avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
 dialog {
   width: min(434px, 94%);
   padding: 25px;
@@ -208,7 +183,7 @@ dialog {
 }
 .who p,
 .upload {
-  color: #656b83;
+  color: var(--description);
   margin-top: 6px;
   font-size: 13px;
 }
@@ -219,7 +194,7 @@ dialog {
 }
 .switch {
   gap: 3px;
-  background: #f4f4fa;
+  background: var(--subtle);
   border-radius: 9px;
   padding: 4px;
 }
@@ -231,15 +206,15 @@ dialog {
 }
 .switch .active {
   color: var(--brand);
-  background: white;
+  background: var(--popover);
   box-shadow: 0 1px 4px rgb(var(--brand-rgb) / 7%);
 }
 form p {
   margin-top: 12px;
-  color: #187456;
+  color: var(--success);
 }
 form .failed {
-  color: #b52a47;
+  color: var(--danger);
 }
 .primary {
   margin-top: 16px;
@@ -247,15 +222,7 @@ form .failed {
 .logout {
   width: 100%;
   margin-top: 20px;
-  color: #6b7087;
+  color: var(--description);
   font-size: 13px;
-}
-@media (max-width: 760px) {
-  .avatar {
-    margin-left: 8px;
-  }
-  .large {
-    margin-left: 0;
-  }
 }
 </style>
