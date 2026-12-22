@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
+import { computed, defineAsyncComponent, reactive, ref, onMounted, onUnmounted, watch } from 'vue'
 import {
   Bot,
   Server,
   LayoutDashboard,
+  PanelsTopLeft,
   Settings,
   Layers,
   Plus,
@@ -24,8 +25,21 @@ import Resources from './Resources.vue'
 import Workbench from './Workbench.vue'
 import NewTask from './NewTask.vue'
 import { fmt, kind, when, strategies, type Overview } from './platform'
-const tabs = ['总览', '主机', 'Agent', '任务中心', '设置']
-const page = ref(0),
+import type { Directory, View } from './chat/types'
+const Studio = defineAsyncComponent(() => import('./chat/Studio.vue'))
+const tabs = [
+  { page: 0, title: '总览', icon: LayoutDashboard },
+  { page: 6, title: '工作台', icon: PanelsTopLeft },
+  { page: 1, title: '主机', icon: Server },
+  { page: 2, title: 'Agent', icon: Bot },
+  { page: 3, title: '任务中心', icon: Layers },
+  { page: 4, title: '设置', icon: Settings },
+]
+const initial = /^#sessions(?:\/(\d+))?$/.exec(location.hash)
+const chatId = ref(Number(initial?.[1] || 0))
+const directoryId = ref(0)
+const views = reactive(new Map<number, View>())
+const page = ref(initial ? 6 : 0),
   data = ref<Overview>(),
   error = ref(''),
   note = ref(''),
@@ -45,9 +59,14 @@ const items = ref<
     state: string
     host_id: number
     agent_id: number
+    requested_host_id?: number
+    requested_agent_id?: number
+    actual_host_id?: number
+    actual_agent_id?: number
+    session_id?: number
   }[]
 >([])
-const filters = ref({ state: '', q: '', host: '', agent: '', since: '', until: '', order: 'desc' })
+const filters = ref({ kind: '', state: '', q: '', host: '', agent: '', since: '', until: '', order: 'desc' })
 const offset = ref(0),
   more = ref(false)
 const space = ref({ project: '', name: '' })
@@ -87,6 +106,14 @@ let stream: EventSource | undefined,
   update: number,
   ticket = 0,
   seq = 0
+function target(host?: number, agent?: number) {
+  return [
+    host && (data.value?.hosts.find((h) => h.id === host)?.config.name || '主机 #' + host),
+    agent && (data.value?.agents.find((a) => a.id === agent)?.config.name || 'Agent #' + agent),
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
 function paginate(delta: number) {
   offset.value += delta
   list()
@@ -94,7 +121,13 @@ function paginate(delta: number) {
 async function list() {
   const n = ++ticket
   const query = new URLSearchParams({ offset: String(offset.value) })
-  for (const [key, v] of Object.entries(filters.value))
+  const { kind, ...fields } = filters.value
+  if (kind) {
+    const [mode, linked] = kind.split('/')
+    query.set('mode', mode)
+    query.set('linked', linked)
+  }
+  for (const [key, v] of Object.entries(fields))
     if (v) query.set(key, ['since', 'until'].includes(key) ? new Date(v).toISOString() : v)
   try {
     const result = await request('/tasks?' + query)
@@ -106,10 +139,25 @@ async function list() {
     error.value = (e as Error).message
   }
 }
+function selectChat(session: number, directory = directoryId.value) {
+  chatId.value = session
+  directoryId.value = directory
+  if (page.value === 6) history.replaceState(null, '', '#sessions' + (session ? '/' + session : ''))
+}
+function enterChat(id: number) {
+  selectChat(id, 0)
+  go(6)
+}
+function enterDirectory(d: Directory) {
+  selectChat(0, d.id)
+  go(6)
+}
 function go(n: number) {
+  if (page.value === 6 && n !== 6) history.replaceState(null, '', location.pathname + location.search)
   page.value = n
   id.value = ''
   note.value = error.value = ''
+  if (n === 6) selectChat(chatId.value)
   if (n === 3) list()
   if (n === 4 && data.value) prefs.value = { ...data.value.settings }
   window.scrollTo(0, 0)
@@ -124,6 +172,7 @@ function open(key: string) {
 }
 function filter(key: number, agent: boolean, state: string) {
   filters.value = {
+    kind: '',
     state,
     q: '',
     host: agent ? '' : String(key),
@@ -240,11 +289,12 @@ onUnmounted(() => {
       <button class="brand" @click="go(0)"><img :src="logo" alt="" />Lumine</button>
       <nav>
         <button
-          v-for="(icon, i) in [LayoutDashboard, Server, Bot, Layers, Settings]"
+          v-for="{ icon, title, page: i } in tabs"
+          :key="i"
           :class="{ active: page === i }"
           @click="go(i)"
         >
-          <component :is="icon" :size="16" />{{ tabs[i] }}
+          <component :is="icon" :size="16" />{{ title }}
         </button>
       </nav>
       <div class="status push"><i :class="{ online }" />{{ online ? '实时在线' : '连接中' }}</div>
@@ -252,7 +302,7 @@ onUnmounted(() => {
       ><Profile v-if="account" :user="account" />
     </div>
   </header>
-  <main class="wrap">
+  <main class="wrap" :class="{ studio: page === 6 }">
     <div class="error" v-if="error">{{ error }}<button @click="refresh">重试</button></div>
     <p class="notice panel" v-if="data && !online">实时连接中断，正在重新连接…</p>
     <p class="notice panel" v-if="note">{{ note }}</p>
@@ -379,7 +429,19 @@ onUnmounted(() => {
           </article>
         </div>
       </template>
+      <Studio
+        v-else-if="page === 6"
+        :data="data"
+        :chat-id="chatId"
+        :directory-id="directoryId"
+        :views="views"
+        @select="selectChat"
+        @open="open"
+        @hosts="go(1)"
+        @agents="go(2)"
+      />
       <Resources
+        @directory="enterDirectory"
         v-else-if="page === 1 || page === 2"
         :key="page"
         :agents="page === 2"
@@ -396,6 +458,7 @@ onUnmounted(() => {
           :signal="signal"
           :id="id"
           @back="go(3)"
+          @chat="enterChat"
           @refresh="refresh"
         />
         <template v-else>
@@ -405,6 +468,13 @@ onUnmounted(() => {
           </div>
           <div class="row filters">
             <input placeholder="搜索任务名称" v-model="filters.q" />
+            <select v-model="filters.kind" aria-label="任务类型">
+              <option value="">全部类型</option>
+              <option value="direct/false">直接执行</option>
+              <option value="direct/true">会话对话</option>
+              <option value="rsi/false">独立 RSI</option>
+              <option value="rsi/true">会话 RSI</option>
+            </select>
             <select v-model="filters.state" aria-label="任务状态">
               <option value="">全部状态</option>
               <option v-for="(label, k) in data.states" :value="k">{{ label }}</option>
@@ -441,10 +511,23 @@ onUnmounted(() => {
                 ><strong>{{ t.title }}</strong
                 ><small>{{ t.reason }}</small></span
               >
-              <span>{{ t.mode === 'direct' ? '直接执行' : 'RSI' }}</span>
-              <span
-                >{{ data.hosts.find((h) => h.id === t.host_id)?.config.name || '—' }} ·
-                {{ data.agents.find((a) => a.id === t.agent_id)?.config.name || '—' }}</span
+              <span>{{
+                t.mode === 'direct'
+                  ? t.session_id
+                    ? '对话'
+                    : '直接执行'
+                  : t.session_id
+                    ? '会话 RSI'
+                    : '独立 RSI'
+              }}</span>
+              <span>
+                <small v-if="t.requested_host_id || t.requested_agent_id"
+                  >指定 {{ target(t.requested_host_id, t.requested_agent_id) }}</small
+                >
+                <small v-if="t.actual_host_id || t.actual_agent_id"
+                  >已分配 {{ target(t.actual_host_id, t.actual_agent_id) }}</small
+                >
+                <small v-else>尚未分配</small></span
               >
               <small>{{ when(t.created_at) }}</small><ChevronRight :size="16" />
             </button>

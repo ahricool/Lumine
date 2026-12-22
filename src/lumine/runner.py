@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from uuid import uuid4
 
 import psycopg
@@ -90,7 +91,7 @@ class Runner:
             self.signature(legacy=True),
         )
 
-    def create(self, params, *, uid):
+    def create(self, params, *, uid, connection=None):
         task = dict(
             scrub(params),
             owner_id=uid,
@@ -112,7 +113,11 @@ class Runner:
             if hasattr(self.agent, "ssh"):
                 ssh = self.agent.ssh
                 task["pin"] = [digest([ssh.host, ssh.port]), digest(ssh.host_key)]
-        with self.store.session() as db:
+        with (
+            self.store.session()
+            if connection is None
+            else nullcontext(connection) as db
+        ):
             user = db.execute(
                 "SELECT id,role,enabled FROM users WHERE id=%s", (uid,)
             ).fetchone()

@@ -1,0 +1,87 @@
+export type DirectoryInput = {
+  host_id: number
+  path: string
+  alias: string
+  agent_ids: number[]
+  users: number[]
+  shared: boolean
+  writable: boolean
+  archived: boolean
+}
+export interface Directory extends DirectoryInput {
+  id: number
+  online: boolean
+  reason: string
+  running: number
+}
+export interface Chat {
+  id: number
+  host_id: number
+  directory_id: number
+  agent_id: number
+  title: string
+  pinned: boolean
+  archived: boolean
+  writable: boolean
+  updated_at: string
+  state: string
+  reason: string
+  path: string
+  host_name: string
+  agent_name: string
+}
+export interface ChatMessage {
+  id: number
+  session_id: number
+  abandoned?: boolean
+  role: 'assistant' | 'user' | 'rsi'
+  content: string
+  created_at: string
+  task_id: string
+  state: string
+  reason: string
+  run_id: number | null
+  epoch: number | null
+  seq: number
+  events: { run_id: number; epoch: number; kind: 'file' | 'tool'; text: string }[]
+  rsi?: {
+    goal: string
+    rounds: number
+    completed: number
+    budget: number
+    calls: number
+    best: number | null
+  }
+}
+export interface HistoryPage {
+  session: Chat
+  messages: ChatMessage[]
+  more: boolean
+  cursor: number
+}
+
+// Only non-sensitive display preferences are persisted in browser storage.
+// The parent App owns these views so logging out also clears all drafts.
+export type View = {
+  draft: string
+  pending?: { client_id: string; content: string }
+  scroll?: { id: number; offset: number }
+}
+export const active = (state: string) =>
+  ['queued', 'assigned', 'starting', 'running', 'pausing', 'cancelling'].includes(state)
+export const uncertain = (state: string) => ['waiting', 'interrupted'].includes(state)
+export const retryable = (state: string) => ['failed', 'cancelled', 'timeout'].includes(state)
+export function label(state: string, states: Record<string, string>) {
+  if (state === 'queued') return '待处理'
+  if (state === 'waiting') return '等待核对'
+  return states[state] || '新会话'
+}
+export function clientId() {
+  // randomUUID requires a secure context. getRandomValues also supports LAN HTTP.
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, '$1-$2-$3-$4-$5')
+}

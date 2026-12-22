@@ -15,7 +15,7 @@ fi
 # Keep a live Worker's helpers intact until the new environment is ready.
 release=".worker-releases/$1"
 mkdir -p "$release" || exit 24
-cp src/lumine/worker.py src/lumine/probe.py src/lumine/codex_host.py "$release/" || exit 24
+cp src/lumine/worker.py src/lumine/probe.py src/lumine/codex_host.py src/lumine/project_tools.py src/lumine/project_codex.py "$release/" || exit 24
 # uv installs Python automatically if the requested interpreter is absent.
 uv venv --allow-existing --python 3.13 "$release/venv" </dev/null &&
     uv pip install --python "$release/venv/bin/python" 'websockets==16.1.1' </dev/null || exit 24

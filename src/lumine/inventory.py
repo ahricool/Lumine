@@ -28,7 +28,7 @@ def resources(db):
     return hosts, agents
 
 
-def readiness(host, spec, runtime):
+def readiness(host, spec, runtime, *, project=False):
     cfg = host["config"]
     if (
         not cfg["enabled"]
@@ -50,8 +50,12 @@ def readiness(host, spec, runtime):
         return health.get("error") or "等待主机健康检查"
     if cfg["runtime"] == "codex" and not health.get("version"):
         return "Codex 不可用"
-    if spec["directory"] and spec["directory"] not in health.get("directories", []):
-        return "工作目录不可用"
+    if (
+        not project
+        and spec["directory"]
+        and spec["directory"] not in health.get("directories", [])
+    ):
+        return "文本任务临时目录不可用"
     if "models" in health and runtime.client.name not in health["models"]:
         return "模型不在服务目录中"
     return ""

@@ -86,7 +86,7 @@ def stop(p):
 
 
 @contextmanager
-def lab(dsn, webport, replicas=1, real_cli=None, *, password=None, tls=False):
+def lab(dsn, webport, replicas=1, real_cli=None, *, password=None, tls=False, project_roots=None):
     http = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     http.lock = threading.Lock()
     http.active = {}
@@ -242,6 +242,8 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None, tls=False):
                 for k, v in os.environ.items()
                 if not k.startswith(("LUMINE_", "PG"))
             }
+            if project_roots:
+                wenv["LUMINE_PROJECT_ROOTS"] = project_roots
             if tls:
                 wenv["SSL_CERT_FILE"] = cert
             wenv.update(

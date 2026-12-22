@@ -6,12 +6,14 @@ import asyncio
 import os
 import re
 import secrets
+from collections import defaultdict
 from contextlib import suppress
 from uuid import uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from psycopg.types.json import Jsonb
 
+from . import chat_stream, projects
 from .provision import in_use, token_hash
 from .resources import scrub
 from .runtime import receipt
@@ -57,6 +59,16 @@ class WorkerChannel:
 
     def send(self, payload):
         with self.store.session() as db:
+            req = self.lease.get("requirements") or {}
+            if req.get("session_id"):
+                try:
+                    # Agent.directory is only a scratch root for standalone text calls.
+                    payload["directory"] = None
+                    payload["project"] = projects.verify(
+                        db, self.lease["owner_id"], req
+                    )
+                except PermissionError:
+                    raise ValueError("目录或 Agent 授权已撤销") from None
             row = db.execute(
                 """INSERT INTO worker_requests(session,run_id,epoch,payload,call_id)
                 SELECT w.session,r.id,r.epoch,%s,%s FROM worker_links w JOIN task_runs r ON r.host_id=w.host_id
@@ -121,7 +133,10 @@ class WorkerChannel:
                         if result.get("unknown"):
                             raise DeliveryUnknown("Worker 结果未知")
                         if result.get("error"):
-                            raise ValueError("Worker 执行失败，请检查本地 CLI")
+                            raise ValueError(
+                                result.get("reason")
+                                or "Worker 执行失败，请检查本地 CLI"
+                            )
                         return result["output"]
         except asyncio.CancelledError:
             # Keep the request until the authenticated worker confirms process exit.
@@ -148,6 +163,8 @@ class Link:
         self.host = host
         self.session = uuid4().hex
         self.pending = None
+        self.streams = defaultdict(chat_stream.StreamFilter)
+        self.projects = False
 
     def attach(self, auth, protocol, version, revision=""):
         if str(protocol) != "2" or not re.fullmatch(
@@ -198,6 +215,7 @@ class Link:
                 ):
                     return False
                 revision = None
+            self.projects = int(version.split(".")[1]) >= 1
             db.execute("DELETE FROM worker_links WHERE host_id=%s", (self.host,))
             db.execute(
                 "INSERT INTO worker_links(host_id,session,heartbeat,protocol,version,revision) VALUES(%s,%s,now(),2,%s,%s)",
@@ -241,12 +259,15 @@ class Link:
                         "gpu",
                         "version",
                         "directories",
+                        "projects",
                         "latency",
                         "active",
                         "warning",
                     )
                     if k in data
                 }
+                if not self.projects:
+                    health.pop("projects", None)
                 health.update(online=True)
                 if not health.get("version"):
                     health["error"] = "未检测到 Codex CLI"
@@ -268,7 +289,38 @@ class Link:
                         (self.host, self.pending),
                     )
                     self.pending = None
-            elif msg["type"] in ("started", "result", "cancelled", "unknown", "failed"):
+            elif msg["type"] == "validated":
+                key = msg.get("id")
+                if type(key) is not int or not 0 < key < 2**63:
+                    return
+                path = msg.get("path", "")
+                identity = msg.get("identity", "")
+                error = msg.get("error") or ""
+                if not all(isinstance(v, str) for v in (path, identity, error)):
+                    return
+                if not error and (
+                    not identity or len(identity) > 200 or not path or len(path) > 1024
+                ):
+                    error = "Worker 未返回有效目录身份，请升级后重试"
+                result = {
+                    "path": path[:1024],
+                    "identity": identity[:200],
+                    "error": scrub(error[:300]),
+                }
+                if db.execute(
+                    """UPDATE directory_checks SET result=%s WHERE id=%s AND session=%s
+                    AND sent AND result IS NULL""",
+                    (Jsonb(result), key, self.session),
+                ).rowcount:
+                    notify(db, f"check:{key}")
+            elif msg["type"] in (
+                "delta",
+                "started",
+                "result",
+                "cancelled",
+                "unknown",
+                "failed",
+            ):
                 if not all(
                     type(msg.get(k)) is int and 0 < msg[k] < 2**63
                     for k in ("id", "run_id", "epoch", "call_id")
@@ -290,7 +342,12 @@ class Link:
                     FOR UPDATE OF q""",
                     params,
                 ).fetchone()
+                if not q or msg["type"] not in ("started", "delta"):
+                    self.streams.pop(msg["id"], None)
                 if not q:
+                    return
+                if msg["type"] == "delta":
+                    chat_stream.delta(db, q, msg, self.streams)
                     return
                 if msg["type"] == "started":
                     db.execute(
@@ -312,6 +369,8 @@ class Link:
                     result = {"cancelled": True}
                 elif msg["type"] == "failed":
                     result = {"error": True}
+                    if isinstance(msg.get("error"), str):
+                        result["reason"] = scrub(msg["error"][:300])
                 else:
                     result = {"unknown": True}
                 notify(db, f"response:{q['id']}")
@@ -333,18 +392,47 @@ class Link:
                 (self.session,),
             ).rowcount
             rows = db.execute(
-                """SELECT q.id,q.sent,q.payload,q.call_id,q.run_id,q.epoch FROM worker_requests q JOIN task_runs r ON r.id=q.run_id
+                """SELECT q.id,q.sent,q.payload,q.call_id,q.run_id,q.epoch,r.owner_id,r.requirements FROM worker_requests q JOIN task_runs r ON r.id=q.run_id
                 WHERE q.session=%s AND NOT q.cancelling AND q.response IS NULL AND q.epoch=r.epoch AND r.expires>clock_timestamp()
                 AND r.deadline>clock_timestamp() AND r.state='running' FOR UPDATE OF q""",
                 (self.session,),
             ).fetchall()
+            for row in rows:
+                req = row["requirements"]
+                if row["sent"] or not req.get("session_id"):
+                    continue
+                try:
+                    if row["payload"].get("project") != projects.verify(
+                        db, row["owner_id"], req
+                    ):
+                        raise PermissionError
+                except (PermissionError, ValueError):
+                    row["sent"] = True
+                    db.execute(
+                        """UPDATE worker_requests SET response=%s,payload=NULL WHERE id=%s""",
+                        (
+                            Jsonb(
+                                {
+                                    "error": True,
+                                    "reason": "目录、Agent 或 Worker 授权不可用，请重新校验",
+                                }
+                            ),
+                            row["id"],
+                        ),
+                    )
+                    notify(db, f"response:{row['id']}")
             ids = [r["id"] for r in rows if not r["sent"]]
             if ids:
                 db.execute(
                     "UPDATE worker_requests SET sent=true,payload=NULL WHERE id=ANY(%s)",
                     (ids,),
                 )
-            return rows, refresh
+            checks = db.execute(
+                """UPDATE directory_checks SET sent=true WHERE session=%s AND NOT sent
+                AND created_at>now()-interval '10 seconds' RETURNING id,path,writable AS write""",
+                (self.session,),
+            ).fetchall()
+            return rows, refresh, checks
 
 
 @router.websocket("/api/worker/{host}")
@@ -371,7 +459,9 @@ async def worker(socket: WebSocket, host: int):
             if rows is None:
                 await socket.close()
                 return
-            rows, refresh = rows
+            rows, refresh, checks = rows
+            for check in checks:
+                await socket.send_json({"type": "validate", **check})
             if refresh:
                 await socket.send_json({"type": "probe"})
             current = {

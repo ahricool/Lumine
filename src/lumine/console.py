@@ -220,6 +220,13 @@ def configure(request, user, table, body, key):
                     ).fetchone()
                 ):
                     raise ValueError("请先停止接单并等待运行结束")
+                if (
+                    changed
+                    and db.execute(
+                        "SELECT 1 FROM work_directories WHERE host_id=%s", (key,)
+                    ).fetchone()
+                ):
+                    raise ValueError("本机已登记项目，请为其他执行机新建主机")
                 if changed or body.archived or not body.enabled:
                     db.execute("DELETE FROM worker_links WHERE host_id=%s", (key,))
                     db.execute(
@@ -241,8 +248,17 @@ def configure(request, user, table, body, key):
             ).fetchone()
             if not host or host["config"]["archived"]:
                 raise ValueError("主机不存在或已归档")
+            if (
+                old
+                and old["host_id"] != body.host_id
+                and db.execute(
+                    "SELECT 1 FROM directory_agents WHERE agent_id=%s UNION ALL SELECT 1 FROM chat_sessions WHERE agent_id=%s",
+                    (key, key),
+                ).fetchone()
+            ):
+                raise ValueError("已绑定目录或会话的 Agent 不能迁移，请新建 Agent")
             if body.permission != "text" or body.tools:
-                raise ValueError("当前只支持纯文本，禁止工具调用")
+                raise ValueError("请在工作目录中单独授权项目工具，普通任务仅支持文本")
             if body.directory and (
                 host["config"]["runtime"] == "api" or ".." in body.directory.split("/")
             ):
