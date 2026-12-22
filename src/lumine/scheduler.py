@@ -2,12 +2,13 @@
 
 import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
+from . import projects
 from .calls import confirm, reconcile
 from .inventory import readiness, resources
 from .resources import scrub, visible
@@ -60,6 +61,8 @@ def finish_saved_direct(db, row):
 def authorize(db, user, task):
     if not user or not user["enabled"]:
         raise PermissionError
+    if task.get("session_id"):
+        projects.verify(db, user["id"], task)
     # Legacy create/run implicitly selects the default Agent. Enforce both grants.
     if not task.get("strategy") and not task.get("agent_id"):
         key = db.execute("SELECT default_agent FROM scheduler_settings").fetchone()[
@@ -100,8 +103,22 @@ class Scheduler:
         self.more = False
         self.retention = max(0, int(os.getenv("LUMINE_EVENT_RETENTION_DAYS") or 0))
 
-    def enqueue(self, key, uid, rounds, action="run", expected=None, call_ids=None):
-        with self.store.session() as db:
+    def enqueue(
+        self,
+        key,
+        uid,
+        rounds,
+        action="run",
+        expected=None,
+        call_ids=None,
+        *,
+        connection=None,
+    ):
+        with (
+            self.store.session()
+            if connection is None
+            else nullcontext(connection) as db
+        ):
             db.execute(
                 "SELECT id FROM task_runs WHERE task_id=%s AND owner_id=%s ORDER BY id DESC LIMIT 1 FOR UPDATE",
                 (key, uid),
@@ -119,7 +136,31 @@ class Scheduler:
                     "UPDATE task_runs SET state='cancelled',reason='已人工核对并放弃任务' WHERE id=%s",
                     (expected,),
                 )
+                if task.get("session_id"):
+                    original = db.execute(
+                        "SELECT * FROM task_runs WHERE id=%s", (expected,)
+                    ).fetchone()
+                    event(db, original, "cancelled", "已人工核对并放弃任务")
                 return fetch(db, key, uid)
+            if sid := task.get("session_id"):
+                db.execute(
+                    "SELECT id FROM chat_sessions WHERE id=%s FOR NO KEY UPDATE", (sid,)
+                )
+                if state == "completed":
+                    raise ValueError("本轮已完成，请在原会话中追问或新建探索")
+                if (
+                    task["mode"] == "direct"
+                    and db.execute(
+                        """SELECT FROM chat_messages
+                    WHERE session_id=%s AND role='assistant' AND id>(
+                      SELECT id FROM chat_messages WHERE task_id=%s AND role='assistant')""",
+                        (sid, key),
+                    ).fetchone()
+                    is not None
+                ):
+                    raise ValueError("已有后续对话，请重新提问")
+                if task["mode"] == "rsi":
+                    rounds = task.get("remaining") or task["session_rounds"]
             allowed = {
                 "run": (
                     "pending",
@@ -171,6 +212,18 @@ class Scheduler:
                     "mode",
                 )
             }
+            if task.get("session_id"):
+                req.update(
+                    {
+                        k: task[k]
+                        for k in (
+                            "session_id",
+                            "directory_id",
+                            "directory_identity",
+                            "project_write",
+                        )
+                    }
+                )
             if not task.get("strategy"):
                 req["agent_id"] = db.execute(
                     "SELECT default_agent FROM scheduler_settings"
@@ -279,6 +332,13 @@ class Scheduler:
 
     def choose(self, db, row, hosts, agents, settings):
         req = row["requirements"]
+        if req.get("session_id"):
+            try:
+                projects.verify(db, row["owner_id"], req, admission=True)
+            except PermissionError:
+                return None, "项目目录或 Agent 授权已撤销，请联系管理员"
+            except ValueError as exc:
+                return None, str(exc)
         options = []
         reasons = []
         preferred = None
@@ -316,7 +376,7 @@ class Scheduler:
             if req["model_filter"] and req["model_filter"] != runtime.client.name:
                 reasons.append("模型不匹配")
                 continue
-            reason = readiness(h, spec, runtime)
+            reason = readiness(h, spec, runtime, project=bool(req.get("session_id")))
             if reason:
                 reasons.append(reason)
                 continue

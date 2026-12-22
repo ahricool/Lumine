@@ -174,6 +174,17 @@ def fingerprint(client, spec, task, version, legacy=False):
                 )
             }
         )
+    if task.get("session_id"):
+        values.extend(
+            task.get(k)
+            for k in (
+                "session_id",
+                "directory_id",
+                "directory_identity",
+                "project_write",
+                "context",
+            )
+        )
     return digest(values)
 
 

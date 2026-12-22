@@ -229,3 +229,7 @@ def event(db, run, kind, message):
             scrub(message)[:2000],
         ),
     )
+    if kind in (*STATES, "queue"):
+        from .chat_stream import sync_run
+
+        sync_run(db, run, kind)

@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import bridge, console
+from . import bridge, console, projects, sessions
 from .auth import Sessions, User, router
 from .model import Agent
 from .provision import Provisioner
@@ -81,6 +81,8 @@ def create_app(dsn: str = "", agent: Agent | None = None):
 
     app.include_router(console.router)
     app.include_router(bridge.router)
+    app.include_router(projects.router)
+    app.include_router(sessions.router)
 
     @app.exception_handler(KeyError)
     async def missing(request, exc):
@@ -135,6 +137,8 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     def tasks(
         user: User,
         state: str = "",
+        mode: Literal["direct", "rsi"] | None = None,
+        linked: bool | None = None,
         host: int | None = None,
         agent: int | None = None,
         since: datetime | None = None,
@@ -149,6 +153,7 @@ def create_app(dsn: str = "", agent: Agent | None = None):
         for value, clause in (
             (host, "coalesce(r.host_id,(t.body->>'host_id')::int)=%s"),
             (agent, "coalesce(r.agent_id,(t.body->>'agent_id')::int)=%s"),
+            (mode, "coalesce(t.body->>'mode','rsi')=%s"),
             (since, "t.created_at>=%s"),
             (until, "t.created_at<%s"),
             (q, "t.body->>'title' ilike %s"),
@@ -158,6 +163,9 @@ def create_app(dsn: str = "", agent: Agent | None = None):
                 params.append(
                     "%" + value + "%" if clause.endswith("ilike %s") else value
                 )
+        if linked is not None:
+            conditions.append("(t.body->>'session_id' IS NOT NULL)=%s")
+            params.append(linked)
         if state:
             conditions.append(
                 "(r.state=%s OR (r.state IS NULL AND t.body->>'status'=%s))"
@@ -167,7 +175,12 @@ def create_app(dsn: str = "", agent: Agent | None = None):
         with runner.store.session() as db:
             rows = db.execute(
                 f"""SELECT t.id,t.created_at,t.body->>'title' title,t.body->>'status' status,
-                coalesce(t.body->>'mode','rsi') mode,r.state,r.host_id,r.agent_id,r.reason,r.id run_id
+                coalesce(t.body->>'mode','rsi') mode,r.state,r.reason,r.id run_id,
+                (t.body->>'session_id')::int session_id,
+                (t.body->>'host_id')::int requested_host_id,(t.body->>'agent_id')::int requested_agent_id,
+                r.host_id actual_host_id,r.agent_id actual_agent_id,
+                coalesce(r.host_id,(t.body->>'host_id')::int) host_id,
+                coalesce(r.agent_id,(t.body->>'agent_id')::int) agent_id
                 FROM tasks t LEFT JOIN LATERAL(SELECT * FROM task_runs WHERE task_id=t.id ORDER BY id DESC LIMIT 1) r ON true
                 WHERE {" AND ".join(conditions)} ORDER BY t.seq {order} LIMIT %s OFFSET %s""",
                 [*params, limit + 1, max(0, offset)],
@@ -206,6 +219,17 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     def state(key: str, user: User, known_rounds: int | None = None):
         with runner.store.session() as db:
             task = fetch(db, key, user["uid"], known_rounds=known_rounds)
+            assigned = (
+                db.execute(
+                    "SELECT host_id,agent_id FROM task_runs WHERE id=%s",
+                    (task["run_id"],),
+                ).fetchone()
+                if task.get("run_id")
+                else {}
+            )
+            for field in ("host_id", "agent_id"):
+                task["requested_" + field] = task.get(field)
+                task["actual_" + field] = assigned.get(field)
         reason = runner.incompatibility(task)
         if known_rounds == len(task.get("history", [])):
             task.pop("history", None)
