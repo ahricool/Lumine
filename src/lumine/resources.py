@@ -65,17 +65,21 @@ def visible(config, user):
     return user["role"] == "admin" or config["shared"] or user["id"] in config["users"]
 
 
+def private_values():
+    return tuple(
+        v
+        for k, v in os.environ.items()
+        if k.startswith(
+            ("LUMINE_", "LLM_CLI_", "PGPASSWORD", "SECRET_KEY", "POSTGRES_")
+        )
+        and k.endswith(("PASSWORD", "_KEY", "_TOKEN", "_SECRET"))
+        and len(v) >= 4
+    )
+
+
 def scrub(value, secrets=None):
     if secrets is None:
-        secrets = tuple(
-            v
-            for k, v in os.environ.items()
-            if k.startswith(
-                ("LUMINE_", "LLM_CLI_", "PGPASSWORD", "SECRET_KEY", "POSTGRES_")
-            )
-            and k.endswith(("PASSWORD", "_KEY", "_TOKEN", "_SECRET"))
-            and len(v) >= 4
-        )
+        secrets = private_values()
     if isinstance(value, dict):
         return {k: scrub(v, secrets) for k, v in value.items()}
     if isinstance(value, list):

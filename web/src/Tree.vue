@@ -44,7 +44,7 @@ const highlight = (n: Attempt) => best.value && n.branch === best.value.branch &
         fill="none"
         vector-effect="non-scaling-stroke"
         stroke-width="1.8"
-        :stroke="highlight(node) ? 'var(--brand)' : '#cdd3e1'"
+        :stroke="highlight(node) ? 'var(--brand)' : 'var(--tree-edge)'"
       />
     </svg>
     <button class="node root" @click="$emit('select')" title="查看任务">
@@ -79,8 +79,8 @@ const highlight = (n: Attempt) => best.value && n.branch === best.value.branch &
   position: relative;
   height: 292px;
   background:
-    radial-gradient(#dee1ec 0.85px, transparent 1px) 50% 50%/15px 15px,
-    #fcfcff;
+    radial-gradient(var(--line) 0.85px, transparent 1px) 50% 50%/15px 15px,
+    var(--page);
 }
 .tree > svg {
   position: absolute;
@@ -97,13 +97,13 @@ const highlight = (n: Attempt) => best.value && n.branch === best.value.branch &
   width: 78px;
   padding: 0;
   gap: 5px;
-  color: #484e64;
+  color: var(--body);
   font-size: 12px;
   background: none;
 }
 .node small {
   font-size: 11px;
-  color: #70778b;
+  color: var(--muted);
   line-height: 16px;
 }
 .node b {
@@ -117,9 +117,9 @@ const highlight = (n: Attempt) => best.value && n.branch === best.value.branch &
   height: 26px;
   display: grid;
   place-items: center;
-  background: #e9edf4;
-  color: #95a0b4;
-  border: 1px solid #d4dbe6;
+  background: var(--secondary);
+  color: var(--muted);
+  border: 1px solid var(--control-line);
   transition: transform 0.16s;
 }
 .node:hover span {
@@ -138,14 +138,14 @@ const highlight = (n: Attempt) => best.value && n.branch === best.value.branch &
   grid-row: 2;
 }
 .node.passed span {
-  background: #dcf8ef;
-  color: #079f78;
-  border-color: #83d9bf;
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: var(--mint);
 }
 .node.winner span {
   background: var(--brand);
-  color: white;
-  border-color: white;
+  color: var(--on-brand);
+  border-color: var(--surface);
   width: 31px;
   height: 31px;
   box-shadow:

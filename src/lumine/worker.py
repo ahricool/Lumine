@@ -15,7 +15,15 @@ from urllib.parse import urlsplit
 
 import websockets
 
-VERSION = "2.0.0"
+if __package__:
+    from . import project_codex, project_tools
+else:
+    # The managed launcher uses python -I. Import only from this release.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import project_codex
+    import project_tools
+
+VERSION = "2.1.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -91,11 +99,40 @@ async def serve(ws, path, dirs):
             }
             if stop.is_set():
                 raise Cancelled
-            output = await invoke("codex_host.py", request, stop)
+            target = body.get("project")
+            if target is None:
+                output = await invoke("codex_host.py", request, stop)
+            elif target.get("snapshot_only") is True:
+                with project_tools.Project(target):
+                    output = await invoke("codex_host.py", request, stop)
+            else:
+                seq = 0
+
+                async def emit(kind, text):
+                    nonlocal seq
+                    seq += 1
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "delta",
+                                **ids,
+                                "seq": seq,
+                                "kind": kind,
+                                "text": text,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+
+                output = await project_codex.execute(
+                    dict(request, project=target), emit, stop
+                )
             result = {"type": "result", "output": output}
-        except (UnknownExit, json.JSONDecodeError):
+        except (UnknownExit, project_codex.Unconfirmed, json.JSONDecodeError):
             result = {"type": "unknown"}
-        except Cancelled:
+        except project_tools.ProjectError as exc:
+            result = {"type": "failed", "error": str(exc)}
+        except (Cancelled, project_codex.Stopped):
             result = {"type": "cancelled"}
         except (OSError, ValueError, TypeError, KeyError):
             result = {"type": "unknown" if stop.is_set() else "failed"}
@@ -108,6 +145,7 @@ async def serve(ws, path, dirs):
         while True:
             data = await invoke("probe.py", {"path": path, "directories": dirs})
             data["active"] = len(jobs)
+            data["projects"] = True
             pong = await ws.ping()
             data["latency"] = round(await asyncio.wait_for(pong, 5) * 1000)
             await ws.send(json.dumps({"type": "health", "data": data}))
@@ -124,6 +162,26 @@ async def serve(ws, path, dirs):
                 refresh.set()
                 continue
             key = msg["id"]
+            if msg["type"] == "validate":
+                reply = {
+                    "type": "validated",
+                    "id": key,
+                    "path": "",
+                    "identity": "",
+                    "error": "",
+                }
+                try:
+                    reply.update(
+                        await asyncio.to_thread(
+                            project_tools.validate,
+                            msg.get("path"),
+                            msg.get("write", False),
+                        )
+                    )
+                except project_tools.ProjectError as exc:
+                    reply["error"] = str(exc)
+                await ws.send(json.dumps(reply))
+                continue
             ids = {k: msg[k] for k in ("id", "run_id", "epoch", "call_id")}
             if msg["type"] == "cancel" and key in jobs and ids == jobs[key][0]:
                 jobs[key][1].set()

@@ -9,10 +9,14 @@
     "build": "vue-tsc --noEmit && vite build"
   },
   "dependencies": {
+    "dompurify": "^3.5.2",
+    "highlight.js": "^11.13.0",
     "lucide-vue-next": "^0.555.0",
+    "markdown-it": "^15.2.0",
     "vue": "^3.5.13"
   },
   "devDependencies": {
+    "@types/markdown-it": "^14.2.0",
     "@vitejs/plugin-vue": "^6.0.6",
     "playwright": "^1.66.1",
     "typescript": "~5.9.3",

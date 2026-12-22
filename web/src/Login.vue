@@ -121,9 +121,10 @@ async function submit() {
   justify-content: flex-end;
   min-height: 100dvh;
   padding: 40px clamp(32px, 8vw, 180px);
-  background: linear-gradient(145deg, #dceced, #fff1f6 55%, #fbdde8);
+  background: var(--login-background);
 }
 .scene {
+  opacity: var(--scene-opacity);
   position: fixed;
   inset: 0;
   overflow: hidden;
@@ -141,8 +142,8 @@ iframe {
   width: min(100%, 402px);
   padding: 36px 38px 40px;
   border-radius: 24px;
-  border: 1px solid #ffffffcf;
-  background: #ffffffea;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
   backdrop-filter: blur(22px);
   box-shadow: 0 20px 72px rgb(55 24 38 / 16%);
 }
@@ -162,7 +163,7 @@ iframe {
   width: 28px;
   height: 4px;
   border-radius: 4px;
-  background: #e7ebf3;
+  background: var(--line);
 }
 .steps i:first-child,
 .steps i.filled {
@@ -173,7 +174,7 @@ h1 {
 }
 .hint {
   margin: 9px 0 25px;
-  color: #64687d;
+  color: var(--description);
   overflow-wrap: anywhere;
   font-size: 14px;
 }
@@ -187,13 +188,13 @@ h1 {
   right: 14px;
   top: 50%;
   transform: translateY(-50%);
-  color: #84899e;
+  color: var(--muted);
 }
 input {
   height: 46px;
   font-size: 15px;
-  color: #22243a;
-  background: #ffffffd9;
+  color: var(--text);
+  background: var(--surface);
   padding-right: 44px;
 }
 .primary {
@@ -204,15 +205,15 @@ input {
 .back {
   margin-top: 20px;
   font-size: 13px;
-  color: #55596d;
+  color: var(--body);
 }
 .success,
 .failure {
   margin-top: 14px;
-  color: #187456;
+  color: var(--success);
 }
 .failure {
-  color: #b52a47;
+  color: var(--danger);
 }
 @media (max-width: 760px) {
   .sign-in {

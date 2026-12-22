@@ -62,6 +62,7 @@ export type Host = {
   created_at: string
   updated_at: string
   health: {
+    projects?: boolean
     active?: number
     warning?: string
     os?: string
@@ -112,6 +113,7 @@ export type Overview = {
   logs: { id: number; action: string; at: string; target: number }[]
 }
 export interface Details extends Task {
+  session_id?: number
   run_id?: number
   incompatible_reason?: string
   abandoned?: boolean

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, onMounted } from 'vue'
 import { Plus, Server, Bot, Copy, Pencil, Activity, X } from 'lucide-vue-next'
+import DirectoryEditor from './chat/DirectoryEditor.vue'
+import type { Directory } from './chat/types'
 import { account, request } from './account'
 import {
   when,
@@ -15,9 +17,29 @@ import {
 } from './platform'
 
 const p = defineProps<{ data: Overview; agents: boolean }>()
-const emit = defineEmits<{ refresh: []; filter: [number, boolean, string]; open: [string] }>()
+const emit = defineEmits<{
+  directory: [Directory]
+  refresh: []
+  filter: [number, boolean, string]
+  open: [string]
+}>()
+const directoryEditor = ref<InstanceType<typeof DirectoryEditor>>()
 const admin = account.value?.role === 'admin'
 const members = ref<Member[]>([])
+const dirs = ref<Directory[]>()
+async function showDirectories(event: Event) {
+  if (!(event.target as HTMLDetailsElement).open) return
+  dirs.value = undefined
+  try {
+    dirs.value = (await request('/directories')).directories
+  } catch (e) {
+    error.value = (e as Error).message
+  }
+}
+function saved(d: Directory) {
+  if (d.archived) dirs.value = dirs.value?.filter((item) => item.id !== d.id)
+  else emit('directory', d)
+}
 const access = ref('admin')
 const scope = (cfg: Config) =>
   cfg.shared
@@ -333,6 +355,7 @@ const current = (id: number) =>
     <p class="panel empty" v-if="!list.length"><Bot /> 暂无匹配的 Agent</p>
   </template>
   <template v-else>
+    <DirectoryEditor v-if="admin" ref="directoryEditor" :data="data" @saved="saved" />
     <div class="cards">
       <article
         class="panel pad"
@@ -383,6 +406,25 @@ const current = (id: number) =>
             >最近执行成功 {{ when(x.last_execution) }} · 最近断线 {{ x.last_disconnect || '无记录' }}</small
           >
         </div>
+        <p v-if="x.config.transport !== 'worker'">仅支持纯文本。项目会话需要 Codex Worker。</p>
+        <div v-else-if="!archived" class="row">
+          <button v-if="admin" class="link" @click="directoryEditor?.show(x.id)">
+            <Plus :size="15" />添加目录
+          </button>
+          <small v-if="x.online && !x.health.projects" class="negative">项目会话需要升级 Worker。</small>
+          <small v-else-if="x.health.projects">支持项目会话</small>
+        </div>
+        <details v-if="admin && !archived && x.config.transport === 'worker'" @toggle="showDirectories">
+          <summary>管理工作目录</summary>
+          <p v-if="!dirs">正在读取目录…</p>
+          <p v-else-if="!dirs.some((d) => d.host_id === x.id)">暂无活动目录，请添加已有项目路径。</p>
+          <div v-for="d in dirs?.filter((d) => d.host_id === x.id)" :key="d.id">
+            <p>{{ d.alias }} {{ d.path }}</p>
+            <button class="link" @click="directoryEditor?.show(x.id, d)">
+              <Pencil :size="15" />编辑目录
+            </button>
+          </div>
+        </details>
         <div v-if="admin && x.deployment" class="resource">
           <div class="row">
             <b>{{ deploymentStates[x.deployment.state] }}</b>
@@ -531,7 +573,7 @@ const current = (id: number) =>
             >调用上限<input type="number" v-model.number="a.calls" min="1" max="10000" required
           /></label>
         </div>
-        <p>权限为纯文本，工具已禁用。每次调用使用独立上下文。</p>
+        <p>独立任务仅处理文本。项目会话需在工作台中绑定目录并单独授权。</p>
       </template>
       <template v-else>
         <label
