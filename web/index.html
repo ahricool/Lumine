@@ -3,6 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <script>
+      // Resolve the palette before the stylesheet paints, including on the login page.
+      (() => {
+        const root = document.documentElement
+        try {
+          const saved = localStorage.getItem('lumine.theme')
+          if (saved === 'light' || saved === 'dark') root.dataset.theme = saved
+        } catch {
+          // Storage can be disabled.
+        }
+        const system = matchMedia('(prefers-color-scheme: dark)')
+        const sync = () => root.classList.toggle('system-dark', system.matches)
+        sync()
+        system.addEventListener('change', sync)
+      })()
+    </script>
     <title>Lumine · Agent 控制台</title>
     <link rel="icon" type="image/svg+xml" href="/src/favicon.svg" />
   </head>

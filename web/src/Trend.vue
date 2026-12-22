@@ -94,7 +94,7 @@ const labels = computed(() =>
 }
 .hint {
   display: flex;
-  color: #9ca1b1;
+  color: var(--muted);
   cursor: help;
 }
 .readout {
@@ -122,16 +122,17 @@ small {
   height: 202px;
   margin: 28px 36px 0 53px;
   position: relative;
-  color: #9399ab;
+  color: var(--muted);
   font-size: 11px;
 }
 .gridline {
   position: absolute;
   width: 100%;
-  border-top: 1px dashed #e7e9f1;
+  border-top: 1px dashed var(--line);
 }
 .gridline span {
   position: absolute;
+  white-space: nowrap;
   right: calc(100% + 12px);
   transform: translateY(-55%);
 }
@@ -158,7 +159,7 @@ small {
   height: 11px;
   border-radius: 50%;
   background: var(--brand);
-  border: 2px solid white;
+  border: 2px solid var(--surface);
   box-shadow: 0 0 0 4px rgb(var(--brand-rgb) / 14%);
 }
 @media (max-width: 950px) {
