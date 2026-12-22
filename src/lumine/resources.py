@@ -6,7 +6,7 @@ import os
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Name = Annotated[str, Field(min_length=1, max_length=80)]
 Tags = Annotated[list[Name], Field(max_length=30)]
@@ -26,10 +26,12 @@ class Resource(BaseModel):
     users: list[int] = Field([], max_length=1000)
 
 
+def without_legacy_pool(config):
+    return {k: v for k, v in config.items() if k not in ("pool", "pool_capacity")}
+
+
 class Host(Resource):
     call_capacity: int | None = Field(None, ge=1, le=500)
-    pool: str = Field("", pattern=r"^[A-Za-z0-9_.-]{0,64}$")
-    pool_capacity: int | None = Field(None, ge=1, le=500)
     transport: Literal["ssh", "worker", "http"] = "ssh"
     runtime: Literal["api", "codex"]
     address: str = Field("", max_length=255, pattern=r"^[a-zA-Z0-9:._-]*$")
@@ -37,6 +39,12 @@ class Host(Resource):
     reference: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,31}$")
     maintenance: bool = False
     accepting: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_legacy_config(cls, data):
+        # Older consoles may still submit the retired fields.
+        return without_legacy_pool(data) if isinstance(data, dict) else data
 
 
 class AgentSpec(Resource):

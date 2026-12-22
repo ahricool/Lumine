@@ -172,7 +172,7 @@ def test_gateway_timeout_is_not_proof_of_remote_failure(dsn, monkeypatch):
         runner.queue.enqueue(key, 1, 1, "retry")
 
 
-def test_idle_pool_member_still_limits_the_account(dsn):
+def test_legacy_pool_does_not_reduce_host_capacity(dsn):
     from psycopg.types.json import Jsonb
 
     from lumine.calls import reserve
@@ -184,21 +184,29 @@ def test_idle_pool_member_still_limits_the_account(dsn):
         reference="PEER",
         runtime="api",
         transport="http",
-        pool="group",
-        pool_capacity=1,
     )
     with runner.store.connect() as db:
-        db.execute("insert into hosts(config) values(%s)", (Jsonb(cfg.model_dump()),))
         db.execute(
-            """update hosts set config=config||'{"pool":"group","pool_capacity":4}' where id=1"""
+            "insert into hosts(config) values(%s)",
+            (Jsonb(dict(cfg.model_dump(), pool="group", pool_capacity=1)),),
+        )
+        db.execute(
+            """update hosts set config=config||'{"pool":"group","pool_capacity":1,"call_capacity":2}' where id=1"""
         )
     key = runner.create(PARAMS, uid=1)["id"]
     runner.queue.enqueue(key, 1, 1)
     assignment = runner.queue.claim()
     runner.queue.begin(assignment.row)
     with runner.queue.fenced(assignment.row) as (db, row):
-        assert reserve(db, row, "propose", runner.agent)
-        assert reserve(db, row, "propose", runner.agent) is None
+        assert not {"pool", "pool_capacity"}.intersection(row["snapshot"]["host"])
+        # A pre-upgrade reservation occupies one host slot but its pool limit is inert.
+        first = reserve(db, row, "propose")
+        assert first
+        db.execute(
+            "UPDATE usage_records SET pool='group',pool_limit=1 WHERE id=%s", (first,)
+        )
+        assert reserve(db, row, "propose")
+        assert reserve(db, row, "propose") is None
 
 
 @pytest.mark.parametrize(
@@ -220,7 +228,7 @@ def test_stop_while_unknown_call_holds_last_permit(dsn, action, target):
     key, original = start()
     assert queue.begin(original.row)
     with queue.fenced(original.row) as (db, row):
-        usage = reserve(db, row, "propose", runner.agent)
+        usage = reserve(db, row, "propose")
         mark_sent(db, row, usage)
     expire(runner)
     assert runner.store.get(key)["unresolved"] == [usage]

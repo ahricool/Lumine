@@ -113,14 +113,12 @@ class Execution:
     async def call(self, method, *args):
         delay = 0.08
         while True:
-            usage = await asyncio.to_thread(
-                self.update, reserve, method, self.runtime.client
-            )
+            usage = await asyncio.to_thread(self.update, reserve, method)
             if usage:
                 break
             if delay == 0.08:
                 await asyncio.to_thread(
-                    self.update, event, "capacity", "等待主机或账号池调用名额"
+                    self.update, event, "capacity", "等待主机调用名额"
                 )
             await asyncio.sleep(delay)
             delay = min(0.75, delay * 1.4)

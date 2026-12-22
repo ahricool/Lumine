@@ -8,7 +8,7 @@ import httpx
 import psycopg
 from psycopg.types.json import Jsonb
 
-from .resources import AgentSpec, scrub
+from .resources import AgentSpec, scrub, without_legacy_pool
 from .runtime import build
 
 
@@ -21,6 +21,8 @@ def resources(db):
         (select count(*) from task_runs where worker is not null and host_id=h.id) used
         FROM hosts h order by id""")
     }
+    for host in hosts.values():
+        host["config"] = without_legacy_pool(host["config"])
     agents = list(
         db.execute("""SELECT *, (select count(*) from task_runs where worker is not null and agent_id=a.id) used
         FROM agents a order by id""")

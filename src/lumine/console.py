@@ -12,9 +12,9 @@ from pydantic import BaseModel, Field
 
 from . import provision
 from .auth import User, current_user
-from .calls import capacities, configured_identity, effective_limit, pool_limits
+from .calls import call_capacity
 from .inventory import readiness, resources
-from .resources import AgentSpec, Name, Strategy, scrub, visible
+from .resources import AgentSpec, Name, Strategy, scrub, visible, without_legacy_pool
 from .runtime import build
 from .signals import notify
 from .store import STATES
@@ -103,8 +103,6 @@ def grants(cfg):
             "capacity",
             "host_id",
             "call_capacity",
-            "pool_capacity",
-            "pool",
             "maintenance",
             "accepting",
         )
@@ -200,14 +198,6 @@ def configure(request, user, table, body, key):
             ).fetchone():
                 raise ValueError("每台主机需要独立的凭据引用")
             if old:
-                if (
-                    old["config"].get("pool", "") != cfg["pool"]
-                    and db.execute(
-                        "SELECT 1 FROM usage_records WHERE host_id=%s AND NOT stopped AND state IN ('sent','running','reserved','unknown')",
-                        (key,),
-                    ).fetchone()
-                ):
-                    raise ValueError("请等待在途调用结束并核对未知结果，再调整账号池")
                 changed = any(
                     old["config"][k] != cfg[k]
                     for k in ("runtime", "transport", "address", "port", "reference")
@@ -395,14 +385,10 @@ def overview(request: Request, user: User):
           FROM worker_links WHERE heartbeat>now()-interval '20 seconds'""")
         }
         deployments = provision.overview(db) if privileged else {}
-        limits = pool_limits(h["config"] for h in hosts.values())
         for h in hosts.values():
             h["deployment"] = deployments.get(h["id"])
             h["link"] = links.get(h["id"])
-            h["call_limit"] = capacities(h["config"])[0]
-            h["pool_limit"] = effective_limit(
-                h["config"], limits, configured_identity(h["config"])
-            )
+            h["call_limit"] = call_capacity(h["config"])
             h["active"] = h["held"] = 0
         by_agent = {a["id"]: a for a in agents}
         for a in agents:
@@ -598,7 +584,7 @@ def runs(
             r.created_at,r.started_at,r.ended_at,r.actual_model,a.content,
             (SELECT count(*) FROM run_events e WHERE e.task_id=r.task_id AND e.run_id<=r.id AND e.kind IN ('retry','confirm')
              AND e.message IN ('重试执行','用户已确认允许再次调用')) retries,
-            (SELECT json_agg(to_jsonb(u)-'credential'-'pool' ORDER BY id) FROM usage_records u WHERE u.run_id=r.id) usage
+            (SELECT json_agg(to_jsonb(u)-'credential'-'pool'-'pool_limit' ORDER BY id) FROM usage_records u WHERE u.run_id=r.id) usage
             FROM task_runs r LEFT JOIN artifacts a ON a.run_id=r.id
             WHERE r.task_id=%s AND r.owner_id=%s AND r.id<%s AND r.id>%s ORDER BY r.id DESC LIMIT %s""",
             (key, user["uid"], before or 2**63 - 1, after, limit),
@@ -609,6 +595,7 @@ def runs(
             raise HTTPException(404, "任务不存在")
         for r in rows:
             if snap := r["snapshot"]:
+                snap["host"] = without_legacy_pool(snap["host"])
                 for obj in (snap["host"], snap["agent"]):
                     for k in ("users", "reference", "address", "prompt", "directory"):
                         obj.pop(k, None)

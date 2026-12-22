@@ -570,7 +570,7 @@ onUnmounted(() => {
                   >我的 Run 上限<input required type="number" min="1" max="500" v-model.number="prefs.quota"
                 /></label>
               </div>
-              <p>Run 并发和调用名额分别计算。RSI 分支也需要主机与账号池的调用名额。</p>
+              <p>Run 并发和调用名额分别计算。每台主机单独计算调用并发，RSI 分支也占用主机调用名额。</p>
               <p><button type="button" class="link" @click="go(5)">用户与权限</button></p>
               <button class="btn primary" :disabled="busy">保存调度设置</button>
               <p class="row">

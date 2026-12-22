@@ -2,15 +2,13 @@
 
 import os
 
-import asyncssh
 from psycopg.types.json import Jsonb
 
 from .model import ModelError
-from .resources import digest
 from .store import event
 
 
-def capacities(cfg):
+def call_capacity(cfg):
     limit = (
         cfg.get("call_capacity")
         or (3 if cfg["runtime"] == "api" else 1) * cfg["capacity"]
@@ -21,127 +19,29 @@ def capacities(cfg):
         except ValueError:
             legacy = 1
         limit = min(cfg.get("call_capacity") or legacy, legacy)
-    return limit, cfg.get("pool_capacity") or limit
+    return limit
 
 
-def ssh_identity(host_key, username):
-    # OpenSSH comments and whitespace are not part of the pinned key.
-    try:
-        exported = asyncssh.import_public_key(host_key).export_public_key().decode()
-        canonical = " ".join(exported.split()[:2])
-    except (ValueError, asyncssh.KeyImportError):
-        # An invalid idle Host must not block inventory of unrelated accounts.
-        canonical = host_key.strip()
-    return digest(["ssh", canonical, username])
-
-
-def identity(client, cfg):
-    # Private comparison key only. Never serialize this column in an API.
-    if cfg["runtime"] == "api" and getattr(client, "key", None):
-        return digest(["api", client.key])
-    if cfg["transport"] == "ssh" and hasattr(client, "ssh"):
-        return ssh_identity(client.ssh.host_key, client.ssh.username)
-    return digest(["resource", cfg["reference"]])
-
-
-def configured_identity(cfg, *, aliases=None):
-    ref = cfg["reference"]
-    prefix = "LUMINE_RESOURCE_" + ref + "_"
-    if cfg["runtime"] == "api":
-        key = os.getenv("LUMINE_API_KEY" if ref == "ENV" else prefix + "API_KEY")
-        if key:
-            return digest(["api", key])
-    if cfg["transport"] == "ssh":
-        host_key = os.getenv(
-            "LUMINE_SSH_HOST_KEY" if ref == "ENV" else prefix + "HOST_KEY", ""
-        )
-        username = os.getenv(
-            "LLM_CLI_SSH_USERNAME" if ref == "ENV" else prefix + "USERNAME", ""
-        )
-        if host_key and username:
-            key = ssh_identity(host_key, username)
-            if aliases is not None:
-                # Include live permits created by 0004 with raw key comments.
-                aliases.setdefault(key, set()).add(
-                    digest(["ssh", host_key.strip(), username])
-                )
-            return key
-    return digest(["resource", ref])
-
-
-def pool_limits(configs, *, aliases=None):
-    # The strictest member still counts when idle. A shared key cannot be
-    # used to bypass an account cap by registering a second reference.
-    limits = {}
-    for cfg in configs:
-        credential = configured_identity(cfg, aliases=aliases)
-        if cfg["archived"]:
-            continue
-        limit = capacities(cfg)[1]
-        for key in (
-            ("pool", cfg.get("pool")),
-            ("credential", credential),
-        ):
-            if key[1]:
-                limits[key] = min(limit, limits.get(key, limit))
-    return limits
-
-
-def effective_limit(cfg, limits, credential):
-    limit = capacities(cfg)[1]
-    return min(
-        limit,
-        limits.get(("pool", cfg.get("pool")), limit),
-        limits.get(("credential", credential), limit),
-    )
-
-
-def reserve(db, row, method, client):
+def reserve(db, row, method):
     if row["calls"] >= row["snapshot"]["calls"]:
         raise ModelError("本次调用预算已用尽")
+    host_id = row["host_id"]
     cfg = db.execute(
-        "SELECT config FROM hosts WHERE id=%s FOR SHARE", (row["host_id"],)
+        "SELECT config FROM hosts WHERE id=%s FOR SHARE", (host_id,)
     ).fetchone()["config"]
-    pool = cfg.get("pool") or "@" + cfg["reference"]
-    credential = identity(client, cfg)
-    limit, _ = capacities(cfg)
-    aliases = {}
-    limits = pool_limits(
-        (h["config"] for h in db.execute("SELECT config FROM hosts")), aliases=aliases
-    )
-    credentials = list({credential} | aliases.get(credential, set()))
-    pool_limit = effective_limit(cfg, limits, credential)
-    # Only contenders for the same host or account take the same short locks.
-    for key in sorted(["h:" + str(row["host_id"]), "p:" + pool, "c:" + credential]):
-        db.execute("SELECT pg_advisory_xact_lock(70704,hashtext(%s))", (key,))
+    # Keep the same per-host lock across control center versions.
+    db.execute("SELECT pg_advisory_xact_lock(70704,hashtext(%s))", (f"h:{host_id}",))
     busy = db.execute(
-        """SELECT count(*) FILTER (WHERE host_id=%s) host,
-        count(*) FILTER (WHERE pool=%s) pooled,count(*) FILTER(WHERE credential=ANY(%s)) same,
-        min(pool_limit) FILTER (WHERE pool=%s) pool_cap,
-        min(pool_limit) FILTER (WHERE credential=ANY(%s)) cred_cap
-        FROM usage_records WHERE NOT stopped AND state IN ('reserved','sent','running','unknown')""",
-        (row["host_id"], pool, credentials, pool, credentials),
-    ).fetchone()
-    if (
-        busy["host"] >= limit
-        or busy["pooled"] >= min(pool_limit, busy["pool_cap"] or pool_limit)
-        or busy["same"] >= min(pool_limit, busy["cred_cap"] or pool_limit)
-    ):
+        """SELECT count(*) AS used FROM usage_records
+        WHERE host_id=%s AND NOT stopped AND state IN ('reserved','sent','running','unknown')""",
+        (host_id,),
+    ).fetchone()["used"]
+    if busy >= call_capacity(cfg):
         return None
     return db.execute(
-        """INSERT INTO usage_records(run_id,epoch,host_id,agent_id,runtime,operation,state,pool,pool_limit,credential)
-        VALUES(%s,%s,%s,%s,%s,%s,'reserved',%s,%s,%s) RETURNING id""",
-        (
-            row["id"],
-            row["epoch"],
-            row["host_id"],
-            row["agent_id"],
-            cfg["runtime"],
-            method,
-            pool,
-            pool_limit,
-            credential,
-        ),
+        """INSERT INTO usage_records(run_id,epoch,host_id,agent_id,runtime,operation,state)
+        VALUES(%s,%s,%s,%s,%s,%s,'reserved') RETURNING id""",
+        (row["id"], row["epoch"], host_id, row["agent_id"], cfg["runtime"], method),
     ).fetchone()["id"]
 
 

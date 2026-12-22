@@ -72,8 +72,6 @@ const base = () => ({
 const newHost = (): HostConfig => ({
   ...base(),
   call_capacity: 1,
-  pool_capacity: 1,
-  pool: '',
   runtime: 'codex',
   transport: 'worker',
   reference: '',
@@ -252,7 +250,6 @@ function submit() {
   if (access.value !== 'some') form.value.users = []
   if (!p.agents) {
     h.value.call_capacity = h.value.call_capacity || null
-    h.value.pool_capacity = h.value.pool_capacity || null
   }
   form.value.tags = tags(keywords.value)
   h.value.runtime = h.value.transport === 'http' ? 'api' : 'codex'
@@ -392,7 +389,7 @@ const current = (id: number) =>
           <span v-for="tag in x.config.tags" class="badge">{{ tag }}</span>
         </div>
         <p>
-          在途调用 {{ x.active }} / {{ x.call_limit }} · 账号池上限 {{ x.pool_limit }}
+          在途调用 {{ x.active }} / {{ x.call_limit }}
           <span v-if="x.held" class="negative"> · 待核对占用 {{ x.held }}</span>
         </p>
         <small v-if="admin">{{ scope(x.config) }}</small>
@@ -579,31 +576,15 @@ const current = (id: number) =>
         <p>独立任务仅处理文本。项目会话需在工作台中绑定目录并单独授权。</p>
       </template>
       <template v-else>
-        <div class="row">
-          <label
-            >主机调用并发<input
-              type="number"
-              min="1"
-              max="500"
-              placeholder="沿用默认值"
-              v-model.number="h.call_capacity"
-          /></label>
-          <label
-            >账号池调用并发<input
-              type="number"
-              min="1"
-              max="500"
-              placeholder="沿用主机限制"
-              v-model.number="h.pool_capacity"
-          /></label>
-        </div>
         <label
-          >共享账号池名称<input
-            pattern="[A-Za-z0-9_.\-]{0,64}"
-            v-model.trim="h.pool"
-            placeholder="同一账号在多机上使用时填写相同名称"
+          >主机调用并发<input
+            type="number"
+            min="1"
+            max="500"
+            placeholder="沿用默认值"
+            v-model.number="h.call_capacity"
         /></label>
-        <small>每次生成、评分和改写都占一个名额。</small>
+        <small>本机所有 Agent 共享调用名额。每次生成、评分或改写占用一个名额。</small>
         <label
           >连接方式<select :disabled="env || (!!editing && managed)" v-model="h.transport">
             <option value="worker">Worker · WebSocket · Codex</option>
