@@ -210,8 +210,7 @@ def test_0003_pending_delivery_is_not_redispatched(empty_dsn, migration, state):
     agent = Fake()
     old = legacy(agent, agent.name)
     h, a = defaults(agent)
-    for k in ("call_capacity", "pool_capacity", "pool"):
-        h.pop(k)
+    h.pop("call_capacity")
     h["capacity"] = 5
     h["tags"] = ["old"]
     req = dict.fromkeys(

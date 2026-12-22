@@ -302,6 +302,8 @@ def test_superseded_worker_cannot_refresh_or_reply(dsn, monkeypatch):
 
 def test_http_permits_across_processes_and_credential_aliases(dsn):
     """Measure simultaneous HTTP requests inside the provider, not leases."""
+    import psycopg
+
     with lab(dsn, port(), 2) as (c, _, servers):
         import httpx
 
@@ -319,9 +321,7 @@ def test_http_permits_across_processes_and_credential_aliases(dsn):
 
             data = c.get("/api/overview").json()
             base = data["hosts"][0]["config"]
-            save(
-                "hosts?key=1", dict(base, capacity=5, call_capacity=2, pool_capacity=2)
-            )
+            save("hosts?key=1", dict(base, capacity=5, call_capacity=2))
             save("agents?key=1", dict(data["agents"][0]["config"], capacity=5))
             ids = [1]
             for ref in ("CLOUD", "SHARED"):
@@ -333,7 +333,6 @@ def test_http_permits_across_processes_and_credential_aliases(dsn):
                         reference=ref,
                         capacity=5,
                         call_capacity=1 if ref == "CLOUD" else 2,
-                        pool_capacity=2,
                     ),
                 )
                 ids.append(save("agents", {"host_id": h, "name": ref, "capacity": 5}))
@@ -372,15 +371,31 @@ def test_http_permits_across_processes_and_credential_aliases(dsn):
 
             assert batch([1, ids[1]] * 4) == 3
             assert c.meter.peaks == {"v1": 2, "CLOUD": 1}
-            assert batch([1, ids[2]] * 4) == 2
-            data = c.get("/api/overview").json()
-            for h in data["hosts"]:
-                if h["id"] in (1, 4):
+            assert batch([1, ids[2]] * 4) == 4
+            assert c.meter.peaks == {"v1": 2, "SHARED": 2}
+            # Exercise both persisted configs and requests from an older console.
+            with psycopg.connect(dsn) as db:
+                db.execute(
+                    """UPDATE hosts SET config=config||'{"pool":"ACCOUNT","pool_capacity":1}'
+                    WHERE id IN (1,4)"""
+                )
+            assert batch([1, ids[1]] * 4) == 3
+            for host in c.get("/api/overview").json()["hosts"]:
+                assert "pool_limit" not in host
+                assert not {"pool", "pool_capacity"}.intersection(host["config"])
+                if host["id"] in (1, 4):
                     save(
-                        f"hosts?key={h['id']}",
-                        dict(h["config"], pool="ACCOUNT", pool_capacity=1),
+                        f"hosts?key={host['id']}",
+                        dict(host["config"], pool="ACCOUNT", pool_capacity=1),
                     )
-            assert batch([1, ids[1], 1, ids[1]]) == 1
+            with psycopg.connect(dsn) as db:
+                assert not db.execute(
+                    "SELECT 1 FROM hosts WHERE config ?| ARRAY['pool','pool_capacity']"
+                ).fetchone()
+                assert not db.execute(
+                    """SELECT 1 FROM usage_records WHERE pool IS NOT NULL
+                    OR pool_limit IS NOT NULL OR credential IS NOT NULL"""
+                ).fetchone()
 
 
 def test_worker_does_not_claim_failed_on_wrapper_crash(monkeypatch, tmp_path):

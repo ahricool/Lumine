@@ -157,7 +157,7 @@ def test_malformed_transport(dsn, monkeypatch):
         r.queue.enqueue(key, 1, 1, "retry")
 
 
-def test_same_ssh_account_different_key_comments(dsn, monkeypatch):
+def test_hosts_with_same_ssh_account_have_independent_permits(dsn, monkeypatch):
     import asyncssh
     from test_upgrade_calls import codex, response
 
@@ -181,7 +181,6 @@ def test_same_ssh_account_different_key_comments(dsn, monkeypatch):
             reference="OTHER",
             capacity=1,
             call_capacity=1,
-            pool_capacity=1,
         )
         db.execute("insert into hosts(config) values(%s)", (Jsonb(h.model_dump()),))
         db.execute(
@@ -212,7 +211,7 @@ def test_same_ssh_account_different_key_comments(dsn, monkeypatch):
         await asyncio.gather(*(r.execute(item) for item in items))
 
     asyncio.run(run())
-    assert peak == 1
+    assert peak == 2
 
 
 def test_cancel_unsent_extra_ssh(dsn, monkeypatch):
@@ -238,7 +237,6 @@ def test_cancel_unsent_extra_ssh(dsn, monkeypatch):
             reference="MORE",
             capacity=2,
             call_capacity=2,
-            pool_capacity=2,
         )
         db.execute("insert into hosts(config) values(%s)", (Jsonb(h.model_dump()),))
         db.execute(

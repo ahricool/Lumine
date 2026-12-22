@@ -11,8 +11,6 @@ export interface Config {
 }
 export interface HostConfig extends Config {
   call_capacity?: number | null
-  pool?: string
-  pool_capacity?: number | null
   runtime: 'codex' | 'api'
   transport: 'worker' | 'ssh' | 'http'
   address: string
@@ -37,7 +35,6 @@ export interface Spec extends Config {
 export type Host = {
   id: number
   call_limit: number
-  pool_limit: number
   active: number
   held: number
   deploying: boolean
