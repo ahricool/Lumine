@@ -17,7 +17,7 @@ router = APIRouter(prefix="/api/directories")
 class Directory(BaseModel):
     model_config = ConfigDict(extra="forbid")
     host_id: PositiveInt
-    path: str = Field(min_length=2, max_length=1024)
+    path: str = Field(min_length=1, max_length=1024)
     alias: str = Field("", max_length=80)
     agent_ids: list[PositiveInt] = Field(max_length=500)
     users: list[PositiveInt] = Field(default_factory=list, max_length=1000)
@@ -26,19 +26,24 @@ class Directory(BaseModel):
     archived: bool = False
 
 
-def check_path(path):
+def check_path(path, *, shorthand=False):
     if (
         not isinstance(path, str)
-        or not path.startswith("/")
+        or not path.strip()
         or path.startswith("//")
-        or ".." in path.split("/")
         or str(PurePosixPath(path)) == "/"
         or any(ord(c) < 32 for c in path)
         or len(path.encode()) > 2000
         or scrub(path) != path
     ):
-        raise ValueError("请填写授权范围内的绝对项目路径，禁止根目录和上级路径")
-    return str(PurePosixPath(path))
+        raise ValueError("请填写有效的项目目录，不能使用根目录")
+    if not shorthand and (
+        not path.startswith("/")
+        or ".." in path.split("/")
+        or str(PurePosixPath(path)) != path
+    ):
+        raise ValueError("Worker 未返回规范的绝对目录路径")
+    return path
 
 
 def capability(host):
@@ -136,7 +141,8 @@ def verify(db, uid, req, *, admission=False):
 
 def available_host(db, host_id):
     h = db.execute(
-        f"SELECT h.config,h.health,{ONLINE} online FROM hosts h WHERE h.id=%s",
+        f"""SELECT h.config,h.health,{ONLINE} online,l.version AS worker_version
+        FROM hosts h LEFT JOIN worker_links l ON l.host_id=h.id WHERE h.id=%s""",
         (host_id,),
     ).fetchone()
     if not h:
@@ -149,7 +155,11 @@ def available_host(db, host_id):
 def check_request(store, uid, host_id, path, write):
     with store.session() as db:
         guard_admin(db, {"uid": uid})
-        available_host(db, host_id)
+        host = available_host(db, host_id)
+        if (not path.startswith("/") or ".." in path.split("/")) and int(
+            host["worker_version"].split(".")[1]
+        ) < 2:
+            raise ValueError("请升级到 Worker 2.2.0 或填写不含 .. 的绝对路径")
         db.execute(
             "DELETE FROM directory_checks WHERE created_at<now()-interval '1 minute'"
         )
@@ -166,7 +176,7 @@ def check_request(store, uid, host_id, path, write):
 
 async def validate_path(store, uid, host_id, path, write):
     key = await asyncio.to_thread(
-        check_request, store, uid, host_id, check_path(path), write
+        check_request, store, uid, host_id, check_path(path, shorthand=True), write
     )
 
     def read():

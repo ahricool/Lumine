@@ -55,8 +55,9 @@ def chat(c, directory, agent=2, write=False):
 
 
 @pytest.fixture
-def project(dsn, tmp_path):
+def project(dsn, tmp_path, monkeypatch):
     root = tmp_path.resolve()
+    monkeypatch.setenv("HOME", str(root))
     repo = root / "repo"
     repo.mkdir()
     for name in ("README.md", "answer.txt", "schema.json"):
@@ -191,6 +192,29 @@ def test_writes_serialized_cancelled_and_unknown_not_replayed(project):
     assert get(c, lost)["session"]["host_id"] == 2
 
 
+def test_directory_shorthand_registration(project, dsn):
+    from lumine.projects import check_path
+
+    c, _, cfg, repo, _, _ = project
+    sibling = repo.parent / "sibling"
+    sibling.mkdir()
+    saved = post(c, "directories", **dict(cfg, path="~/repo/../sibling"))
+    assert saved["path"] == str(sibling)
+    assert not post(c, f"directories/{saved['id']}/validate")["reason"]
+    for alias in ("./sibling", "sibling", str(sibling), str(repo / "../sibling")):
+        response = c.post("/api/directories", json=dict(cfg, path=alias))
+        assert response.status_code == 409 and "已登记" in response.text
+    assert post(c, "directories", **dict(cfg, path="~"))["path"] == str(repo.parent)
+    with psycopg.connect(dsn) as db:
+        db.execute("UPDATE worker_links SET version='2.1.0' WHERE host_id=2")
+    response = c.post("/api/directories", json=dict(cfg, path="."))
+    assert response.status_code == 409 and "升级" in response.text
+    assert not post(c, f"directories/{saved['id']}/validate")["reason"]
+    for path in ("~/repo", "../repo", "/a/../repo", "/a/./repo"):
+        with pytest.raises(ValueError):
+            check_path(path)
+
+
 def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
     c, directory, cfg, repo, _, _ = project
     assert c.post(
@@ -199,7 +223,7 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
     assert c.post(
         "/api/sessions", json={"directory_id": directory, "agent_id": 4}
     ).status_code in (403, 409, 422)
-    for target in (repo / ".." / "repo", repo / "missing", repo.parent.parent):
+    for target in (repo / ".." / "..", repo / "missing", repo.parent.parent):
         refused = c.post("/api/directories", json=dict(cfg, path=str(target)))
         assert refused.status_code in (403, 409, 422) or refused.json()["reason"]
     with psycopg.connect(dsn) as db:

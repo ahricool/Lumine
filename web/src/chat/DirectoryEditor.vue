@@ -101,11 +101,13 @@ async function save() {
       <label
         >项目路径<input
           v-model.trim="fields.path"
-          placeholder="主机上的已有绝对路径"
+          placeholder="例如 ~/code/Lumine 或 /srv/Lumine"
           :readonly="!!original"
           required
-          pattern="/.*"
       /></label>
+      <p v-if="!original">
+        ~ 和相对路径以所选主机的 Worker 账号主目录为起点，.. 表示上一级目录。
+      </p>
       <label
         >目录别名<input v-model.trim="fields.alias" placeholder="可选，默认显示目录名" maxlength="80"
       /></label>
