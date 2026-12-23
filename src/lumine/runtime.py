@@ -140,7 +140,7 @@ class Model:
     @classmethod
     def configured(cls, client, spec):
         return cls(
-            client.provider,
+            spec.get("engine", client.provider),
             client.name,
             spec["revision"] or os.getenv("LUMINE_MODEL_REVISION", ""),
         )
@@ -174,6 +174,8 @@ def fingerprint(client, spec, task, version, legacy=False):
                 )
             }
         )
+    if spec.get("engine") in ("agy", "claude"):
+        values.append(spec["engine"])
     if task.get("session_id"):
         values.extend(
             task.get(k)

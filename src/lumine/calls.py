@@ -41,7 +41,14 @@ def reserve(db, row, method):
     return db.execute(
         """INSERT INTO usage_records(run_id,epoch,host_id,agent_id,runtime,operation,state)
         VALUES(%s,%s,%s,%s,%s,%s,'reserved') RETURNING id""",
-        (row["id"], row["epoch"], host_id, row["agent_id"], cfg["runtime"], method),
+        (
+            row["id"],
+            row["epoch"],
+            host_id,
+            row["agent_id"],
+            row["snapshot"].get("agent", {}).get("engine", cfg["runtime"]),
+            method,
+        ),
     ).fetchone()["id"]
 
 
@@ -93,7 +100,9 @@ def reconcile(db, row):
                 *args,
                 row["host_id"],
                 row["agent_id"],
-                row["snapshot"]["host"]["runtime"],
+                row["snapshot"]
+                .get("agent", {})
+                .get("engine", row["snapshot"]["host"]["runtime"]),
             ),
         )
     return bool(

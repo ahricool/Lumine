@@ -31,7 +31,6 @@ const tabs = [
   { page: 0, title: '总览', icon: LayoutDashboard },
   { page: 6, title: '工作台', icon: PanelsTopLeft },
   { page: 1, title: '主机', icon: Server },
-  { page: 2, title: 'Agent', icon: Bot },
   { page: 3, title: '任务中心', icon: Layers },
   { page: 4, title: '设置', icon: Settings },
 ]
@@ -366,7 +365,7 @@ onUnmounted(() => {
               <details class="section">
                 <summary>Agent 负载 · {{ agents.length }}</summary>
                 <button class="link resource" v-for="a in agents" @click="filter(a.id, true, '')">
-                  {{ a.config.name }} · {{ a.used }} / {{ a.config.capacity }} Run · {{ a.active }} 次在途调用
+                  {{ a.config.name }} · {{ data.hosts.find((h) => h.id === a.host_id)?.config.name }} · {{ a.used }} / {{ a.config.capacity }} Run · {{ a.active }} 次在途调用
                 </button>
               </details>
             </article>
@@ -438,13 +437,11 @@ onUnmounted(() => {
         @select="selectChat"
         @open="open"
         @hosts="go(1)"
-        @agents="go(2)"
       />
       <Resources
         @directory="enterDirectory"
-        v-else-if="page === 1 || page === 2"
+        v-else-if="page === 1"
         :key="page"
-        :agents="page === 2"
         :data="data"
         @refresh="refresh"
         @open="open"
@@ -485,7 +482,9 @@ onUnmounted(() => {
             </select>
             <select v-model="filters.agent" aria-label="Agent 筛选">
               <option value="">全部 Agent</option>
-              <option v-for="a in data.agents" :value="String(a.id)">{{ a.config.name }}</option>
+              <option v-for="a in data.agents" :value="String(a.id)">
+                {{ a.config.name }} · {{ data.hosts.find((h) => h.id === a.host_id)?.config.name }}
+              </option>
             </select>
             <input type="date" aria-label="开始日期" v-model="filters.since" />至<input
               type="date"
@@ -574,8 +573,7 @@ onUnmounted(() => {
               <p><button type="button" class="link" @click="go(5)">用户与权限</button></p>
               <button class="btn primary" :disabled="busy">保存调度设置</button>
               <p class="row">
-                <button type="button" class="link" @click="go(1)">主机与 Runtime</button
-                ><button type="button" class="link" @click="go(2)">Agent 与执行权限</button>
+                <button type="button" class="link" @click="go(1)">主机与执行器</button>
               </p>
             </form>
             <article class="panel pad alerts" v-if="data.logs.length">

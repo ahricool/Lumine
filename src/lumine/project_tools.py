@@ -30,22 +30,29 @@ def identity(info):
 def validate(path, write):
     if (
         not isinstance(path, str)
+        or not path.strip()
         or not isinstance(write, bool)
         or any(ord(c) < 32 for c in path)
-        or not path.startswith("/")
         or path.startswith("//")
-        or ".." in Path(path).parts
     ):
-        raise ProjectError("请使用不含 .. 的绝对目录路径")
+        raise ProjectError("请填写有效的项目目录路径")
     try:
         source = Path(path)
+        if path.startswith("~"):
+            if source.parts[0] != "~":
+                raise ProjectError("请使用当前 Worker 账号的 ~ 或填写绝对路径")
+            source = source.relative_to("~")
+        if not source.is_absolute():
+            source = Path.home() / source
+        if not source.is_absolute():
+            raise ProjectError("无法确定 Worker 主目录，请填写绝对路径")
         # Darwin publishes /tmp and /var as system aliases to /private.
         if sys.platform == "darwin" and source.parts[1:2] in (("tmp",), ("var",)):
             source = Path("/private", *source.parts[1:])
         if any(protected(part) for part in source.parts):
             raise ProjectError("禁止登记私密配置目录")
         real = source.resolve(strict=True)
-        if real == Path("/") or source != real:
+        if real == Path("/") or Path(os.path.normpath(source)) != real:
             raise ProjectError("请直接登记项目真实路径，禁止根目录与符号链接")
         scope = os.environ.get("LUMINE_PROJECT_ROOTS", "")
         if scope and not any(
@@ -57,7 +64,8 @@ def validate(path, write):
         access = os.R_OK | os.X_OK | (os.W_OK if write else 0)
         if not real.is_dir() or not os.access(real, access):
             raise ProjectError("项目目录不可访问，请检查读写权限")
-        with descend_root(real) as fd:
+        # Walk the original components with O_NOFOLLOW, including those before "..".
+        with descend_root(source) as fd:
             if sys.platform == "darwin":
                 # APFS accepts case aliases; bind the recovered spelling and inode.
                 canonical = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
@@ -230,9 +238,11 @@ class Project:
     async def tool(self, name, args):
         self.check()
         if (
-            name not in self.fields
+            not isinstance(name, str)
+            or name not in self.fields
             or not isinstance(args, dict)
             or args.keys() != self.fields[name]
+            or not all(isinstance(v, str) for v in args.values())
         ):
             return "未授权的工具或参数不合法", False
         if name == "run_tests":

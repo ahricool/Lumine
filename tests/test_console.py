@@ -36,11 +36,17 @@ def test_private_resources_logs_usage_and_audit(dsn, sign_in, monkeypatch):
             assert bad.status_code == 422 and secret not in bad.text
             h = (await c.post("/api/hosts", json=cfg)).json()["id"]
             spec = {"name": "private", "host_id": h}
-            a = (await c.post("/api/agents", json=spec)).json()["id"]
-            for level in ("read", "write", "network", "command"):
-                assert (
-                    await c.post("/api/agents", json={**spec, "permission": level})
-                ).status_code == 409
+            assert (await c.post("/api/agents", json=spec)).status_code in (404, 405)
+            from lumine.resources import ensure_engines
+
+            with Store(dsn).session() as db:
+                ensure_engines(db, h, ["codex"])
+                a = db.execute(
+                    "SELECT id FROM agents WHERE host_id=%s", (h,)
+                ).fetchone()["id"]
+            assert (
+                await c.post(f"/api/hosts?key={h}", json=dict(cfg, name="updated"))
+            ).is_success
             space = (
                 await c.post("/api/workspaces", json={"name": "x", "project": "test"})
             ).json()["id"]
@@ -106,7 +112,7 @@ def test_private_resources_logs_usage_and_audit(dsn, sign_in, monkeypatch):
                 ).status_code == 403
             assert (await c.post("/api/hosts", json=cfg)).status_code == 403
             assert (await c.post(f"/api/hosts/{h}/probe")).status_code == 403
-            assert (await c.post("/api/agents", json=spec)).status_code == 403
+            assert (await c.post("/api/agents", json=spec)).status_code in (404, 405)
 
     asyncio.run(check())
 

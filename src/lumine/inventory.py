@@ -8,7 +8,7 @@ import httpx
 import psycopg
 from psycopg.types.json import Jsonb
 
-from .resources import AgentSpec, scrub, without_legacy_pool
+from .resources import AgentSpec, available_engines, scrub, without_legacy_pool
 from .runtime import build
 
 
@@ -27,6 +27,9 @@ def resources(db):
         db.execute("""SELECT *, (select count(*) from task_runs where worker is not null and agent_id=a.id) used
         FROM agents a order by id""")
     )
+    for agent in agents:
+        if agent["config"].get("engine"):
+            agent["config"]["capacity"] = hosts[agent["host_id"]]["config"]["capacity"]
     return hosts, agents
 
 
@@ -50,7 +53,16 @@ def readiness(host, spec, runtime, *, project=False):
     health = host["health"]
     if not host["fresh"] or not health.get("online"):
         return health.get("error") or "等待主机健康检查"
-    if cfg["runtime"] == "codex" and not health.get("version"):
+    if (
+        spec.get("engine")
+        and cfg["transport"] != "worker"
+        and spec["engine"] != cfg["runtime"]
+    ):
+        return "执行器与主机不匹配"
+    if cfg["transport"] == "worker":
+        if spec.get("engine", "codex") not in available_engines(health):
+            return "该主机当前未检测到所选 CLI"
+    elif cfg["runtime"] == "codex" and not health.get("version"):
         return "Codex 不可用"
     if (
         not project

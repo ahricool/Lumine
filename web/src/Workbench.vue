@@ -306,14 +306,14 @@ watch(() => p.signal, load)
               >
             </div>
             <p>
-              {{ active.snapshot.host.runtime }} · {{ active.snapshot.version || '版本未报告' }} · 实际模型
+              {{ active.snapshot.agent.engine || active.snapshot.host.runtime }} · {{ active.snapshot.version || '版本未报告' }} · 实际模型
               {{ active.actual_model || '待报告' }} · {{ active.calls }} 次调用
             </p>
             <details>
               <summary>执行配置快照</summary>
               <p>
                 模型 {{ active.snapshot.model }} {{ active.snapshot.agent.revision }} · 角色
-                {{ active.snapshot.agent.role || '通用' }} · 纯文本 · {{ active.snapshot.seconds }} 秒 ·
+                {{ active.snapshot.agent.role || '通用' }} · {{ active.snapshot.seconds }} 秒 ·
                 {{ active.snapshot.calls }} 次
               </p>
               <p>{{ when(active.started_at) }} 至 {{ when(active.ended_at) }}</p>

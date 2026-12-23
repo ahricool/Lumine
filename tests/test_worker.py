@@ -322,7 +322,7 @@ def test_http_permits_across_processes_and_credential_aliases(dsn):
             data = c.get("/api/overview").json()
             base = data["hosts"][0]["config"]
             save("hosts?key=1", dict(base, capacity=5, call_capacity=2))
-            save("agents?key=1", dict(data["agents"][0]["config"], capacity=5))
+
             ids = [1]
             for ref in ("CLOUD", "SHARED"):
                 h = save(
@@ -335,7 +335,13 @@ def test_http_permits_across_processes_and_credential_aliases(dsn):
                         call_capacity=1 if ref == "CLOUD" else 2,
                     ),
                 )
-                ids.append(save("agents", {"host_id": h, "name": ref, "capacity": 5}))
+                ids.append(
+                    next(
+                        a["id"]
+                        for a in c.get("/api/overview").json()["agents"]
+                        if a["host_id"] == h
+                    )
+                )
 
             for h in [1, 4, 5]:
                 assert c.post(f"/api/hosts/{h}/probe").json()["online"]

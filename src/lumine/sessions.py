@@ -24,7 +24,6 @@ class Input(BaseModel):
 class NewSession(Input):
     directory_id: PositiveInt
     agent_id: PositiveInt
-    writable: bool = False
 
 
 class Edit(Input):
@@ -57,11 +56,11 @@ SCOPE = """FROM chat_sessions s JOIN users u ON u.id=s.owner_id
     JOIN hosts h ON h.id=s.host_id JOIN agents a ON a.id=s.agent_id AND a.host_id=h.id
     LEFT JOIN directory_agents da ON da.directory_id=d.id AND da.agent_id=a.id
     WHERE s.owner_id=%s AND u.enabled AND (u.role='admin' OR (
-        da.agent_id IS NOT NULL AND (d.shared OR u.id=ANY(d.users))
+        da.agent_id IS NOT NULL
         AND (h.config->>'shared'='true' OR h.config->'users' @> to_jsonb(u.id))
         AND (a.config->>'shared'='true' OR a.config->'users' @> to_jsonb(u.id))))"""
 
-VIEW = f"""SELECT s.id,s.host_id,s.directory_id,s.agent_id,s.title,s.pinned,s.archived,s.writable,
+VIEW = f"""SELECT s.id,s.host_id,s.directory_id,s.agent_id,s.title,s.pinned,s.archived,coalesce(a.config->>'engine','codex') engine,
     d.path,h.config->>'name' host_name,a.config->>'name' agent_name,
     greatest(s.updated_at,(SELECT max(m.updated_at) FROM chat_messages m WHERE m.session_id=s.id)) updated_at,
     coalesce((SELECT CASE WHEN EXISTS(
@@ -73,7 +72,6 @@ VIEW = f"""SELECT s.id,s.host_id,s.directory_id,s.agent_id,s.title,s.pinned,s.ar
     h.config,h.health,{ONLINE} online,
     CASE WHEN s.archived THEN '会话已归档' WHEN d.archived THEN '目录已归档'
         WHEN da.agent_id IS NULL THEN 'Agent 已解绑'
-        WHEN s.writable AND NOT d.writable THEN '目录写入权限已撤销，请新建只读会话'
         WHEN a.config->>'enabled'<>'true' OR a.config->>'archived'='true' THEN 'Agent 已停用或归档'
         ELSE d.error END reason
     {SCOPE}"""
@@ -82,7 +80,7 @@ VIEW = f"""SELECT s.id,s.host_id,s.directory_id,s.agent_id,s.title,s.pinned,s.ar
 def public(row):
     if not row:
         raise PermissionError
-    row["reason"] = row["reason"] or capability(row)
+    row["reason"] = row["reason"] or capability(row, row["engine"])
     for k in ("config", "health", "online"):
         row.pop(k)
     return scrub(row)
@@ -132,9 +130,7 @@ def create(request: Request, user: User, body: NewSession):
     uid = user["uid"]
     with request.app.state.store.session() as db:
         db.execute("SELECT pg_advisory_xact_lock(70701)")
-        directory = allowed(
-            db, uid, body.directory_id, body.agent_id, write=body.writable
-        )
+        directory = allowed(db, uid, body.directory_id, body.agent_id)
         key = db.execute(
             """INSERT INTO chat_sessions(owner_id,host_id,directory_id,agent_id,writable)
             VALUES(%s,%s,%s,%s,%s) RETURNING id""",
@@ -143,7 +139,7 @@ def create(request: Request, user: User, body: NewSession):
                 directory["host_id"],
                 body.directory_id,
                 body.agent_id,
-                body.writable,
+                True,
             ),
         ).fetchone()["id"]
         return detail(db, uid, key)
@@ -290,10 +286,8 @@ def submit(runner, uid, sid, body):
                 raise ValueError("上一轮还在执行或等待核对，请先处理")
             if previous and previous["state"] == "paused":
                 raise ValueError("上一轮已暂停，请先继续或取消")
-        write = session["writable"] and not rsi
-        directory = allowed(
-            db, uid, session["directory_id"], session["agent_id"], write=write
-        )
+        write = not rsi
+        directory = allowed(db, uid, session["directory_id"], session["agent_id"])
         goal = scrub(body.goal if rsi else body.content)
         title = " ".join(goal.split())[:60]
         if not title:
@@ -304,7 +298,7 @@ def submit(runner, uid, sid, body):
             "criteria": body.criteria if rsi else "准确回答当前问题",
             "mode": "rsi" if rsi else "direct",
             "strategy": "load",
-            "runtime": "codex",
+            "runtime": directory["spec"].get("engine", "codex"),
             "budget": body.budget if rsi else 3,
             "session_rounds": body.rounds if rsi else 1,
             "required": body.required if rsi else [],

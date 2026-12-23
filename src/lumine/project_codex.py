@@ -141,6 +141,16 @@ class Turn:
         if call_id in self.calls or params.get("namespace"):
             raise ValueError
         self.calls.add(call_id)
+        output, ok = await self.dispatch(tool, args)
+        await self.send(
+            id=key,
+            result={
+                "contentItems": [{"type": "inputText", "text": output}],
+                "success": ok,
+            },
+        )
+
+    async def dispatch(self, tool, args):
         text, ok = await self.project.tool(tool, args)
         name = {
             "list_files": "列出目录",
@@ -160,13 +170,7 @@ class Turn:
         output = text[:TOOL_OUTPUT_LIMIT]
         if output != text:
             output += "\n[内容已截断]"
-        await self.send(
-            id=key,
-            result={
-                "contentItems": [{"type": "inputText", "text": output}],
-                "success": ok,
-            },
-        )
+        return output, ok
 
     async def protocol(self):
         await self.request_rpc(
@@ -275,7 +279,11 @@ class Turn:
 
 
 async def execute(request, emit, stop):
-    turn = Turn(request, emit)
+    return await run_turn(Turn(request, emit), stop)
+
+
+async def run_turn(turn, stop):
+    request = turn.request
     job, cancel = asyncio.create_task(turn.run()), asyncio.create_task(stop.wait())
     try:
         async with asyncio.timeout(request["timeout"]):
@@ -299,9 +307,7 @@ async def execute(request, emit, stop):
     except Exception as exc:
         if turn.sent:
             raise Unconfirmed from exc
-        raise ProjectError(
-            "项目执行启动失败，请检查 Worker 的 Codex CLI 版本及权限"
-        ) from exc
+        raise ProjectError("执行启动失败，请检查 Worker 的 CLI 版本及登录状态") from exc
     finally:
         for task in (job, cancel):
             task.cancel()

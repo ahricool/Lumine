@@ -30,7 +30,7 @@ class NewTask(BaseModel):
     priority: int = Field(0, ge=-10, le=10)
     seconds: int = Field(3600, ge=1, le=86400)
     call_limit: int = Field(200, ge=1, le=10000)
-    runtime: Literal["api", "codex"] | None = None
+    runtime: Literal["api", "codex", "agy", "claude"] | None = None
     model_filter: str = Field("", max_length=150)
     tags: Tags = []
     title: str = Field(min_length=1, max_length=60)

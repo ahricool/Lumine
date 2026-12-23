@@ -86,7 +86,17 @@ def stop(p):
 
 
 @contextmanager
-def lab(dsn, webport, replicas=1, real_cli=None, *, password=None, tls=False, project_roots=None):
+def lab(
+    dsn,
+    webport,
+    replicas=1,
+    real_cli=None,
+    *,
+    password=None,
+    tls=False,
+    project_roots=None,
+    cli_paths=None,
+):
     http = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     http.lock = threading.Lock()
     http.active = {}
@@ -227,21 +237,16 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None, tls=False, pr
             )
             h.raise_for_status()
             key = h.json()["id"]
-            for j in range(2 - i):
-                client.post(
-                    "/api/agents",
-                    json={
-                        "name": f"{name}-{j}",
-                        "host_id": key,
-                        "role": "测试",
-                        "tags": ["test"],
-                    },
-                ).raise_for_status()
             wenv = {
                 k: v
                 for k, v in os.environ.items()
                 if not k.startswith(("LUMINE_", "PG"))
             }
+            # Never expose the developer's installed CLIs to fixture prompts.
+            for engine in ("agy", "claude"):
+                wenv["LLM_CLI_" + engine.upper() + "_PATH"] = (
+                    (cli_paths or {}).get(engine, "") if i == 0 else ""
+                )
             if project_roots:
                 wenv["LUMINE_PROJECT_ROOTS"] = project_roots
             if tls:
@@ -256,6 +261,37 @@ def lab(dsn, webport, replicas=1, real_cli=None, *, password=None, tls=False, pr
             )
             stack.callback(stop, worker)
             workers.append(worker)
+            for _ in range(120):
+                targets = [
+                    a
+                    for a in client.get("/api/overview").json()["agents"]
+                    if a["host_id"] == key
+                ]
+                if targets or (
+                    i == 1
+                    and any(
+                        h["id"] == key and h["online"]
+                        for h in client.get("/api/overview").json()["hosts"]
+                    )
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Worker did not report an executor")
+            if i == 0 and cli_paths is None:
+                # Existing sessions may still reference a second, pre-discovery Codex profile.
+                from psycopg.types.json import Jsonb
+
+                from lumine.resources import AgentSpec
+
+                with psycopg.connect(dsn) as db:
+                    db.execute(
+                        "INSERT INTO agents(host_id,config) VALUES(%s,%s)",
+                        (
+                            key,
+                            Jsonb(AgentSpec(host_id=key, name="legacy").model_dump()),
+                        ),
+                    )
         client.meter = http
         client.restart = restart
         yield client, workers, servers

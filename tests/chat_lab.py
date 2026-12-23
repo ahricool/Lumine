@@ -134,6 +134,7 @@ with Store().connect() as db:
             for folder in ["app", "docs"]:
                 repo = home / folder
                 repo.mkdir(parents=True)
+                repo.chmod(0o777)
                 (repo / "README.md").write_text(f"""## {name} · {folder}
 
 这是本机项目，使用以下命令启动。
@@ -159,20 +160,14 @@ uv run uvicorn src.main:app
                 .raise_for_status()
                 .json()["id"]
             )
-            agents = {}
-            for role in ("开发", "复查"):
-                label = name + " " + role
-                agents[label] = (
-                    client.post("/api/agents", json={"name": label, "host_id": hid})
-                    .raise_for_status()
-                    .json()["id"]
-                )
             workers[name] = run(
                 IMAGE,
                 [
                     *common,
                     "-v",
-                    f"{home}:/projects:ro",
+                    f"{home}:/projects:rw",
+                    "-v",
+                    f"{ROOT}/tests/stream_cli.py:/stream-cli:ro",
                     "-v",
                     f"{ROOT}/tests/chat_cli.py:/fixture-cli:ro",
                 ],
@@ -181,9 +176,11 @@ uv run uvicorn src.main:app
                 LUMINE_WORKER_URL=f"ws://127.0.0.1:8000/api/worker/{hid}",
                 LUMINE_WORKER_TOKEN=token,
                 LLM_CLI_CODEX_PATH="/fixture-cli",
+                LLM_CLI_AGY_PATH="/stream-cli",
+                LLM_CLI_CLAUDE_PATH="/stream-cli",
                 LUMINE_PROJECT_ROOTS="/projects",
             )
-            fixtures.append({"name": name, "id": hid, "agents": agents})
+            fixtures.append({"name": name, "id": hid})
         for _ in range(150):
             hosts = client.get("/api/overview").json()["hosts"]
             if len(hosts) == 2 and all(
@@ -193,6 +190,19 @@ uv run uvicorn src.main:app
             time.sleep(0.1)
         else:
             raise RuntimeError("project Workers did not connect")
+
+        targets = client.get("/api/overview").json()["agents"]
+        for fixture in fixtures:
+            fixture["agents"] = {
+                a["config"]["name"]: a["id"]
+                for a in targets
+                if a["host_id"] == fixture["id"]
+            }
+            assert list(fixture["agents"]) == [
+                "Codex",
+                "Antigravity (agy)",
+                "Claude Code",
+            ]
 
         def check_offline():
             # Both browser-registered directories have the same path. Lose EAST

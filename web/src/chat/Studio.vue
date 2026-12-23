@@ -32,7 +32,6 @@ const emit = defineEmits<{
   select: [session: number, directory: number]
   open: [string]
   hosts: []
-  agents: []
 }>()
 const admin = account.value?.role === 'admin'
 const preference = 'lumine.studio.' + account.value?.uid
@@ -69,11 +68,18 @@ const chatPanel = ref<InstanceType<typeof Conversation>>()
 const editor = ref<InstanceType<typeof NewTask>>()
 const modal = ref<HTMLDialogElement>()
 const rename = ref<HTMLDialogElement>()
-const hosts = computed(() => p.data.hosts.filter((h) => !h.config.archived))
+const hosts = computed(() =>
+  p.data.hosts.filter((h) => !h.config.archived && h.config.transport === 'worker'),
+)
 const host = ref<number | ''>(''),
   agent = ref<number | ''>('')
 const agents = computed(() =>
-  p.data.agents.filter((a) => !a.config.archived && (!host.value || a.host_id === host.value)),
+  p.data.agents.filter(
+    (a) =>
+      !a.config.archived &&
+      hosts.value.some((h) => h.id === a.host_id) &&
+      (!host.value || a.host_id === host.value),
+  ),
 )
 const findHost = (id: number) => p.data.hosts.find((h) => h.id === id)?.config.name || '主机 #' + id
 const findAgent = (id: number) => p.data.agents.find((a) => a.id === id)?.config.name || 'Agent #' + id
@@ -252,8 +258,12 @@ async function validate(d: Directory) {
   })
 }
 const newDir = ref<Directory>(),
-  targetAgent = ref<number>(),
-  writable = ref(false)
+  targetAgent = ref<number>()
+function installed(id: number) {
+  const a = p.data.agents.find((item) => item.id === id)
+  const h = hosts.value.find((item) => item.id === a?.host_id)
+  return !!(a?.config.enabled && !a.config.archived && h?.online && h.health.engines?.[a.engine || 'codex'])
+}
 function begin(current?: Chat) {
   const d = current ? directory.value : selected.value
   if (!d) {
@@ -266,8 +276,7 @@ function begin(current?: Chat) {
   }
   newDir.value = d
   const a = current?.agent_id || agent.value
-  targetAgent.value = a && d.agent_ids.includes(a) ? a : d.agent_ids[0]
-  writable.value = false
+  targetAgent.value = a && d.agent_ids.includes(a) && installed(a) ? a : d.agent_ids.find(installed)
   modalError.value = ''
   modal.value?.showModal()
 }
@@ -276,7 +285,6 @@ function create() {
     const chat = await request('/sessions', {
       directory_id: newDir.value?.id,
       agent_id: targetAgent.value,
-      writable: writable.value,
     })
     modal.value?.close()
     query.value = ''
@@ -395,7 +403,7 @@ onUnmounted(() => {
               >
               <small
                 ><span :class="d.online ? 'positive' : 'negative'">● {{ d.online ? '在线' : '离线' }}</span> ·
-                {{ d.running }} 运行中 · {{ d.writable ? '可写' : '只读' }}</small
+                {{ d.running }} 运行中</small
               >
             </button>
             <div v-if="d.reason" class="negative reason">{{ d.reason }}</div>
@@ -409,15 +417,13 @@ onUnmounted(() => {
           <div v-if="!matched.length" class="side-info">
             <template v-if="loading">正在读取目录…</template>
             <template v-else-if="!worker"
-              >没有可见的 Codex Worker。<button class="link" @click="emit('hosts')">
-                查看主机
-              </button></template
+              >没有可见的 Worker。<button class="link" @click="emit('hosts')">查看主机</button></template
             >
             <template v-else-if="directories.length"
               >没有匹配的目录。<button class="link" @click="reset">清除筛选</button></template
             >
             <template v-else-if="archivedDirs">没有已归档目录。</template>
-            <template v-else-if="!admin">暂无授权目录，请联系管理员授予目录、主机和 Agent 权限。</template>
+            <template v-else-if="!admin">暂无可用目录，请联系管理员检查主机。</template>
             <template v-else>请先添加已有项目目录，并绑定同一主机上的 Agent。</template>
           </div>
         </div>
@@ -446,7 +452,7 @@ onUnmounted(() => {
           <article v-for="c in sessions" :key="c.id" :class="{ chosen: p.chatId === c.id }">
             <button class="session-open" :data-session-id="c.id" @click="openChat(c)">
               <b><Pin v-if="c.pinned" :size="14" />{{ c.title }}</b>
-              <small>{{ c.agent_name }} · {{ c.writable ? '可写' : '只读' }}</small>
+              <small>{{ c.agent_name }}</small>
               <small
                 ><span
                   :class="{ positive: active(c.state), negative: uncertain(c.state) || retryable(c.state) }"
@@ -512,7 +518,7 @@ onUnmounted(() => {
           <button class="link" @click="editor?.show(true)"><Workflow :size="16" />启动独立 RSI</button>
         </template>
         <template v-else-if="!worker">
-          <p>项目会话需要支持目录访问的 Codex Worker。外部 API 和 SSH 仅支持纯文本。</p>
+          <p>项目会话需要支持目录访问的 Worker。外部 API 和 SSH 仅支持纯文本。</p>
           <button class="btn primary" @click="emit('hosts')">查看主机</button>
         </template>
         <template v-else-if="!directories.length && !loading && !archivedDirs">
@@ -520,7 +526,7 @@ onUnmounted(() => {
             {{
               admin
                 ? '手动添加远程主机上已有的项目目录，为它绑定一个或多个 Agent。'
-                : '暂无可访问的项目目录，请联系管理员授予目录和执行权限。'
+                : '暂无可用的项目目录，请联系管理员检查主机。'
             }}
           </p>
           <button v-if="admin" class="btn primary" @click="directoryEditor?.show(host || undefined)">
@@ -548,19 +554,19 @@ onUnmounted(() => {
         <p>{{ findHost(newDir.host_id) }} · {{ newDir.path }}</p>
         <label
           >会话 Agent<select aria-label="会话 Agent" v-model="targetAgent" required>
-            <option v-for="a in newDir.agent_ids" :key="a" :value="a">{{ findAgent(a) }}</option>
+            <option v-for="a in newDir.agent_ids" :key="a" :value="a" :disabled="!installed(a)">
+              {{ findAgent(a) }}{{ installed(a) ? '' : '（不可用）' }}
+            </option>
           </select></label
         >
-        <label v-if="newDir.writable" class="grant"
-          ><input type="checkbox" v-model="writable" />允许本次会话写入</label
-        >
-        <p>
-          {{
-            writable ? '此会话可修改项目文件并执行测试。' : '只读会话，允许读取项目内容。'
-          }}创建后如需更换执行目标，请另建会话。
+        <p v-if="!targetAgent || !installed(targetAgent)" class="negative">
+          请选择已安装的 Agent，或检查主机连接。
         </p>
+        <p>会话可修改项目文件和运行测试。更换 Agent 请新建会话。</p>
         <p v-if="modalError" class="error">{{ modalError }}</p>
-        <button class="btn primary" :disabled="busy || !targetAgent">创建会话</button>
+        <button class="btn primary" :disabled="busy || !targetAgent || !installed(targetAgent)">
+          创建会话
+        </button>
       </form>
     </dialog>
     <dialog ref="rename">

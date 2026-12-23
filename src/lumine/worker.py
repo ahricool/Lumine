@@ -16,14 +16,15 @@ from urllib.parse import urlsplit
 import websockets
 
 if __package__:
-    from . import project_codex, project_tools
+    from . import cli_turn, project_codex, project_tools
 else:
     # The managed launcher uses python -I. Import only from this release.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import cli_turn
     import project_codex
     import project_tools
 
-VERSION = "2.1.0"
+VERSION = "2.3.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -100,9 +101,12 @@ async def serve(ws, path, dirs):
             if stop.is_set():
                 raise Cancelled
             target = body.get("project")
-            if target is None:
+            engine = body.get("engine", "codex")
+            if engine not in ("codex", "agy", "claude"):
+                raise project_tools.ProjectError("未知 CLI")
+            if engine == "codex" and target is None:
                 output = await invoke("codex_host.py", request, stop)
-            elif target.get("snapshot_only") is True:
+            elif engine == "codex" and target.get("snapshot_only") is True:
                 with project_tools.Project(target):
                     output = await invoke("codex_host.py", request, stop)
             else:
@@ -124,7 +128,9 @@ async def serve(ws, path, dirs):
                         )
                     )
 
-                output = await project_codex.execute(
+                adapter = project_codex if engine == "codex" else cli_turn
+                request.update(engine=engine, path=cli_turn.binary(engine, path))
+                output = await adapter.execute(
                     dict(request, project=target), emit, stop
                 )
             result = {"type": "result", "output": output}
@@ -143,7 +149,14 @@ async def serve(ws, path, dirs):
 
     async def heartbeat():
         while True:
-            data = await invoke("probe.py", {"path": path, "directories": dirs})
+            data = await invoke(
+                "probe.py",
+                {
+                    "path": path,
+                    "directories": dirs,
+                    "engines": {k: cli_turn.binary(k, path) for k in ("agy", "claude")},
+                },
+            )
             data["active"] = len(jobs)
             data["projects"] = True
             pong = await ws.ping()
@@ -228,7 +241,13 @@ async def main():
         and endpoint.hostname in ("127.0.0.1", "localhost", "::1")
     ):
         raise SystemExit("远程连接请使用 wss")
-    path = config.get("path") or os.getenv("LLM_CLI_CODEX_PATH", "~/.local/bin/codex")
+    path = config.get("path") or os.getenv("LLM_CLI_CODEX_PATH")
+    if path is None or (
+        path == "~/.local/bin/codex"
+        and not Path(path).expanduser().exists()
+        and "LLM_CLI_CODEX_PATH" not in os.environ
+    ):
+        path = cli_turn.binary("codex", None)
     dirs = list(filter(None, os.getenv("LUMINE_WORKER_DIRS", "").split(os.pathsep)))
     delay = 1
     while True:

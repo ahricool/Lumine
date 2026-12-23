@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from .auth import User
 from .console import Admin, audit, guard_admin
-from .resources import scrub, visible
+from .resources import available_engines, scrub, visible
 from .signals import notify
 
 router = APIRouter(prefix="/api/directories")
@@ -17,42 +17,47 @@ router = APIRouter(prefix="/api/directories")
 class Directory(BaseModel):
     model_config = ConfigDict(extra="forbid")
     host_id: PositiveInt
-    path: str = Field(min_length=2, max_length=1024)
+    path: str = Field(min_length=1, max_length=1024)
     alias: str = Field("", max_length=80)
     agent_ids: list[PositiveInt] = Field(max_length=500)
-    users: list[PositiveInt] = Field(default_factory=list, max_length=1000)
-    shared: bool = False
-    writable: bool = False
     archived: bool = False
 
 
-def check_path(path):
+def check_path(path, *, shorthand=False):
     if (
         not isinstance(path, str)
-        or not path.startswith("/")
+        or not path.strip()
         or path.startswith("//")
-        or ".." in path.split("/")
         or str(PurePosixPath(path)) == "/"
         or any(ord(c) < 32 for c in path)
         or len(path.encode()) > 2000
         or scrub(path) != path
     ):
-        raise ValueError("请填写授权范围内的绝对项目路径，禁止根目录和上级路径")
-    return str(PurePosixPath(path))
+        raise ValueError("请填写有效的项目目录，不能使用根目录")
+    if not shorthand and (
+        not path.startswith("/")
+        or ".." in path.split("/")
+        or str(PurePosixPath(path)) != path
+    ):
+        raise ValueError("Worker 未返回规范的绝对目录路径")
+    return path
 
 
-def capability(host):
+def capability(host, engine=None):
     cfg = host["config"]
     if cfg["transport"] != "worker" or cfg["runtime"] != "codex":
-        return "项目执行需要 Codex Worker，外部 API 和 SSH 仅支持文本"
+        return "项目执行需要 Worker，外部 API 和 SSH 仅支持文本"
     if cfg["archived"] or not cfg["enabled"]:
         return "主机已归档或停用"
     if not host["online"]:
         return "Worker 离线，请检查连接"
     if host["health"].get("projects") is not True:
         return "请升级 Worker 以支持项目会话"
-    if not host["health"].get("version"):
-        return "请在 Worker 安装并登录 Codex"
+    engines = available_engines(host["health"])
+    if not engines:
+        return "请在 Worker 安装 Codex、agy 或 Claude Code"
+    if engine and engine not in engines:
+        return "该主机当前未检测到所选 CLI"
     return ""
 
 
@@ -60,7 +65,7 @@ ONLINE = """coalesce(h.health->>'online'='true' AND h.checked_at>now()-interval 
     AND EXISTS(SELECT FROM worker_links w WHERE w.host_id=h.id AND w.heartbeat>now()-interval '20 seconds'),false)"""
 
 
-def allowed(db, uid, directory, agent, *, write=False, execute=True):
+def allowed(db, uid, directory, agent):
     """Read current grants, never trust the browser, task snapshot or previous lease."""
     row = db.execute(
         f"""SELECT d.*,h.config,h.health,{ONLINE} online,a.config spec,
@@ -74,7 +79,7 @@ def allowed(db, uid, directory, agent, *, write=False, execute=True):
     if not row:
         raise PermissionError
     user = {"id": uid, "role": row["role"]}
-    if not all(visible(cfg, user) for cfg in (row, row["config"], row["spec"])):
+    if not all(visible(cfg, user) for cfg in (row["config"], row["spec"])):
         raise PermissionError
     if not row["bound"] and row["role"] != "admin":
         raise PermissionError
@@ -84,13 +89,11 @@ def allowed(db, uid, directory, agent, *, write=False, execute=True):
         if row["archived"]
         else "目录已解除 Agent 绑定"
         if not row["bound"]
-        else "目录写入权限已撤销"
-        if write and not row["writable"]
         else "Agent 已停用或归档"
         if not spec["enabled"] or spec["archived"]
-        else row["error"] or capability(row)
+        else row["error"] or capability(row, spec.get("engine", "codex"))
     )
-    if execute and reason:
+    if reason:
         raise ValueError(reason)
     row["reason"] = reason
     return row
@@ -108,11 +111,12 @@ def verify(db, uid, req, *, admission=False):
     if session["archived"]:
         raise ValueError("会话已归档")
     write = req["project_write"]
-    if write != (session["writable"] and req["mode"] == "direct"):
+    # A frozen read-only request from a pre-upgrade session stays read-only.
+    if (write and req["mode"] != "direct") or (
+        not write and session["writable"] and req["mode"] == "direct"
+    ):
         raise PermissionError
-    directory = allowed(
-        db, uid, session["directory_id"], session["agent_id"], write=write
-    )
+    directory = allowed(db, uid, session["directory_id"], session["agent_id"])
     if directory["identity"] != req["directory_identity"]:
         raise ValueError("目录身份变化，请核对后新建会话")
     if admission and write:
@@ -136,7 +140,8 @@ def verify(db, uid, req, *, admission=False):
 
 def available_host(db, host_id):
     h = db.execute(
-        f"SELECT h.config,h.health,{ONLINE} online FROM hosts h WHERE h.id=%s",
+        f"""SELECT h.config,h.health,{ONLINE} online,l.version AS worker_version
+        FROM hosts h LEFT JOIN worker_links l ON l.host_id=h.id WHERE h.id=%s""",
         (host_id,),
     ).fetchone()
     if not h:
@@ -149,7 +154,11 @@ def available_host(db, host_id):
 def check_request(store, uid, host_id, path, write):
     with store.session() as db:
         guard_admin(db, {"uid": uid})
-        available_host(db, host_id)
+        host = available_host(db, host_id)
+        if (not path.startswith("/") or ".." in path.split("/")) and int(
+            host["worker_version"].split(".")[1]
+        ) < 2:
+            raise ValueError("请升级到 Worker 2.2.0 或填写不含 .. 的绝对路径")
         db.execute(
             "DELETE FROM directory_checks WHERE created_at<now()-interval '1 minute'"
         )
@@ -166,7 +175,7 @@ def check_request(store, uid, host_id, path, write):
 
 async def validate_path(store, uid, host_id, path, write):
     key = await asyncio.to_thread(
-        check_request, store, uid, host_id, check_path(path), write
+        check_request, store, uid, host_id, check_path(path, shorthand=True), write
     )
 
     def read():
@@ -206,7 +215,7 @@ def directory_list(db, user, archived, key=None):
     ).fetchall()
     result = []
     for row in rows:
-        if not visible(row, person) or not visible(row["config"], person):
+        if not visible(row["config"], person):
             continue
         agents = [a["id"] for a in row["agents"] or [] if visible(a["config"], person)]
         if not agents and not admin:
@@ -219,8 +228,6 @@ def directory_list(db, user, archived, key=None):
                 "alias",
                 "path",
                 "archived",
-                "shared",
-                "writable",
                 "online",
                 "running",
             )
@@ -228,7 +235,6 @@ def directory_list(db, user, archived, key=None):
         result.append(
             dict(
                 data,
-                users=row["users"] if admin else [],
                 agent_ids=agents,
                 reason=row["error"] or capability(row),
             )
@@ -260,27 +266,40 @@ def save_directory(store, user, body, key, result):
             ).fetchone()
             if not old or (old["host_id"], old["path"]) != (body.host_id, body.path):
                 raise ValueError("不能更改主机或目录路径，请新增目录")
-        if not body.agent_ids and not body.archived and not old:
+        if not body.agent_ids and not old:
             raise ValueError("请选择至少一个 Agent")
-        if db.execute(
-            "SELECT count(*) n FROM agents WHERE host_id=%s AND id=ANY(%s)",
+        selected = db.execute(
+            "SELECT id,config FROM agents WHERE host_id=%s AND id=ANY(%s)",
             (body.host_id, body.agent_ids),
-        ).fetchone()["n"] != len(body.agent_ids):
+        ).fetchall()
+        if len(selected) != len(body.agent_ids):
             raise ValueError("请选择同一主机上的 Agent，不能重复绑定")
-        if db.execute(
-            "SELECT count(*) n FROM users WHERE id=ANY(%s)", (body.users,)
-        ).fetchone()["n"] != len(body.users):
-            raise ValueError("授权用户不存在或重复")
         if result:
             if result["error"]:
                 raise ValueError(result["error"])
-            available_host(db, body.host_id)
             verify_link(db, body.host_id, result)
-            if old and (old["identity"], old["path"]) != (
-                result["identity"],
-                result["path"],
+        # Allow archiving and unbinding offline. New bindings need a current probe.
+        previous = (
+            {
+                r["agent_id"]
+                for r in db.execute(
+                    "SELECT agent_id FROM directory_agents WHERE directory_id=%s",
+                    (key,),
+                )
+            }
+            if old
+            else set()
+        )
+        added = [a["config"] for a in selected if a["id"] not in previous]
+        if added:
+            engines = available_engines(available_host(db, body.host_id)["health"])
+            if any(
+                not a["enabled"]
+                or a["archived"]
+                or a.get("engine", "codex") not in engines
+                for a in added
             ):
-                raise ValueError("目录已变化，不能替换原目录")
+                raise ValueError("所选 CLI 已不可用，请刷新主机后重新选择")
         if not old:
             if (
                 db.execute(
@@ -295,20 +314,10 @@ def save_directory(store, user, body, key, result):
                 VALUES(%s,%s,%s) RETURNING id""",
                 (body.host_id, result["path"], result["identity"]),
             ).fetchone()["id"]
-        elif body.writable and not old["writable"] and not result:
-            raise ValueError("启用写入前请重新校验")
         db.execute(
-            """UPDATE work_directories SET alias=%s,users=%s,shared=%s,writable=%s,
+            """UPDATE work_directories SET alias=%s,shared=true,users='{}',writable=true,
                 archived=%s,error=CASE WHEN %s THEN '' ELSE error END WHERE id=%s""",
-            (
-                scrub(body.alias.strip()),
-                body.users,
-                body.shared,
-                body.writable,
-                body.archived,
-                result is not None,
-                key,
-            ),
+            (scrub(body.alias.strip()), body.archived, result is not None, key),
         )
         db.execute("DELETE FROM directory_agents WHERE directory_id=%s", (key,))
         db.execute(
@@ -323,9 +332,6 @@ def save_directory(store, user, body, key, result):
             key,
             {
                 "agents": body.agent_ids,
-                "shared": body.shared,
-                "users": body.users,
-                "write": body.writable,
                 "archived": body.archived,
             },
         )
@@ -335,9 +341,7 @@ def save_directory(store, user, body, key, result):
 @router.post("")
 async def add(request: Request, user: Admin, body: Directory):
     store = request.app.state.store
-    result = await validate_path(
-        store, user["uid"], body.host_id, body.path, body.writable
-    )
+    result = await validate_path(store, user["uid"], body.host_id, body.path, True)
     return await asyncio.to_thread(save_directory, store, user, body, None, result)
 
 
@@ -345,17 +349,7 @@ async def add(request: Request, user: Admin, body: Directory):
 async def edit(key: int, request: Request, user: Admin, body: Directory):
     store = request.app.state.store
 
-    def upgrading():
-        with store.session() as db:
-            old = db.execute(
-                "SELECT writable FROM work_directories WHERE id=%s", (key,)
-            ).fetchone()
-            return old and not old["writable"] and body.writable
-
-    result = None
-    if await asyncio.to_thread(upgrading):
-        result = await validate_path(store, user["uid"], body.host_id, body.path, True)
-    return await asyncio.to_thread(save_directory, store, user, body, key, result)
+    return await asyncio.to_thread(save_directory, store, user, body, key, None)
 
 
 @router.post("/{key}/validate")
@@ -372,9 +366,7 @@ async def recheck(key: int, request: Request, user: Admin):
             return row
 
     old = await asyncio.to_thread(load)
-    result = await validate_path(
-        store, user["uid"], old["host_id"], old["path"], old["writable"]
-    )
+    result = await validate_path(store, user["uid"], old["host_id"], old["path"], True)
     error = result["error"]
     if not error and (result["identity"], result["path"]) != (
         old["identity"],

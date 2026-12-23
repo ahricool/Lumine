@@ -7,6 +7,46 @@ import sys
 import pytest
 
 
+def test_directory_shorthand_on_worker(tmp_path, monkeypatch):
+    from lumine.project_tools import ProjectError, validate
+
+    root = tmp_path.resolve()
+    home = root / "home"
+    repo = home / "项目 A"
+    repo.mkdir(parents=True)
+    (home / "child").mkdir()
+    (home / "link").symlink_to(home / "child")
+    (home / ".ssh").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LUMINE_PROJECT_ROOTS", str(root))
+    monkeypatch.chdir(root)
+    for entry in ("~", ".", "~/child/.."):
+        assert validate(entry, False) == validate(str(home), False)
+    assert validate("..", False) == validate(str(root), False)
+    for entry in (
+        "~/项目 A",
+        "./项目 A",
+        "项目 A",
+        "../home/项目 A",
+        "~/child/../项目 A",
+        str(home / "child/../项目 A"),
+    ):
+        assert validate(entry, True) == validate(str(repo), True)
+    for entry in (
+        "",
+        "~other",
+        "//",
+        "../..",
+        "~/link/..",
+        "~/.ssh/..",
+        "~/missing/..",
+        "/..",
+        "bad\npath",
+    ):
+        with pytest.raises(ProjectError):
+            validate(entry, False)
+
+
 def test_project_scope_and_replacement(tmp_path, monkeypatch):
     from lumine.project_tools import Project, ProjectError, validate
 
@@ -71,6 +111,8 @@ def test_tool_authorization(tmp_path):
                 assert (repo / "README.md").read_text() == ("new" if write else "old")
                 assert outside.read_text() == "private"
                 assert not (await project.tool("run_tests", {"command": "foo"}))[1]
+                assert not (await project.tool([], {}))[1]
+                assert not (await project.tool("read_file", {"path": []}))[1]
 
     asyncio.run(check())
 
