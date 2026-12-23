@@ -24,9 +24,16 @@ const pendingReview = computed(() => lastReply.value && uncertain(lastReply.valu
 const paused = computed(() => lastReply.value?.state === 'paused')
 const disabled = computed(() => !chat.value || !!chat.value.reason || chat.value.archived)
 const target = computed(() => p.data.hosts.find((h) => h.id === chat.value?.host_id))
-watch([() => target.value?.online, () => target.value?.health.projects], () => {
-  if (chat.value) sync()
-})
+watch(
+  [
+    () => target.value?.online,
+    () => target.value?.health.projects,
+    () => target.value?.health.engines?.[chat.value?.engine || 'codex'],
+  ],
+  () => {
+    if (chat.value) sync()
+  },
+)
 
 function promptReadme() {
   p.view.draft = '阅读当前项目的 README，总结启动步骤'
@@ -176,7 +183,6 @@ defineExpose({ sync })
           <span class="badge" :class="{ ok: chat.state === 'completed', warn: !!chat.reason }">{{
             chat.archived ? '已归档' : label(chat.state, data.states)
           }}</span>
-          <span class="badge" :class="{ warn: chat.writable }">{{ chat.writable ? '可写' : '只读' }}</span>
           <div class="location" tabindex="0" :title="chat.path">{{ chat.path }}</div>
         </div>
         <div class="inline">

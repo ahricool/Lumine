@@ -111,7 +111,7 @@ class Agent:
                     task.update(model=model, codex_provider=provider)
                 elif (task["model"], task["codex_provider"]) != (model, provider):
                     raise ModelError(
-                        "宿主机 Codex 默认模型或服务已切换，请恢复原设置或新建任务。"
+                        "宿主机 CLI 默认模型或服务已切换，请恢复原设置或新建任务。"
                     )
             report(task, model, None)
             return scrub(answer)

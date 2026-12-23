@@ -43,12 +43,25 @@ async function enter(width, hash = '') {
   await btn(page, '工作台').waitFor()
   return page
 }
-async function add(page, host, folder, alias) {
-  await btn(page, '主机').click()
-  const card = page.locator('article').filter({ hasText: host.name })
-  await btn(card, '添加目录').click()
+async function add(page, host, folder, alias, workbench = false) {
+  if (workbench) {
+    await btn(page, '工作台').click()
+    await btn(page, '添加目录').click()
+  } else {
+    await btn(page, '主机').click()
+    const card = page.locator('article').filter({ hasText: host.name })
+    await btn(card, '添加目录').click()
+  }
   const dialog = page.locator('dialog[open]')
+  if (workbench) {
+    const picker = dialog.getByRole('combobox', { name: '所属主机' })
+    await picker.selectOption(String(east.id))
+    await field(dialog, Object.keys(east.agents)[0]).check()
+    await picker.selectOption(String(host.id))
+    await dialog.getByRole('checkbox', { checked: true }).waitFor({ state: 'detached' })
+  }
   assert.equal(await dialog.getByRole('combobox', { name: '所属主机' }).inputValue(), String(host.id))
+  assert.doesNotMatch(await dialog.innerText(), /目录授权|允许项目写入/)
   await field(dialog, '项目路径').fill('/projects/' + folder)
   await field(dialog, '目录别名').fill(alias)
   for (const name of Object.keys(host.agents)) await field(dialog, name).check()
@@ -59,12 +72,15 @@ async function add(page, host, folder, alias) {
   const res = await saved
   assert.ok(res.ok(), await res.text())
   await dialog.waitFor({ state: 'hidden' })
-  return (await res.json()).id
+  const result = await res.json()
+  assert.deepEqual(result.agent_ids.toSorted(), Object.values(host.agents).toSorted())
+  return result.id
 }
 async function create(page, directory, agent) {
   await page.locator('[data-directory-id="' + directory + '"] .directory-open').click()
   await btn(field(page, '会话'), '新建会话').click()
   const dialog = page.locator('dialog[open]')
+  assert.doesNotMatch(await dialog.innerText(), /允许本次会话写入|只读会话/)
   await field(dialog, '会话 Agent').selectOption(String(agent))
   const saved = page.waitForResponse(
     (r) => r.url().endsWith('/api/sessions') && r.request().method() === 'POST',
@@ -79,6 +95,7 @@ async function create(page, directory, agent) {
 }
 async function send(page, session, content) {
   await composer(page).fill(content)
+  await page.getByRole('button', {name: '发送', exact: true, disabled: false}).waitFor()
   const req = page.waitForResponse(
     (r) => r.url().endsWith('/api/sessions/' + session + '/messages') && r.request().method() === 'POST',
   )
@@ -121,7 +138,7 @@ async function capture(page, width, name = '') {
 try {
   const p = await enter(1366)
   const eastId = await add(p, east, 'app', '应用服务')
-  const westId = await add(p, west, 'app', '应用服务')
+  const westId = await add(p, west, 'app', '应用服务', true)
   const docs = await add(p, east, 'docs', '部署手册')
   const a = Object.values(east.agents)
   const b = Object.values(west.agents)
@@ -129,7 +146,7 @@ try {
     agent = field(p, '工作台 Agent')
   await host.selectOption(String(east.id))
   await agent.selectOption(String(a[0]))
-  assert.equal(await agent.locator('option').count(), 3)
+  assert.equal(await agent.locator('option').count(), 4)
   // The filter controls mount before the directory request completes.
   await p.locator('[data-directory-id="' + docs + '"]').waitFor()
   assert.equal(await p.locator('[data-directory-id]').count(), 2)
@@ -209,6 +226,9 @@ try {
   await agent.selectOption(String(a[1]))
   const third = await create(p, docs, a[1])
   await checkReply(p, await send(p, third, '读一下 README。'), 'EAST · docs')
+  await agent.selectOption(String(a[2]))
+  const fourth = await create(p, docs, a[2])
+  await checkReply(p, await send(p, fourth, 'LAB_WRITE'), '已写入')
   await agent.selectOption(String(a[0]))
   await p.locator('[data-directory-id="' + eastId + '"] .directory-open').click()
   await sessionButton(p, other).click()

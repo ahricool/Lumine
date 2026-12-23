@@ -165,6 +165,7 @@ def test_ssh_to_worker_and_explicit_upgrade(dsn, sign_in, tmp_path, monkeypatch)
     for name in [
         "src/lumine/worker.py",
         "src/lumine/project_codex.py",
+        "src/lumine/cli_turn.py",
         "src/lumine/project_tools.py",
         "src/lumine/probe.py",
         "src/lumine/codex_host.py",
@@ -316,9 +317,11 @@ def test_ssh_to_worker_and_explicit_upgrade(dsn, sign_in, tmp_path, monkeypatch)
                 assert h["health"]["version"] == "1.2.3" and len(calls) == 1
                 pidfile = next(home.glob("svr/*/.worker.pid"))
                 original = pidfile.read_text()
-                agent = (
-                    await c.post("/api/agents", json={"name": "A", "host_id": host})
-                ).json()["id"]
+                agent = next(
+                    a["id"]
+                    for a in (await c.get("/api/overview")).json()["agents"]
+                    if a["host_id"] == host and a["engine"] == "codex"
+                )
                 await until(c, await submit(c, agent), ["completed"])
                 active = await submit(c, agent, "SLOW")
                 await until(c, active, ["running"])

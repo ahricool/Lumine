@@ -3,9 +3,6 @@ export type DirectoryInput = {
   path: string
   alias: string
   agent_ids: number[]
-  users: number[]
-  shared: boolean
-  writable: boolean
   archived: boolean
 }
 export interface Directory extends DirectoryInput {
@@ -22,13 +19,13 @@ export interface Chat {
   title: string
   pinned: boolean
   archived: boolean
-  writable: boolean
   updated_at: string
   state: string
   reason: string
   path: string
   host_name: string
   agent_name: string
+  engine: string
 }
 export interface ChatMessage {
   id: number

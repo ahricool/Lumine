@@ -363,7 +363,15 @@ class Scheduler:
                 continue
             if not visible(cfg, user) or not visible(spec, user):
                 continue
-            if req["runtime"] and req["runtime"] != cfg["runtime"]:
+            engine = spec.get("engine", cfg["runtime"])
+            if (
+                not req["runtime"]
+                and not req["agent_id"]
+                and engine in ("agy", "claude")
+            ):
+                # Never redirect automatic Codex jobs to a different provider.
+                continue
+            if req["runtime"] and req["runtime"] != engine:
                 reasons.append("Runtime 不匹配")
                 continue
             if not set(req["tags"] or []).issubset(cfg["tags"] + spec["tags"]):
@@ -512,7 +520,11 @@ class Scheduler:
                     "agent": spec,
                     "workspace_id": req["workspace_id"],
                     "model": runtime.client.name,
-                    "version": h["health"].get("version"),
+                    "version": (
+                        h["health"].get("engines", {}).get(spec["engine"])
+                        if spec.get("engine") in ("agy", "claude")
+                        else h["health"].get("version")
+                    ),
                     "signature": signature,
                     "seconds": seconds,
                     "calls": min(spec["calls"], req["call_limit"] or 10000),
@@ -618,7 +630,15 @@ class Scheduler:
             db.execute(
                 "UPDATE task_runs SET state='starting' WHERE id=%s", (row["id"],)
             )
-            event(db, row, "starting", "启动 " + row["snapshot"]["host"]["runtime"])
+            event(
+                db,
+                row,
+                "starting",
+                "启动 "
+                + row["snapshot"]["agent"].get(
+                    "engine", row["snapshot"]["host"]["runtime"]
+                ),
+            )
         with self.fenced(lease) as (db, row):
             if row["state"] != "starting":
                 return False

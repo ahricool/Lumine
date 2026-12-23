@@ -3,7 +3,7 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { ChevronLeft, RefreshCw } from 'lucide-vue-next'
 import { account, request } from './account'
 import { type Overview, type Member, type Config, type Audit, when, fmt } from './platform'
-const p = defineProps<{ data: Overview }>()
+defineProps<{ data: Overview }>()
 const emit = defineEmits<{ back: []; refresh: [] }>()
 const members = ref<Member[]>([]),
   selected = ref(0),
@@ -24,8 +24,6 @@ function pick() {
 function has(c: Config) {
   return !!user.value && (user.value.role === 'admin' || c.shared || c.users.includes(selected.value))
 }
-const hostAllowed = (id: number) =>
-  p.data.hosts.some((h) => h.id === id && !h.config.archived && has(h.config))
 const name = (id: number) => members.value.find((u) => u.id === id)?.username || '#' + id
 function scope(config?: Partial<Config & Member>) {
   if (!config) return '—'
@@ -126,29 +124,25 @@ onMounted(() => perform())
     <article class="panel pad">
       <h2>资源授权</h2>
       <p>
-        普通用户需同时获得主机和 Agent 授权。撤权后停止新分配，已领取的 Run
+        普通用户可读写已授权主机的工作目录。撤权后停止新分配，已领取的 Run
         继续至结束。共享状态在资源编辑中调整。
       </p>
       <p v-if="!user.enabled" class="negative">账号已停用，所有资源暂不可用。</p>
-      <template v-for="kind in ['hosts', 'agents'] as const">
-        <h3>{{ kind === 'hosts' ? '主机' : 'Agent' }}</h3>
-        <div class="row event" v-for="x in data[kind].filter((x) => !x.config.archived)" :key="kind + x.id">
-          <strong>{{ x.config.name }}</strong>
-          <small>{{ x.config.shared ? '共享' : x.config.users.length ? '指定用户' : '管理员专用' }}</small>
-          <span v-if="!user.enabled || !x.config.enabled">已停用</span>
-          <span v-else-if="!has(x.config)">未授权</span>
-          <span v-else-if="'host_id' in x && !hostAllowed(x.host_id)" class="negative">缺少主机权限</span>
-          <span v-else class="accent">已授权</span>
-          <button
-            class="link push"
-            v-if="user.role === 'user' && !x.config.shared"
-            :disabled="busy"
-            @click="grant(kind, x.id, !has(x.config))"
-          >
-            {{ has(x.config) ? '撤销' : '授权' }}
-          </button>
-        </div>
-      </template>
+      <div class="row event" v-for="x in data.hosts.filter((x) => !x.config.archived)" :key="x.id">
+        <strong>{{ x.config.name }}</strong>
+        <small>{{ x.config.shared ? '共享' : x.config.users.length ? '指定用户' : '管理员专用' }}</small>
+        <span v-if="!user.enabled || !x.config.enabled">已停用</span>
+        <span v-else-if="!has(x.config)">未授权</span>
+        <span v-else class="accent">已授权</span>
+        <button
+          class="link push"
+          v-if="user.role === 'user' && !x.config.shared"
+          :disabled="busy"
+          @click="grant('hosts', x.id, !has(x.config))"
+        >
+          {{ has(x.config) ? '撤销' : '授权' }}
+        </button>
+      </div>
     </article>
   </div>
   <article class="panel pad section">

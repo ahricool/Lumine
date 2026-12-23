@@ -188,7 +188,9 @@ defineExpose({ show })
           <label
             >Agent<select v-model="f.agent_id">
               <option :value="null">自动选择 Agent</option>
-              <option v-for="a in candidates" :value="a.id">{{ a.config.name }} · {{ a.status }}</option>
+              <option v-for="a in candidates" :value="a.id">
+                {{ a.config.name }} · {{ data.hosts.find((h) => h.id === a.host_id)?.config.name }} · {{ a.status }}
+              </option>
             </select></label
           >
         </div>
@@ -246,6 +248,8 @@ defineExpose({ show })
             >Runtime<select v-model="f.runtime">
               <option :value="null">不限</option>
               <option value="codex">Codex</option>
+              <option value="agy">Antigravity (agy)</option>
+              <option value="claude">Claude Code</option>
               <option value="api">外部 API</option>
             </select></label
           ><label>模型名称<input v-model="f.model_filter" placeholder="不限" /></label>

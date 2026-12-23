@@ -238,9 +238,11 @@ class Project:
     async def tool(self, name, args):
         self.check()
         if (
-            name not in self.fields
+            not isinstance(name, str)
+            or name not in self.fields
             or not isinstance(args, dict)
             or args.keys() != self.fields[name]
+            or not all(isinstance(v, str) for v in args.values())
         ):
             return "未授权的工具或参数不合法", False
         if name == "run_tests":

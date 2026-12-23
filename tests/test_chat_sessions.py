@@ -2,6 +2,7 @@
 
 import json
 import secrets
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -47,10 +48,8 @@ def talk(c, path, content):
     return res["task_id"]
 
 
-def chat(c, directory, agent=2, write=False):
-    session = post(
-        c, "sessions", directory_id=directory, agent_id=agent, writable=write
-    )
+def chat(c, directory, agent=2):
+    session = post(c, "sessions", directory_id=directory, agent_id=agent)
     return "sessions/" + str(session["id"])
 
 
@@ -77,9 +76,6 @@ def project(dsn, tmp_path, monkeypatch):
             "path": str(repo),
             "alias": "repo",
             "agent_ids": [2, 3],
-            "writable": True,
-            "users": [],
-            "shared": False,
             "archived": False,
         }
         assert not get(c, "directories")["directories"]
@@ -162,12 +158,32 @@ def test_concurrent_submission_stream_reconnect_restart_and_context(project):
     assert len(earlier) == 4 and earlier[-1]["id"] < cursor
 
 
+def test_new_messages_in_pre_upgrade_session_can_write(project, dsn):
+    c, directory, _, repo, _, _ = project
+    path = chat(c, directory)
+    with psycopg.connect(dsn) as db:
+        db.execute(
+            "UPDATE chat_sessions SET writable=false WHERE directory_id=%s",
+            (directory,),
+        )
+        db.execute(
+            "UPDATE work_directories SET writable=false, shared=false WHERE id=%s",
+            (directory,),
+        )
+    done(c, talk(c, path, "LAB_WRITE"))
+    assert (repo / "README.md").read_text() == "fixture-README.md!"
+
+
 def test_writes_serialized_cancelled_and_unknown_not_replayed(project):
     c, directory, _, repo, workers, _ = project
-    read = chat(c, directory)
-    done(c, talk(c, read, "LAB_WRITE"))
-    assert (repo / "README.md").read_text() == "fixture-README.md"
-    a, b = chat(c, directory, 2, True), chat(c, directory, 3, True)
+    assert (
+        c.post(
+            "/api/sessions",
+            json={"directory_id": directory, "agent_id": 2, "writable": False},
+        ).status_code
+        == 422
+    )
+    a, b = chat(c, directory, 2), chat(c, directory, 3)
     x, y = talk(c, a, "LAB_WRITE"), talk(c, b, "LAB_WRITE")
     done(c, x)
     done(c, y)
@@ -179,7 +195,7 @@ def test_writes_serialized_cancelled_and_unknown_not_replayed(project):
     post(c, f"tasks/{key}/cancel")
     done(c, key, "cancelled")
     # Drop the Worker after a real in-flight delta. A second Worker remains online.
-    lost = chat(c, directory, 3, True)
+    lost = chat(c, directory, 3)
     key = talk(c, lost, "LAB_SLOW")
     event(c, lost, "text")
     workers[0].kill()
@@ -232,8 +248,6 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
             "UPDATE users SET password_hash=%s, quota=0 WHERE role='user' RETURNING id",
             (hash_password(password),),
         ).fetchone()[0]
-    for resource in ["hosts", "agents"]:
-        post(c, f"users/{uid}/access", resource=resource, key=2, allowed=True)
     with httpx.Client(
         base_url=c.base_url, headers={"X-Lumine": "agent"}, trust_env=False
     ) as guest:
@@ -241,12 +255,12 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
         assert get(guest, "directories")["directories"] == []
         params = {"directory_id": directory, "agent_id": 2}
         assert guest.post("/api/sessions", json=params).status_code in (403, 404)
-        post(c, f"directories/{directory}", **dict(cfg, users=[uid]))
+        post(c, f"users/{uid}/access", resource="hosts", key=2, allowed=True)
         path = chat(guest, directory)
         assert c.get("/api/" + path).status_code in (403, 404)
         key = talk(guest, path, "LAB_READ")
         assert get(guest, f"tasks/{key}")["state"] == "queued"
-        post(c, f"directories/{directory}", **cfg)
+        post(c, f"users/{uid}/access", resource="hosts", key=2, allowed=False)
         assert guest.post("/api/sessions", json=params).status_code in (403, 404)
         post(c, f"users/{uid}", role="user", enabled=True, quota=2)
         result = wait(
@@ -262,7 +276,7 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
 
 def test_frozen_rsi_keeps_a_single_card_and_returns_answer(project):
     c, directory, _, _, _, _ = project
-    path = chat(c, directory, write=True)
+    path = chat(c, directory)
     done(c, talk(c, path, "LAB_READ"))
     selected = get(c, path)["messages"][-1]["id"]
     payload = {
@@ -343,7 +357,7 @@ def test_invalidated_path_retry_legacy_worker_and_archive(project, dsn):
 
 def test_writer_waits_for_manual_review_even_after_process_exit(project, dsn):
     c, directory, _, repo, _, _ = project
-    a, b = chat(c, directory, 2, True), chat(c, directory, 3, True)
+    a, b = chat(c, directory, 2), chat(c, directory, 3)
     key = talk(c, a, "LAB_LOST")
     pending = done(c, key, "waiting")
     assert pending["unresolved"]
@@ -408,7 +422,7 @@ def test_project_is_independent_of_text_scratch_root_and_freezes_user_input(
 
 def test_confirmed_retry_keeps_previous_file_record(project):
     c, directory, _, repo, _, _ = project
-    path = chat(c, directory, write=True)
+    path = chat(c, directory)
     key = talk(c, path, "LAB_LOST")
     pending = done(c, key, "waiting")
     old = get(c, path)["messages"][-1]
@@ -444,3 +458,108 @@ def test_paused_direct_can_resume_before_next_question(project):
     done(c, task)
     done(c, post(c, path + "/messages", **other)["task_id"])
     assert len(get(c, path)["messages"]) == 4
+
+
+def test_discovered_cli_sessions_and_default_writes(dsn, tmp_path):
+    repo = tmp_path.resolve()
+    (repo / "README.md").write_text("sandbox transcript")
+    paths = {
+        k: str(shutil.copy(Path(__file__).with_name("stream_cli.py"), repo / k))
+        for k in ("agy", "claude")
+    }
+    with lab(
+        dsn,
+        port(),
+        real_cli=Path(__file__).with_name("chat_cli.py").resolve(),
+        project_roots=str(repo),
+        cli_paths=paths,
+    ) as (c, _, _):
+
+        def inventory():
+            return {
+                a["engine"]: a["id"]
+                for a in get(c, "overview")["agents"]
+                if a["host_id"] == 2
+            }
+
+        ids = inventory()
+        assert set(ids) == {"agy", "claude", "codex"}
+        post(c, "hosts/2/probe")
+        assert ids == inventory()
+        cfg = {"host_id": 2, "agent_ids": list(ids.values()), "path": str(repo)}
+        directory = post(c, "directories", **cfg)["id"]
+        for engine in paths:
+            path = chat(c, directory, ids[engine])
+            assert get(c, path)["session"]["engine"] == engine
+            key = talk(c, path, "LAB_WRITE")
+            task = done(c, key)
+            assert task["actual_model"] == engine + "-test"
+            run = get(c, f"tasks/{key}/runs")[0]
+            assert run["usage"][0]["runtime"] == engine
+            assert run["snapshot"]["model_config"]["provider"] == engine
+            assert run["snapshot"]["version"] == "2.1.337"
+            assert (repo / "result.txt").read_text() == "sandbox transcript"
+            (repo / "result.txt").unlink()
+            messages = get(c, path)["messages"]
+            assert [e["kind"] for e in messages[-1]["events"]] == ["tool", "file"]
+            done(c, talk(c, path, "LAB_ESCAPE"))
+            assert get(c, path)["messages"][-1]["content"] == "denied"
+            params = {
+                "client_id": str(uuid4()),
+                "message_ids": [messages[-1]["id"]],
+                "goal": "summarize",
+                "criteria": "ok",
+                "budget": 3,
+                "rounds": 1,
+            }
+            key = post(c, path + "/rsi", **params)["task_id"]
+            assert done(c, key)["calls"] == 8
+            assert not (repo / "result.txt").exists()
+        # A stale form may still include a CLI that the Worker no longer sees.
+        post(c, f"directories/{directory}", **dict(cfg, agent_ids=[ids["codex"]]))
+        Path(paths["claude"]).unlink()
+        assert "claude" not in post(c, "hosts/2/probe")["engines"]
+        stale = c.post(f"/api/directories/{directory}", json=cfg)
+        assert stale.status_code == 409 and "CLI" in stale.text
+        response = c.post(
+            "/api/" + path + "/messages",
+            json={"content": "no fallback", "client_id": str(uuid4())},
+        )
+        assert response.status_code == 409
+        assert get(c, path)["messages"]
+
+
+def test_sole_cli_removed_and_reinstalled(dsn, tmp_path):
+    repo = tmp_path.resolve()
+    cli = repo / "fixture"
+    shutil.copy(Path(__file__).with_name("stream_cli.py"), cli)
+    (repo / "README.md").write_text("fixture")
+    with lab(
+        dsn,
+        port(),
+        real_cli=repo / "missing",
+        project_roots=str(repo),
+        cli_paths={"agy": str(cli)},
+    ) as (c, _, _):
+        agent = next(a for a in get(c, "overview")["agents"] if a["host_id"] == 2)
+        assert agent["engine"] == "agy" and agent["available"]
+        cfg = {"host_id": 2, "agent_ids": [agent["id"]], "path": str(repo)}
+        d = post(c, "directories", **cfg)["id"]
+        path = chat(c, d, agent["id"])
+        cli.rename(repo / "removed")
+        assert not post(c, "hosts/2/probe")["engines"]
+        assert get(c, path)["session"]["reason"]
+        assert (
+            c.post(
+                "/api/" + path + "/messages",
+                json={"client_id": str(uuid4()), "content": "no fallback"},
+            ).status_code
+            == 409
+        )
+        (repo / "removed").rename(cli)
+        assert post(c, "hosts/2/probe")["engines"] == {"agy": "2.1.337"}
+        assert not get(c, path)["session"]["reason"]
+        key = talk(c, path, "LAB_WRITE LAB_LOST")
+        assert done(c, key, "waiting")["unresolved"]
+        assert (repo / "result.txt").read_text() == "fixture"
+        assert c.post(f"/api/tasks/{key}/retry", json={}).status_code == 409

@@ -78,6 +78,13 @@ def main():
     version = output(os.path.expanduser(req["path"]), "--version")
     match = re.search(r"\b\d+(?:\.\d+)+[\w.-]*", version)
     result["version"] = match[0][:50] if match else None
+    if "engines" in req:
+        result["engines"] = {}
+        for name, cli in req["engines"].items():
+            if cli and (
+                v := re.search(r"\b\d+(?:\.\d+)+[\w.-]*", output(cli, "--version"))
+            ):
+                result["engines"][name] = v[0][:50]
     missing = [
         name
         for key, name in (

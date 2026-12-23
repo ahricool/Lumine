@@ -14,7 +14,14 @@ from . import provision
 from .auth import User, current_user
 from .calls import call_capacity
 from .inventory import readiness, resources
-from .resources import AgentSpec, Name, Strategy, scrub, visible, without_legacy_pool
+from .resources import (
+    Name,
+    Strategy,
+    ensure_engines,
+    scrub,
+    visible,
+    without_legacy_pool,
+)
 from .runtime import build
 from .signals import notify
 from .store import STATES
@@ -111,7 +118,7 @@ def grants(cfg):
 
 
 class Grant(BaseModel):
-    resource: Literal["hosts", "agents"]
+    resource: Literal["hosts"]
     key: int
     allowed: bool
 
@@ -168,104 +175,77 @@ def configure(request, user, table, body, key):
             ).fetchone()
             if not old:
                 raise HTTPException(404, "资源不存在")
-        if table == "hosts":
-            if (body.runtime == "api") != (body.transport == "http"):
-                raise ValueError("Runtime 与连接方式不匹配")
+        if (body.runtime == "api") != (body.transport == "http"):
+            raise ValueError("Runtime 与连接方式不匹配")
+        if (
+            body.reference == "ENV"
+            and (
+                body.transport == "ssh"
+                or request.app.state.runner.agent.provider == "codex"
+            )
+            and (body.enabled or not body.archived)
+        ):
+            raise ValueError("默认 SSH 执行已停用，请手动新增 Worker")
+        if body.transport == "ssh" and not body.address:
+            raise ValueError("请填写 SSH 地址")
+        if (
+            body.reference == "ENV" or (old and old["config"]["reference"] == "ENV")
+        ) and (
+            not old
+            or any(
+                old["config"][k] != cfg[k]
+                for k in ("runtime", "transport", "address", "port", "reference")
+            )
+        ):
+            raise ValueError("默认连接参数由 .env 管理")
+        if db.execute(
+            "SELECT 1 FROM hosts WHERE config->>'reference'=%s AND id<>%s",
+            (body.reference, key or 0),
+        ).fetchone():
+            raise ValueError("每台主机需要独立的凭据引用")
+        if old:
+            changed = any(
+                old["config"][k] != cfg[k]
+                for k in ("runtime", "transport", "address", "port", "reference")
+            )
             if (
-                body.reference == "ENV"
-                and (
-                    body.transport == "ssh"
-                    or request.app.state.runner.agent.provider == "codex"
-                )
-                and (body.enabled or not body.archived)
-            ):
-                raise ValueError("默认 SSH 执行已停用，请手动新增 Worker")
-            if body.transport == "ssh" and not body.address:
-                raise ValueError("请填写 SSH 地址")
-            if (
-                body.reference == "ENV" or (old and old["config"]["reference"] == "ENV")
-            ) and (
-                not old
-                or any(
-                    old["config"][k] != cfg[k]
-                    for k in ("runtime", "transport", "address", "port", "reference")
-                )
-            ):
-                raise ValueError("默认连接参数由 .env 管理")
-            if db.execute(
-                "SELECT 1 FROM hosts WHERE config->>'reference'=%s AND id<>%s",
-                (body.reference, key or 0),
-            ).fetchone():
-                raise ValueError("每台主机需要独立的凭据引用")
-            if old:
-                changed = any(
-                    old["config"][k] != cfg[k]
-                    for k in ("runtime", "transport", "address", "port", "reference")
-                )
-                if (
-                    changed
-                    and db.execute(
-                        "SELECT 1 FROM task_runs WHERE host_id=%s AND worker IS NOT NULL",
-                        (key,),
-                    ).fetchone()
-                ):
-                    raise ValueError("请先停止接单并等待运行结束")
-                if (
-                    changed
-                    and db.execute(
-                        "SELECT 1 FROM work_directories WHERE host_id=%s", (key,)
-                    ).fetchone()
-                ):
-                    raise ValueError("本机已登记项目，请为其他执行机新建主机")
-                if changed or body.archived or not body.enabled:
-                    db.execute("DELETE FROM worker_links WHERE host_id=%s", (key,))
-                    db.execute(
-                        "UPDATE hosts SET health='{}',checked_at=NULL WHERE id=%s",
-                        (key,),
-                    )
-                db.execute(
-                    "UPDATE hosts SET config=%s,updated_at=clock_timestamp(),probe_after=now() WHERE id=%s",
-                    (Jsonb(cfg), key),
-                )
-            else:
-                key = db.execute(
-                    "INSERT INTO hosts(config) VALUES(%s) RETURNING id", (Jsonb(cfg),)
-                ).fetchone()["id"]
-            provision.configure(db, key, body, old)
-        else:
-            host = db.execute(
-                "SELECT config FROM hosts WHERE id=%s", (body.host_id,)
-            ).fetchone()
-            if not host or host["config"]["archived"]:
-                raise ValueError("主机不存在或已归档")
-            if (
-                old
-                and old["host_id"] != body.host_id
+                changed
                 and db.execute(
-                    "SELECT 1 FROM directory_agents WHERE agent_id=%s UNION ALL SELECT 1 FROM chat_sessions WHERE agent_id=%s",
-                    (key, key),
+                    "SELECT 1 FROM task_runs WHERE host_id=%s AND worker IS NOT NULL",
+                    (key,),
                 ).fetchone()
             ):
-                raise ValueError("已绑定目录或会话的 Agent 不能迁移，请新建 Agent")
-            if body.permission != "text" or body.tools:
-                raise ValueError("请在工作目录中单独授权项目工具，普通任务仅支持文本")
-            if body.directory and (
-                host["config"]["runtime"] == "api" or ".." in body.directory.split("/")
+                raise ValueError("请先停止接单并等待运行结束")
+            if (
+                changed
+                and db.execute(
+                    "SELECT 1 FROM work_directories WHERE host_id=%s", (key,)
+                ).fetchone()
             ):
-                raise ValueError("请检查临时工作目录")
-            if old:
+                raise ValueError("本机已登记项目，请为其他执行机新建主机")
+            if changed or body.archived or not body.enabled:
+                db.execute("DELETE FROM worker_links WHERE host_id=%s", (key,))
                 db.execute(
-                    "UPDATE agents SET host_id=%s,config=%s,updated_at=clock_timestamp() WHERE id=%s",
-                    (body.host_id, Jsonb(cfg), key),
+                    "UPDATE hosts SET health='{}',checked_at=NULL WHERE id=%s",
+                    (key,),
                 )
-            else:
-                key = db.execute(
-                    "INSERT INTO agents(host_id,config) VALUES(%s,%s) RETURNING id",
-                    (body.host_id, Jsonb(cfg)),
-                ).fetchone()["id"]
             db.execute(
-                "UPDATE hosts SET probe_after=now() WHERE id=%s", (body.host_id,)
+                "UPDATE hosts SET config=%s,updated_at=clock_timestamp(),probe_after=now() WHERE id=%s",
+                (Jsonb(cfg), key),
             )
+        else:
+            key = db.execute(
+                "INSERT INTO hosts(config) VALUES(%s) RETURNING id", (Jsonb(cfg),)
+            ).fetchone()["id"]
+        provision.configure(db, key, body, old)
+        if body.reference == "ENV":
+            db.execute(
+                """UPDATE agents SET config=jsonb_set(config,'{capacity}',to_jsonb(%s::int))
+                WHERE host_id=%s AND id=(SELECT default_agent FROM scheduler_settings)""",
+                (body.capacity, key),
+            )
+        elif body.transport != "worker":
+            ensure_engines(db, key, [body.runtime])
         audit(
             db,
             user,
@@ -299,11 +279,6 @@ def deploy_worker(request: Request, user: Admin, key: int, body: DeployRequest):
         provision.enqueue(db, key, body.target)
         audit(db, user, "hosts.deploy", key, {"target": body.target})
     return {"ok": True}
-
-
-@router.post("/agents")
-def agent(request: Request, user: Admin, body: AgentSpec, key: int | None = None):
-    return configure(request, user, "agents", body, key)
 
 
 @router.post("/hosts/{key}/probe")
@@ -479,6 +454,7 @@ def overview(request: Request, user: User):
             continue
         runtime = build(request.app.state.runner.agent, h["config"], cfg)
         reason = readiness(h, cfg, runtime)
+        a["engine"] = cfg.get("engine")
         a["reason"] = reason
         a["stats"] = stats.get(a["id"], {})
         a["model"] = runtime.client.name

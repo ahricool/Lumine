@@ -20,6 +20,7 @@ export interface HostConfig extends Config {
   accepting: boolean
 }
 export interface Spec extends Config {
+  engine?: string
   host_id: number
   role: string
   prompt: string
@@ -31,6 +32,11 @@ export interface Spec extends Config {
   tools: string[]
   seconds: number
   calls: number
+}
+export const engineNames: Record<string, string> = {
+  codex: 'Codex',
+  agy: 'Antigravity (agy)',
+  claude: 'Claude Code',
 }
 export type Host = {
   id: number
@@ -62,6 +68,7 @@ export type Host = {
   created_at: string
   updated_at: string
   health: {
+    engines?: Record<string, string>
     projects?: boolean
     active?: number
     warning?: string
@@ -81,6 +88,7 @@ export type Host = {
   }
 }
 export type Agent = {
+  engine?: string
   id: number
   active: number
   config: Spec

@@ -61,6 +61,40 @@ class AgentSpec(Resource):
     tools: list[Name] = Field([], max_length=30)
 
 
+ENGINES = {
+    "codex": "Codex",
+    "agy": "Antigravity (agy)",
+    "claude": "Claude Code",
+    "api": "Chat Completions",
+}
+
+
+def ensure_engines(db, host, engines):
+    """Caller holds the host row lock. Keep IDs stable across CLI removal/reinstall."""
+    from psycopg.types.json import Jsonb
+
+    present = {
+        r["engine"]
+        for r in db.execute(
+            "SELECT config->>'engine' engine FROM agents WHERE host_id=%s", (host,)
+        )
+    }
+    for engine, label in ENGINES.items():
+        if engine in engines and engine not in present:
+            spec = AgentSpec(host_id=host, name=label, shared=True, capacity=100)
+            db.execute(
+                "INSERT INTO agents(host_id,config) VALUES(%s,%s)",
+                (host, Jsonb(dict(spec.model_dump(), engine=engine))),
+            )
+
+
+def available_engines(health):
+    # Protocol 2.1/2.2 only report the Codex version.
+    if "engines" in health:
+        return health["engines"]
+    return {"codex": health["version"]} if health.get("version") else {}
+
+
 def visible(config, user):
     return user["role"] == "admin" or config["shared"] or user["id"] in config["users"]
 

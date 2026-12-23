@@ -44,11 +44,17 @@ def test_grants_quota_and_revocation(dsn):
             "users": [2],
         }
         assert c.post("/api/hosts", json=host).json()["id"] == 2
-        a = {"name": "unit", "host_id": 2, "users": [2, 3]}
-        assert c.post("/api/agents", json=a).json()["id"] == 2
-        c.post(
-            "/api/agents", json={**a, "name": "private", "users": []}
-        ).raise_for_status()
+        # Legacy grants and references are still enforced for old tasks.
+        from psycopg.types.json import Jsonb
+
+        from lumine.resources import AgentSpec
+
+        with psycopg.connect(dsn) as db:
+            for name, users in (("unit", [2, 3]), ("private", [])):
+                db.execute(
+                    "INSERT INTO agents(host_id,config) VALUES(2,%s)",
+                    (Jsonb(AgentSpec(name=name, host_id=2, users=users).model_dump()),),
+                )
         assert login(3).is_success
         assert c.get("/api/users").status_code == 403
         assert update(2, quota=9).status_code == 403

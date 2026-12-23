@@ -215,15 +215,13 @@ def test_two_hosts_three_agents_ten_tasks_and_disconnect(
                 hosts.append(host)
                 info = await c.post(f"/api/hosts/{host}/probe")
                 assert info.json()["version"] == "1.2.3", info.text
-                for n in range(2 - i):
-                    agents.append(
-                        (
-                            await c.post(
-                                "/api/agents",
-                                json={"name": name + str(n), "host_id": host},
-                            )
-                        ).json()["id"]
+                agents.append(
+                    next(
+                        a["id"]
+                        for a in (await c.get("/api/overview")).json()["agents"]
+                        if a["host_id"] == host
                     )
+                )
             keys = await asyncio.gather(
                 *(submit(c, runtime="codex") for _ in range(10))
             )
@@ -243,7 +241,7 @@ def test_two_hosts_three_agents_ten_tasks_and_disconnect(
                 } == set(agents)
                 assert db.execute("SELECT count(*) FROM artifacts").fetchone() == (10,)
             bad = await submit(c, agents[0], "SLOW")
-            good = await submit(c, agents[2])
+            good = await submit(c, agents[1])
             async with asyncio.timeout(10):
                 while not sessions[0]:
                     await asyncio.sleep(0.05)
@@ -253,7 +251,7 @@ def test_two_hosts_three_agents_ten_tasks_and_disconnect(
             assert not (await c.post(f"/api/hosts/{hosts[0]}/probe")).json()["online"]
             await until(c, bad, ["waiting"])
             await until(c, good, ["completed"])
-            slow = await submit(c, agents[2], "SLOW", seconds=1)
+            slow = await submit(c, agents[1], "SLOW", seconds=1)
             await until(c, slow, ["timeout"])
             blocked = await submit(c, agents[0])
             await asyncio.sleep(0.6)

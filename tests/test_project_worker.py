@@ -111,6 +111,8 @@ def test_tool_authorization(tmp_path):
                 assert (repo / "README.md").read_text() == ("new" if write else "old")
                 assert outside.read_text() == "private"
                 assert not (await project.tool("run_tests", {"command": "foo"}))[1]
+                assert not (await project.tool([], {}))[1]
+                assert not (await project.tool("read_file", {"path": []}))[1]
 
     asyncio.run(check())
 

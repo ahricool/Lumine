@@ -15,7 +15,7 @@ from psycopg.types.json import Jsonb
 
 from . import chat_stream, projects
 from .provision import in_use, token_hash
-from .resources import scrub
+from .resources import ensure_engines, scrub
 from .runtime import receipt
 from .signals import notify
 from .transport import DeliveryUnknown
@@ -60,6 +60,8 @@ class WorkerChannel:
     def send(self, payload):
         with self.store.session() as db:
             req = self.lease.get("requirements") or {}
+            engine = self.lease["snapshot"]["agent"].get("engine", "codex")
+            payload["engine"] = engine
             if req.get("session_id"):
                 try:
                     # Agent.directory is only a scratch root for standalone text calls.
@@ -73,6 +75,7 @@ class WorkerChannel:
                 """INSERT INTO worker_requests(session,run_id,epoch,payload,call_id)
                 SELECT w.session,r.id,r.epoch,%s,%s FROM worker_links w JOIN task_runs r ON r.host_id=w.host_id
                 WHERE r.id=%s AND r.epoch=%s AND r.worker=%s AND r.state='running'
+                AND (%s='codex' OR split_part(w.version,'.',2)::int>=3)
                 AND r.expires>clock_timestamp() AND w.protocol=2 AND w.heartbeat>now()-interval '20 seconds'
                 RETURNING id""",
                 (
@@ -81,6 +84,7 @@ class WorkerChannel:
                     self.lease["id"],
                     self.lease["epoch"],
                     self.lease["worker"],
+                    engine,
                 ),
             ).fetchone()
             if not row:
@@ -165,6 +169,7 @@ class Link:
         self.pending = None
         self.streams = defaultdict(chat_stream.StreamFilter)
         self.projects = False
+        self.multi_cli = False
 
     def attach(self, auth, protocol, version, revision=""):
         if str(protocol) != "2" or not re.fullmatch(
@@ -216,6 +221,7 @@ class Link:
                     return False
                 revision = None
             self.projects = int(version.split(".")[1]) >= 1
+            self.multi_cli = int(version.split(".")[1]) >= 3
             db.execute("DELETE FROM worker_links WHERE host_id=%s", (self.host,))
             db.execute(
                 "INSERT INTO worker_links(host_id,session,heartbeat,protocol,version,revision) VALUES(%s,%s,now(),2,%s,%s)",
@@ -269,8 +275,20 @@ class Link:
                 if not self.projects:
                     health.pop("projects", None)
                 health.update(online=True)
-                if not health.get("version"):
-                    health["error"] = "未检测到 Codex CLI"
+                engines = {}
+                if self.multi_cli and isinstance(data.get("engines"), dict):
+                    engines = {
+                        k: v
+                        for k, v in data["engines"].items()
+                        if k in ("agy", "claude")
+                        and isinstance(v, str)
+                        and re.fullmatch(r"[0-9][0-9A-Za-z.+-]{0,49}", v)
+                    }
+                if health.get("version"):
+                    engines["codex"] = health["version"]
+                health["engines"] = engines
+                if not engines:
+                    health["error"] = "未检测到支持的 CLI"
                 db.execute(
                     """UPDATE hosts SET health=%s,last_success=now(),checked_at=now()
                     WHERE id=%s AND EXISTS(SELECT 1 FROM worker_links WHERE session=%s)""",
@@ -280,6 +298,8 @@ class Link:
                     "UPDATE worker_links SET heartbeat=now() WHERE session=%s",
                     (self.session,),
                 ).rowcount
+                if current and engines:
+                    ensure_engines(db, self.host, engines)
                 if current and self.pending:
                     db.execute(
                         """UPDATE worker_deployments SET installed=target,
