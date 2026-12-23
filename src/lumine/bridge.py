@@ -13,7 +13,7 @@ from uuid import uuid4
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from psycopg.types.json import Jsonb
 
-from . import chat_stream, projects
+from . import chat_stream, native, projects
 from .provision import in_use, token_hash
 from .resources import ensure_engines, scrub
 from .runtime import receipt
@@ -468,9 +468,35 @@ async def worker(socket: WebSocket, host: int):
         await socket.close(code=1008)
         return
 
+    relay = link.store.signals.relay
+    queue = relay.routes[link.session] = asyncio.Queue(128)
+
+    async def native_outgoing():
+        while True:
+            msg = await queue.get()
+            if await asyncio.to_thread(
+                native.dispatchable, link.store, link.session, msg
+            ):
+                await socket.send_json(msg)
+            else:
+                await relay.deliver(
+                    link.store,
+                    link.session + "." + msg["id"],
+                    {"error": "执行授权或连接已变化，请刷新"},
+                )
+
     async def incoming():
         while True:
-            await asyncio.to_thread(link.accept, await socket.receive_json())
+            msg = await socket.receive_json()
+            if msg.get("type") == "native_reply":
+                if isinstance(msg.get("data"), dict) and re.fullmatch(
+                    "[0-9a-f]{32}", str(msg.get("id"))
+                ):
+                    await relay.deliver(
+                        link.store, link.session + "." + msg["id"], msg["data"]
+                    )
+                continue
+            await asyncio.to_thread(link.accept, msg)
 
     async def outgoing():
         active = {}
@@ -506,7 +532,7 @@ async def worker(socket: WebSocket, host: int):
     reason = "连接已替换或心跳过期"
     try:
         await socket.accept()
-        jobs = [asyncio.create_task(c()) for c in (incoming, outgoing)]
+        jobs = [asyncio.create_task(c()) for c in (incoming, outgoing, native_outgoing)]
         done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
         for j in done:
             if exc := j.exception():
@@ -514,6 +540,7 @@ async def worker(socket: WebSocket, host: int):
     except WebSocketDisconnect:
         pass
     finally:
+        relay.remove(link.session)
         for j in jobs:
             j.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)

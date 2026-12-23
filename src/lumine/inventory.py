@@ -18,13 +18,13 @@ def resources(db):
         for h in db.execute("""SELECT h.*, EXISTS(SELECT FROM worker_deployments d WHERE d.host_id=h.id
         AND d.state IN ('queued','deploying','connecting')) deploying,
         coalesce(checked_at>now()-CASE WHEN config->>'transport'='worker' THEN interval '20 seconds' ELSE interval '90 seconds' END,false) fresh,
-        (select count(*) from task_runs where worker is not null and host_id=h.id) used
+        (select count(*) from task_runs where worker is not null and host_id=h.id) + (SELECT count(*) FROM native_permits WHERE host_id=h.id) used
         FROM hosts h order by id""")
     }
     for host in hosts.values():
         host["config"] = without_legacy_pool(host["config"])
     agents = list(
-        db.execute("""SELECT *, (select count(*) from task_runs where worker is not null and agent_id=a.id) used
+        db.execute("""SELECT *, (select count(*) from task_runs where worker is not null and agent_id=a.id) + (SELECT count(*) FROM native_permits WHERE agent_id=a.id) used
         FROM agents a order by id""")
     )
     for agent in agents:

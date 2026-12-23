@@ -230,3 +230,6 @@ export type Audit = {
   at: string
   details: { before?: Partial<Config & Member>; after?: Partial<Config & Member> }
 }
+
+export const nativeSessions = (host: Host) =>
+  host.health.projects && host.link?.protocol === 2 && Number(host.link.version.split('.')[1]) >= 4

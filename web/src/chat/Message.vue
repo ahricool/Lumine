@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { Copy, Check, Pause, Play, Square, RotateCcw, Workflow } from 'lucide-vue-next'
+import { Copy, Check, Workflow } from 'lucide-vue-next'
 import { when } from '../platform'
 import { type ChatMessage, active, label, uncertain, retryable } from './types'
 import { markdown } from './markdown'
@@ -9,10 +9,8 @@ const p = defineProps<{
   m: ChatMessage
   author: string
   states: Record<string, string>
-  busy: boolean
-  canRetry: boolean
 }>()
-const emit = defineEmits<{ control: [string]; open: [] }>()
+const emit = defineEmits<{ open: [] }>()
 const content = computed(() => p.m.content)
 const rendered = computed(() => markdown(content.value))
 const copied = ref(false)
@@ -33,7 +31,7 @@ async function copy() {
     <div class="attribution">
       <Workflow v-if="m.role === 'rsi'" :size="16" />
       <b>{{ m.role === 'user' ? '我' : m.role === 'rsi' ? 'RSI 探索' : author }}</b>
-      <time>{{ when(m.created_at) }}</time>
+      <time v-if="m.created_at">{{ when(m.created_at) }}</time>
       <span
         v-if="m.role !== 'user'"
         class="badge"
@@ -75,30 +73,8 @@ async function copy() {
           <Check v-if="copied" :size="14" /><Copy v-else :size="14" />{{ copied ? '已复制' : '复制回复' }}
         </button>
         <small v-if="copyError">无法访问剪贴板，请选中文字手动复制。</small>
-        <button class="link" @click="emit('open')">{{ uncertain(m.state) ? '前往核对' : '查看详情' }}</button>
-        <button
-          v-if="m.role === 'rsi' && active(m.state) && !['pausing', 'cancelling'].includes(m.state)"
-          :disabled="busy"
-          @click="emit('control', 'pause')"
-        >
-          <Pause :size="13" />暂停
-        </button>
-        <button v-if="m.state === 'paused' && (m.role === 'rsi' || canRetry)" :disabled="busy" @click="emit('control', 'resume')">
-          <Play :size="13" />继续
-        </button>
-        <button
-          v-if="m.state === 'paused' || (m.role === 'rsi' && active(m.state) && m.state !== 'cancelling')"
-          :disabled="busy"
-          @click="emit('control', 'cancel')"
-        >
-          <Square :size="13" />取消
-        </button>
-        <button
-          v-if="retryable(m.state) && canRetry && !m.abandoned"
-          :disabled="busy"
-          @click="emit('control', 'retry')"
-        >
-          <RotateCcw :size="13" />重试
+        <button v-if="m.task_id" class="link" @click="emit('open')">
+          {{ uncertain(m.state) ? '前往核对' : '查看详情' }}
         </button>
       </div>
     </template>

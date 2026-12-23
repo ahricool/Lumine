@@ -12,7 +12,9 @@ export interface Directory extends DirectoryInput {
   running: number
 }
 export interface Chat {
-  id: number
+  id: number | string
+  thread?: string
+  revision?: string
   host_id: number
   directory_id: number
   agent_id: number
@@ -61,7 +63,8 @@ export interface HistoryPage {
 // The parent App owns these views so logging out also clears all drafts.
 export type View = {
   draft: string
-  pending?: { client_id: string; content: string }
+  pending?: { client_id: string; content: string; preview: string; tools: string[] }
+  issue?: string
   scroll?: { id: number; offset: number }
 }
 export const active = (state: string) =>

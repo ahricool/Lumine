@@ -16,15 +16,16 @@ from urllib.parse import urlsplit
 import websockets
 
 if __package__:
-    from . import cli_turn, project_codex, project_tools
+    from . import cli_turn, native_cli, project_codex, project_tools
 else:
     # The managed launcher uses python -I. Import only from this release.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import cli_turn
+    import native_cli
     import project_codex
     import project_tools
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -157,7 +158,7 @@ async def serve(ws, path, dirs):
                     "engines": {k: cli_turn.binary(k, path) for k in ("agy", "claude")},
                 },
             )
-            data["active"] = len(jobs)
+            data["active"] = sum(ids is not None for ids, _, _ in jobs.values())
             data["projects"] = True
             pong = await ws.ping()
             data["latency"] = round(await asyncio.wait_for(pong, 5) * 1000)
@@ -168,6 +169,51 @@ async def serve(ws, path, dirs):
             except TimeoutError:
                 pass
 
+    readers = asyncio.Semaphore(4)
+
+    async def native(msg, stop):
+        async def reply(data):
+            await ws.send(
+                json.dumps(
+                    {"type": "native_reply", "id": msg["id"], "data": data},
+                    ensure_ascii=False,
+                )
+            )
+
+        async def emit(kind, text):
+            await reply({"delta": text, "kind": kind})
+
+        try:
+            async with asyncio.timeout(msg["timeout"] + 5):
+                if msg["op"] == "send":
+                    data = await native_cli.perform(msg, path, stop, emit)
+                else:
+                    async with readers:
+                        data = await native_cli.perform(msg, path, stop, emit)
+            if len(json.dumps(data, ensure_ascii=False).encode()) > 2500000:
+                data = {"error": "会话列表过大，请在主机上整理历史"}
+        except project_tools.ProjectError as exc:
+            data = {"error": str(exc)}
+        except project_codex.Stopped:
+            data = {"error": "已停止生成"}
+        except Exception:  # noqa: BLE001 -- no host exception text may cross the link
+            data = (
+                {"unknown": True, "error": "请核对主机上的执行结果"}
+                if msg["op"] == "send"
+                else {"error": "无法读取原生历史，请检查 CLI 版本和 Worker 账号权限"}
+            )
+        await reply(data)
+
+    def track(key, ids, stop, task):
+        jobs[key] = (ids, stop, task)
+
+        def finished(task):
+            jobs.pop(key, None)
+            if not task.cancelled():
+                task.exception()
+
+        task.add_done_callback(finished)
+
     async def listen():
         async for raw in ws:
             msg = json.loads(raw)
@@ -175,6 +221,21 @@ async def serve(ws, path, dirs):
                 refresh.set()
                 continue
             key = msg["id"]
+            if msg["type"] == "native_stop":
+                if key in jobs:
+                    jobs[key][1].set()
+                continue
+            if msg["type"] == "native":
+                key = msg.get("client_id", key)
+                if key not in jobs:
+                    stop = asyncio.Event()
+                    track(
+                        key,
+                        {} if msg["op"] == "send" else None,
+                        stop,
+                        asyncio.create_task(native(msg, stop)),
+                    )
+                continue
             if msg["type"] == "validate":
                 reply = {
                     "type": "validated",
@@ -201,14 +262,7 @@ async def serve(ws, path, dirs):
             elif msg["type"] == "call" and key not in jobs:
                 stop = asyncio.Event()
                 task = asyncio.create_task(call(msg, ids, stop))
-                jobs[key] = (ids, stop, task)
-
-                def finished(task, key=key):
-                    jobs.pop(key, None)
-                    if not task.cancelled():
-                        task.exception()
-
-                task.add_done_callback(finished)
+                track(key, ids, stop, task)
 
     loops = [asyncio.create_task(f()) for f in (heartbeat, listen)]
     try:

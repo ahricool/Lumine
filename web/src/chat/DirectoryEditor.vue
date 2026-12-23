@@ -97,6 +97,7 @@ async function save() {
       /></label>
       <fieldset>
         <legend>选择 Agent（可多选）</legend>
+        <p>有权限使用此目录和 Agent 的用户可查看并继续 Worker 账号下该目录的原生会话。</p>
         <p v-if="!agents.length">未检测到可用的 CLI，请检查主机上的 Codex、agy 或 Claude Code。</p>
         <p v-if="original && !fields.agent_ids.length" class="negative">
           解除全部绑定后，此目录的会话将无法继续运行。

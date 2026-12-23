@@ -7,6 +7,7 @@ import { account, request } from './account'
 import {
   when,
   engineNames,
+  nativeSessions,
   fmt,
   tags,
   type HostConfig,
@@ -282,8 +283,8 @@ const current = (id: number) => p.data.running.filter((r) => r.host_id === id)
         <button v-if="admin" class="link" @click="directoryEditor?.show(x.id)">
           <Plus :size="15" />添加目录
         </button>
-        <small v-if="x.online && !x.health.projects" class="negative">项目会话需要升级 Worker。</small>
-        <small v-else-if="x.health.projects">支持项目会话</small>
+        <small v-if="x.online && !nativeSessions(x)" class="negative">原生会话需要手动升级到 Worker 2.4 或更高版本。</small>
+        <small v-else-if="nativeSessions(x)">支持原生会话</small>
       </div>
       <details v-if="admin && !archived && x.config.transport === 'worker'" @toggle="showDirectories">
         <summary>管理工作目录</summary>

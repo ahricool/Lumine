@@ -371,7 +371,10 @@ def overview(request: Request, user: User):
         for row in db.execute("""SELECT host_id,agent_id,
                 count(*) FILTER(WHERE state IN ('sent','running')) active,
                 count(*) FILTER(WHERE state='unknown') held
-                FROM usage_records WHERE NOT stopped AND state IN ('reserved','sent','running','unknown')
+                FROM (SELECT host_id,agent_id,state FROM usage_records WHERE NOT stopped AND state IN ('reserved','sent','running','unknown')
+                UNION ALL SELECT host_id,agent_id,CASE WHEN uncertain OR expires<now()
+                 OR NOT EXISTS (SELECT FROM worker_links WHERE session=link)
+                 THEN 'unknown' ELSE 'running' END FROM native_permits) calls
                 GROUP BY host_id,agent_id"""):
             if row["host_id"] in hosts:
                 hosts[row["host_id"]]["active"] += row["active"]

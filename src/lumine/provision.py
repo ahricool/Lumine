@@ -99,11 +99,11 @@ def in_use(db, host):
     return (
         db.execute(
             """
-        SELECT FROM task_runs WHERE host_id=%s AND worker IS NOT NULL
+        SELECT FROM native_permits WHERE host_id=%s UNION ALL SELECT FROM task_runs WHERE host_id=%s AND worker IS NOT NULL
         UNION ALL SELECT FROM usage_records WHERE host_id=%s AND NOT stopped
             AND state IN ('reserved','sent','running','unknown') LIMIT 1
         """,
-            (host, host),
+            (host, host, host),
         ).fetchone()
         is not None
     )

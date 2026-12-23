@@ -128,7 +128,12 @@ def verify(db, uid, req, *, admission=False):
             LIMIT 1""",
             (str(directory["id"]),),
         ).fetchone()
-        if busy is not None:
+        if (
+            busy is not None
+            or db.execute(
+                "SELECT 1 FROM native_permits WHERE directory_id=%s", (directory["id"],)
+            ).fetchone()
+        ):
             raise ValueError("目录写入中或存在待核对的写入，请等待或核对原运行")
     return {
         "path": directory["path"],
@@ -206,7 +211,7 @@ def directory_list(db, user, archived, key=None):
     rows = db.execute(
         f"""SELECT d.*,h.config,h.health,{ONLINE} online,
         (SELECT count(*) FROM task_runs r WHERE worker IS NOT NULL
-          AND requirements->>'directory_id'=d.id::text AND (%s OR r.owner_id=%s)) running,
+          AND requirements->>'directory_id'=d.id::text AND (%s OR r.owner_id=%s)) + (SELECT count(*) FROM native_permits WHERE directory_id=d.id) running,
         (SELECT json_agg(json_build_object('id',a.id,'config',a.config) ORDER BY a.id)
            FROM directory_agents da JOIN agents a ON da.agent_id=a.id WHERE da.directory_id=d.id) agents
         FROM work_directories d JOIN hosts h ON h.id=d.host_id

@@ -1,0 +1,440 @@
+"""Read Agent-owned histories on the Worker. Never accept a client path or CLI flags."""
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID
+
+if __package__:
+    from . import cli_turn, project_codex
+    from .project_tools import Project, ProjectError, terminate
+else:
+    import cli_turn
+    import project_codex
+    from project_tools import Project, ProjectError, terminate
+
+
+def stamp(seconds):
+    return datetime.fromtimestamp(seconds, UTC).isoformat()
+
+
+def aliases(root):
+    paths = [root]
+    if sys.platform == "darwin" and root.startswith(("/private/var/", "/private/tmp/")):
+        paths.append(root[8:])
+    return paths
+
+
+def session(key, title, updated, busy=False, revision=""):
+    if (
+        not isinstance(key, str)
+        or not re.fullmatch("[0-9a-f-]{36}", key)
+        or str(UUID(key)) != key
+    ):
+        raise ProjectError("原生会话 ID 无效")
+    title = " ".join(clean(title or "").split())
+    return {
+        "thread": key,
+        "title": title[:100] or "未命名会话",
+        "updated_at": updated,
+        "state": "running" if busy else "completed",
+        "revision": str(revision),
+    }
+
+
+def clean(text):
+    # Stream CLI tool protocol is part of the native transcript, not a chat message.
+    if (
+        text.startswith("The project is remote. Do not use native tools.")
+        and "\n\n" in text
+    ):
+        return text.split("\n\n", 1)[1]
+    if text.startswith('{"worker_result":') or re.match(
+        r"\s*LUMINE_[0-9a-f]{16} ", text
+    ):
+        return ""
+    return text
+
+
+def message(role, text, at=None):
+    return {"role": role, "content": clean(text), "created_at": at}
+
+
+def claude_active(config, root):
+    active = set()
+    for path in (config / "sessions").glob("*.json"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            info = json.loads(path.read_bytes())
+            if (
+                info["cwd"] in aliases(root)
+                and info["status"] != "idle"
+                and int(info["pid"]) > 0
+            ):
+                os.kill(int(info["pid"]), 0)
+                active.add(info["sessionId"])
+        except (OSError, KeyError, ValueError, TypeError, OverflowError):
+            continue
+    return active
+
+
+def claude(root, key=None):
+    projects = (
+        Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        / "projects"
+    )
+    result = []
+    if not projects.is_dir():
+        return result
+    active = claude_active(projects.parent, root)
+    for folder in projects.iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        # Claude shortens long slugs and may append a hash. The recorded cwd is authoritative.
+        if not any(
+            folder.name.startswith(re.sub("[^a-zA-Z0-9]", "-", x)[:180])
+            for x in aliases(root)
+        ):
+            continue
+        for path in folder.glob((key or "*") + ".jsonl"):
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or not re.fullmatch("[0-9a-f-]{36}", path.stem)
+            ):
+                continue
+            stat = path.stat()
+            msgs = []
+            title = ""
+            with path.open("rb") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if not isinstance(r, dict):
+                        continue
+                    if r.get("type") == "custom-title":
+                        title = r.get("customTitle") or title
+                    if (
+                        r.get("type") not in ("user", "assistant")
+                        or r.get("isMeta")
+                        or r.get("isSidechain")
+                    ):
+                        continue
+                    if r.get("sessionId") != path.stem or r.get("cwd") not in aliases(
+                        root
+                    ):
+                        msgs = []
+                        break
+                    text = r.get("message", {}).get("content", "")
+                    if isinstance(text, list):
+                        text = "\n".join(
+                            x["text"] for x in text if x.get("type") == "text"
+                        )
+                    if isinstance(text, str) and text:
+                        m = message(r["type"], text, r.get("timestamp"))
+                        if m["content"] and (key or not msgs):
+                            msgs.append(m)
+            if not msgs:
+                continue
+            row = session(
+                path.stem,
+                title or msgs[0]["content"],
+                stamp(stat.st_mtime),
+                busy=path.stem in active,
+                revision=f"{stat.st_mtime_ns}-{stat.st_size}",
+            )
+            if key:
+                row["messages"] = msgs
+            result.append(row)
+    return result
+
+
+def agy_index(root):
+    path = Path.home() / ".gemini/antigravity-cli/conversation_summaries.db"
+    if not path.is_file():
+        return []
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        rows = db.execute("""SELECT conversation_id,title,preview,last_modified_time,workspace_uris,status,step_count
+            FROM conversation_summaries WHERE nesting_depth=0 AND parent_conversation_id=''""")
+        uris = {Path(x).as_uri() for x in aliases(root)}
+        result = []
+        for key, title, preview, updated, dirs, status, steps in rows:
+            try:
+                paths = json.loads(dirs)
+            except ValueError:
+                continue
+            if not isinstance(paths, list) or len(paths) != 1 or paths[0] not in uris:
+                continue
+            result.append(
+                session(
+                    key,
+                    title or preview,
+                    datetime.fromisoformat(updated).isoformat(),
+                    status.endswith(("RUNNING", "BUSY", "WAITING_FOR_USER")),
+                    f"{updated}-{steps}-{status}",
+                )
+            )
+        return result
+    finally:
+        db.close()
+
+
+async def agy_load(cli, root, key, work):
+    proc = await project_codex.spawn(
+        [cli, "acp", "--disable-telemetry", "--include-default-customizations=false"],
+        work,
+    )
+    messages = []
+
+    async def rpc(n, method, **params):
+        proc.stdin.write(
+            (
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": n, "method": method, "params": params}
+                )
+                + "\n"
+            ).encode()
+        )
+        await proc.stdin.drain()
+        while True:
+            r = json.loads(await proc.stdout.readline())
+            if r.get("id") == n and not r.get("method"):
+                if "error" in r:
+                    raise ProjectError("agy 无法读取会话，请检查版本及登录")
+                return r["result"]
+            if r.get("method") != "session/update":
+                continue
+            if r["params"]["sessionId"] != key:
+                raise ProjectError("agy 返回了其他会话")
+            up = r["params"]["update"]
+            role = {
+                "user_message_chunk": "user",
+                "agent_message_chunk": "assistant",
+            }.get(up["sessionUpdate"])
+            if role and up["content"]["type"] == "text":
+                messages.append(message(role, up["content"]["text"]))
+
+    try:
+        await rpc(1, "initialize", protocolVersion=1, clientCapabilities={})
+        for i, cwd in enumerate(aliases(root)):
+            found = await rpc(i + 2, "session/list", cwd=cwd)
+            if any(
+                s["sessionId"] == key and s["cwd"] == cwd for s in found["sessions"]
+            ):
+                await rpc(4, "session/load", sessionId=key, cwd=cwd, mcpServers=[])
+                return messages
+        raise ProjectError("agy 会话不属于此目录")
+    finally:
+        await terminate(proc)
+
+
+def rollout_revision(thread):
+    # Avoid asking for every turn on every poll. updatedAt alone has second precision.
+    path = Path(thread.get("path") or "")
+    root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    try:
+        if (
+            path.is_absolute()
+            and path.resolve().is_relative_to(root.resolve())
+            and path.is_file()
+        ):
+            info = path.stat()
+            return f"{info.st_ino}-{info.st_size}-{info.st_mtime_ns}"
+    except OSError:
+        pass
+    return ""
+
+
+async def codex(request, key, work):
+    turn = project_codex.Turn(request, None)
+    turn.proc = await project_codex.spawn(
+        await project_codex.arguments(request["path"], work), work
+    )
+    try:
+        await turn.request_rpc(
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.4.0"}}
+        )
+        await turn.send(method="initialized")
+        cursor = None
+        result = []
+        paths = aliases(turn.project.root)
+        while True:
+            page = await turn.request_rpc(
+                2,
+                "thread/list",
+                {
+                    "cwd": paths if len(paths) > 1 else paths[0],
+                    "sourceKinds": ["cli", "vscode", "exec", "appServer"],
+                    "modelProviders": [],
+                    "sortKey": "updated_at",
+                    "limit": 100,
+                    "cursor": cursor,
+                    "useStateDbOnly": True,
+                },
+            )
+            for t in page["data"]:
+                if t["cwd"] not in paths or (key and t["id"] != key):
+                    continue
+                row = session(
+                    t["id"],
+                    t.get("name") or t.get("preview"),
+                    stamp(t["updatedAt"]),
+                    t.get("status", {}).get("type") == "active",
+                )
+                if key:
+                    row["revision"] = rollout_revision(t)
+                result.append(row)
+            cursor = page.get("nextCursor")
+            if not cursor or (key and result):
+                break
+        if key and result:
+            row = result[0]
+            if (
+                not request.get("before")
+                and row["revision"]
+                and row["revision"] == request.get("revision")
+            ):
+                return result
+            messages = []
+            cursor = None
+            while True:
+                page = await turn.request_rpc(
+                    3,
+                    "thread/turns/list",
+                    {
+                        "threadId": key,
+                        "cursor": cursor,
+                        "limit": 15,
+                        "itemsView": "full",
+                        "sortDirection": "desc",
+                    },
+                )
+                if (
+                    not cursor
+                    and page["data"]
+                    and page["data"][0].get("status") == "inProgress"
+                ):
+                    row["state"] = "running"
+                    row["revision"] = ""
+                if request["op"] == "send":
+                    break
+                chunk = []
+                for t in reversed(page["data"]):
+                    for item in t["items"]:
+                        if item["type"] == "userMessage":
+                            chunk.append(
+                                message(
+                                    "user",
+                                    "\n".join(
+                                        x["text"]
+                                        for x in item["content"]
+                                        if x["type"] == "text"
+                                    ),
+                                )
+                            )
+                        elif item["type"] == "agentMessage":
+                            chunk.append(message("assistant", item["text"]))
+                messages = chunk + messages
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
+            result[0]["messages"] = messages
+        return result
+    finally:
+        await terminate(turn.proc)
+
+
+async def history(request, work):
+    engine = request["engine"]
+    key = request.get("thread")
+    if key and str(UUID(key)) != key:
+        raise ProjectError("原生会话 ID 无效")
+    root = request["project"]["path"]
+    if engine == "claude":
+        rows = await asyncio.to_thread(claude, root, key)
+    elif engine == "agy":
+        rows = await asyncio.to_thread(agy_index, root)
+    elif engine == "codex":
+        rows = await codex(request, key, work)
+    else:
+        raise ProjectError("未知 CLI")
+    if not key:
+        return {"sessions": sorted(rows, key=lambda r: r["updated_at"], reverse=True)}
+    found = [r for r in rows if r["thread"] == key]
+    if len(found) != 1:
+        raise ProjectError("原生会话不存在或不属于当前目录")
+    row = found[0]
+    if row["state"] == "running":
+        if request["op"] == "send":
+            raise ProjectError("原生会话正在执行，请稍后重试")
+        if engine == "agy":
+            return {"session": row, "unchanged": True}
+    if request["op"] == "send":
+        return {}
+    before = request.get("before")
+    if not before and row["revision"] and row["revision"] == request.get("revision"):
+        return {"session": row, "unchanged": True}
+    if engine == "agy":
+        row["messages"] = await agy_load(request["path"], root, key, work)
+    messages = [m for m in row.pop("messages") if m["content"]]
+    if not row["revision"]:
+        row["revision"] = hashlib.sha256(json.dumps(messages).encode()).hexdigest()
+        if not before and row["revision"] == request.get("revision"):
+            return {"session": row, "unchanged": True}
+    end = min(len(messages), before - 1 if before else len(messages))
+    page = []
+    size = 0
+    for i in range(end - 1, max(-1, end - 51), -1):
+        m = messages[i]
+        m["id"] = i + 1
+        if len(m["content"]) > 180000:
+            m["content"] = m["content"][:180000] + "\n[显示已截断]"
+        size += len(m["content"])
+        if size > 200000 and page:
+            break
+        page.append(m)
+    return {
+        "session": row,
+        "more": bool(page and page[-1]["id"] > 1),
+        "messages": page[::-1],
+    }
+
+
+async def perform(msg, path, stop, emit):
+    engine = msg["engine"]
+    if engine not in ("agy", "claude", "codex"):
+        raise ProjectError("未知 CLI")
+    request = dict(msg, path=cli_turn.binary(engine, path), native=True)
+    if request["op"] != "send" or request.get("thread"):
+        with (
+            Project(request["project"]) as project,
+            tempfile.TemporaryDirectory() as work,
+        ):
+            result = await history(request, work)
+            project.check()
+            if request["op"] != "send":
+                return result
+    if stop.is_set():
+        raise project_codex.Stopped
+    request["prompt"] = msg["content"]
+    adapter = project_codex if engine == "codex" else cli_turn
+    await adapter.execute(request, emit, stop)
+    key = request.get("native_id")
+    if (
+        not key
+        or str(UUID(key)) != key
+        or (request.get("thread") and request["thread"] != key)
+    ):
+        raise project_codex.Unconfirmed
+    return {"thread": key}
