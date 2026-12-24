@@ -1,4 +1,5 @@
 // tests/chat_lab.py owns the database, host mounts and fixture credentials.
+import { choose } from './selection.mjs'
 import { chromium } from 'playwright'
 import { readFileSync } from 'node:fs'
 import { strict as assert } from 'node:assert'
@@ -55,12 +56,15 @@ async function add(page, host, folder, alias, workbench = false) {
   const dialog = page.locator('dialog[open]')
   if (workbench) {
     const picker = dialog.getByRole('combobox', { name: '所属主机' })
-    await picker.selectOption(String(east.id))
+    await choose(picker, east.id)
     await field(dialog, Object.keys(east.agents)[0]).check()
-    await picker.selectOption(String(host.id))
+    await choose(picker, host.id)
     await dialog.getByRole('checkbox', { checked: true }).waitFor({ state: 'detached' })
   }
-  assert.equal(await dialog.getByRole('combobox', { name: '所属主机' }).inputValue(), String(host.id))
+  assert.equal(
+    await dialog.getByRole('combobox', { name: '所属主机' }).getAttribute('data-value'),
+    String(host.id),
+  )
   assert.doesNotMatch(await dialog.innerText(), /目录授权|允许项目写入/)
   await field(dialog, '项目路径').fill('/projects/' + folder)
   await field(dialog, '目录别名').fill(alias)
@@ -81,7 +85,7 @@ async function create(page, directory, agent) {
   await btn(field(page, '会话'), '新建会话').click()
   const dialog = page.locator('dialog[open]')
   assert.doesNotMatch(await dialog.innerText(), /允许本次会话写入|只读会话/)
-  await field(dialog, '会话 Agent').selectOption(String(agent))
+  await choose(field(dialog, '会话 Agent'), agent)
   await btn(dialog, '创建会话').click()
   await dialog.waitFor({ state: 'hidden' })
   await page.waitForURL('**/#sessions/' + directory + '.' + agent + '.new')
@@ -128,9 +132,11 @@ try {
   const b = Object.values(west.agents)
   const host = field(p, '工作台主机'),
     agent = field(p, '工作台 Agent')
-  await host.selectOption(String(east.id))
-  await agent.selectOption(String(a[0]))
-  assert.equal(await agent.locator('option').count(), 4)
+  await choose(host, east.id)
+  await choose(agent, a[0])
+  await agent.click()
+  assert.equal(await p.getByRole('option').count(), 4)
+  await agent.press('Escape')
   // The filter controls mount before the directory request completes.
   await p.locator('[data-directory-id="' + docs + '"]').waitFor()
   assert.equal(await p.locator('[data-directory-id]').count(), 2)

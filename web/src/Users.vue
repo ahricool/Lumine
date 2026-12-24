@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppSelect from './ui/AppSelect.vue'
 import { ref, computed, onMounted, watch } from 'vue'
 import { ChevronLeft, RefreshCw } from 'lucide-vue-next'
 import { account, request } from './account'
@@ -84,12 +85,17 @@ onMounted(() => perform())
   <div v-if="user" class="columns">
     <div class="panel pad">
       <label
-        >选择用户<select aria-label="选择用户" v-model.number="selected" :disabled="busy">
-          <option v-for="u in members" :value="u.id">
-            {{ u.username }} · {{ u.email }}{{ !u.enabled ? ' · 已停用' : '' }}
-          </option>
-        </select></label
-      >
+        >选择用户<AppSelect
+          v-model="selected"
+          :disabled="busy"
+          label="选择用户"
+          :options="
+            members.map((u) => ({
+              value: u.id,
+              label: u.username + ' · ' + u.email + (u.enabled ? '' : ' · 已停用'),
+            }))
+          "
+      /></label>
       <div class="facts section">
         <span
           >运行中 Run<b>{{ user.running }} / {{ user.quota }}</b></span
@@ -103,17 +109,25 @@ onMounted(() => perform())
       </div>
       <form @submit.prevent="perform('/users/' + selected, edit)">
         <label
-          >账号角色<select :disabled="selected === account?.uid" v-model="edit.role">
-            <option value="admin">管理员</option>
-            <option value="user">普通用户</option>
-          </select></label
-        >
+          >账号角色<AppSelect
+            :disabled="selected === account?.uid"
+            v-model="edit.role"
+            label="账号角色"
+            :options="[
+              { value: 'admin', label: '管理员' },
+              { value: 'user', label: '普通用户' },
+            ]"
+        /></label>
         <label
-          >账号状态<select :disabled="selected === account?.uid" v-model="edit.enabled">
-            <option :value="true">启用</option>
-            <option :value="false">停用</option>
-          </select></label
-        >
+          >账号状态<AppSelect
+            :disabled="selected === account?.uid"
+            v-model="edit.enabled"
+            label="账号状态"
+            :options="[
+              { value: true, label: '启用' },
+              { value: false, label: '停用' },
+            ]"
+        /></label>
         <label
           >并发 Run 配额<input type="number" v-model.number="edit.quota" required min="0" max="500"
         /></label>

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import DateField from './ui/DateField.vue'
+import AppSelect from './ui/AppSelect.vue'
 import { computed, defineAsyncComponent, reactive, ref, onMounted, onUnmounted, watch } from 'vue'
 import {
   Bot,
@@ -319,7 +321,8 @@ onUnmounted(() => {
             <div>
               <small>{{ x.label }}</small>
               <div class="value">
-                <strong>{{ fmt(x.value) }}</strong><span v-if="x.all != null">/ {{ x.all }}</span>
+                <strong>{{ fmt(x.value) }}</strong
+                ><span v-if="x.all != null">/ {{ x.all }}</span>
               </div>
             </div>
           </article>
@@ -333,9 +336,8 @@ onUnmounted(() => {
               </div>
               <div class="resource" v-for="h in hosts">
                 <div class="row">
-                  <strong>{{ h.config.name }}</strong><span class="badge" :class="{ ok: h.online }">{{
-                    h.online ? '在线' : '离线'
-                  }}</span
+                  <strong>{{ h.config.name }}</strong
+                  ><span class="badge" :class="{ ok: h.online }">{{ h.online ? '在线' : '离线' }}</span
                   ><small>{{ h.config.transport.toUpperCase() }}</small
                   ><span class="push"
                     >{{ h.used }} / {{ h.config.capacity }} Run · {{ h.active }} /
@@ -366,7 +368,8 @@ onUnmounted(() => {
               <details class="section">
                 <summary>Agent 负载 · {{ agents.length }}</summary>
                 <button class="link resource" v-for="a in agents" @click="filter(a.id, true, '')">
-                  {{ a.config.name }} · {{ data.hosts.find((h) => h.id === a.host_id)?.config.name }} · {{ a.used }} / {{ a.config.capacity }} Run · {{ a.active }} 次在途调用
+                  {{ a.config.name }} · {{ data.hosts.find((h) => h.id === a.host_id)?.config.name }} ·
+                  {{ a.used }} / {{ a.config.capacity }} Run · {{ a.active }} 次在途调用
                 </button>
               </details>
             </article>
@@ -466,36 +469,57 @@ onUnmounted(() => {
           </div>
           <div class="row filters">
             <input placeholder="搜索任务名称" v-model="filters.q" />
-            <select v-model="filters.kind" aria-label="任务类型">
-              <option value="">全部类型</option>
-              <option value="direct/false">直接执行</option>
-              <option value="direct/true">会话对话</option>
-              <option value="rsi/false">独立 RSI</option>
-              <option value="rsi/true">会话 RSI</option>
-            </select>
-            <select v-model="filters.state" aria-label="任务状态">
-              <option value="">全部状态</option>
-              <option v-for="(label, k) in data.states" :value="k">{{ label }}</option>
-            </select>
-            <select v-model="filters.host" aria-label="主机筛选">
-              <option value="">全部主机</option>
-              <option v-for="h in data.hosts" :value="String(h.id)">{{ h.config.name }}</option>
-            </select>
-            <select v-model="filters.agent" aria-label="Agent 筛选">
-              <option value="">全部 Agent</option>
-              <option v-for="a in data.agents" :value="String(a.id)">
-                {{ a.config.name }} · {{ data.hosts.find((h) => h.id === a.host_id)?.config.name }}
-              </option>
-            </select>
-            <input type="date" aria-label="开始日期" v-model="filters.since" />至<input
-              type="date"
-              aria-label="截止日期（不含）"
-              v-model="filters.until"
+            <AppSelect
+              v-model="filters.kind"
+              label="任务类型"
+              :options="[
+                { value: '', label: '全部类型' },
+                { value: 'direct/false', label: '直接执行' },
+                { value: 'direct/true', label: '会话对话' },
+                { value: 'rsi/false', label: '独立 RSI' },
+                { value: 'rsi/true', label: '会话 RSI' },
+              ]"
             />
-            <select v-model="filters.order" aria-label="排序">
-              <option value="desc">最新创建</option>
-              <option value="asc">最早创建</option>
-            </select>
+            <AppSelect
+              v-model="filters.state"
+              label="任务状态"
+              :options="[
+                { value: '', label: '全部状态' },
+                ...Object.entries(data.states).map(([value, label]) => ({ value, label })),
+              ]"
+            />
+            <AppSelect
+              v-model="filters.host"
+              label="主机筛选"
+              :options="[
+                { value: '', label: '全部主机' },
+                ...data.hosts.map((h) => ({ value: String(h.id), label: h.config.name })),
+              ]"
+            />
+            <AppSelect
+              v-model="filters.agent"
+              label="Agent 筛选"
+              :options="[
+                { value: '', label: '全部 Agent' },
+                ...data.agents.map((a) => ({
+                  value: String(a.id),
+                  label: a.config.name + ' · ' + data?.hosts.find((h) => h.id === a.host_id)?.config.name,
+                })),
+              ]"
+            />
+            <div class="date-range">
+              <DateField label="开始日期" placeholder="开始日期" v-model="filters.since" />
+              <span>至</span>
+              <DateField label="截止日期（不含）" placeholder="截止日期" v-model="filters.until" />
+            </div>
+            <AppSelect
+              v-model="filters.order"
+              label="排序"
+              :options="[
+                { value: 'desc', label: '最新创建' },
+                { value: 'asc', label: '最早创建' },
+              ]"
+            />
           </div>
           <section class="panel records">
             <button v-for="t in items" class="task-list" @click="open(t.id)">
@@ -529,7 +553,8 @@ onUnmounted(() => {
                 >
                 <small v-else>尚未分配</small></span
               >
-              <small>{{ when(t.created_at) }}</small><ChevronRight :size="16" />
+              <small>{{ when(t.created_at) }}</small
+              ><ChevronRight :size="16" />
             </button>
             <p v-if="!items.length" class="empty">暂无匹配的任务</p>
           </section>
@@ -554,10 +579,11 @@ onUnmounted(() => {
             <form v-if="account?.role === 'admin'" class="panel pad" @submit.prevent="save()">
               <h2>调度参数</h2>
               <label
-                >默认执行策略<select v-model="prefs.strategy">
-                  <option v-for="(label, k) in strategies" :value="k">{{ label }}</option>
-                </select></label
-              >
+                >默认执行策略<AppSelect
+                  v-model="prefs.strategy"
+                  label="默认执行策略"
+                  :options="Object.entries(strategies).map(([value, label]) => ({ value, label }))"
+              /></label>
               <div class="row">
                 <label
                   >全局 Run 上限<input

@@ -93,9 +93,15 @@ docker compose run --rm --no-deps lumine .venv/bin/python -m lumine.users set_pa
 1. 使用包含完整 Git 提交号的后端镜像。Actions 发布镜像已写入 `LUMINE_REVISION`。本地从源码启动时读取 Git HEAD，自建镜像需传 `--build-arg LUMINE_REVISION=$(git rev-parse HEAD)`。提交需已推送至 Lumine 仓库。首次配置时单独生成并备份 `LUMINE_DEPLOY_KEY`，未设置时使用固定的 `SECRET_KEY`，至少 32 字节。密钥保存在服务端环境，丢失或更换时需重新录入密码。
 2. 每台执行机需有可供控制中心连接的 SSH、Git 和 curl，且能访问 GitHub、uv 与包源。预先在执行账号下安装并登录需要的 CLI。控制中心所在的宿主机也需手动添加，SSH 地址填写容器能访问的地址，如 Docker Desktop 的 `host.docker.internal`。远程请用 HTTPS 打开管理页面。
 3. 管理员选择「主机 → 新增主机 → Worker → 纳管」，填写地址、端口、账号（默认 root）和密码。读取指纹并与设备 SSH 公钥核对。回连地址填执行机可达的 `wss://域名[:端口]`，仅回环测试可使用 `ws://127.0.0.1:8310`。系统自动附加 Worker 路径。确认 CLI 路径后选择「保存并部署」。
-4. PostgreSQL 的 `worker_deployments` 保存账号、加密密码、公钥和部署状态。APScheduler 每两秒领取队列中的请求。SSH 校验公钥后，在 `~/svr/Lumine-worker-<引用>` 独立克隆或拉取指定提交，不改控制中心目录。脚本按需安装 uv、Python 3.13 和 websockets，按提交隔离运行文件。仅替换此目录的受管进程。令牌通过标准输入传递，首次有效心跳后才记录成功。详情见该目录的 `.worker.log`。
-5. 等待心跳，确认 CLI 版本，再到「工作台」添加目录并选择 Agent。任务和取消均经 WebSocket。主机页可更新密码，留空沿用原值。修改部署参数后手动重新部署。设备或执行账号变更时新增主机。禁用或归档会断开连接，仍需在设备上停止不再使用的进程。机器重启后可从控制台重新部署。
+4. PostgreSQL 的 `worker_deployments` 保存账号、加密密码、公钥和部署状态。APScheduler 每两秒领取队列中的请求。SSH 校验公钥后，在执行账号的 `~/svr/Lumine_work` 独立克隆或拉取指定提交，不改控制中心目录。脚本按需安装 uv、Python 3.13 和 websockets，按提交隔离运行文件。仅替换此目录的受管进程。令牌通过标准输入传递，首次有效心跳后才记录成功。详情见该目录的 `.worker.log`。
+5. 等待心跳，确认 CLI 版本，再到「工作台」添加目录并选择 Agent。任务和取消均经 WebSocket。主机页可更新密码，留空沿用原值。修改部署参数后手动重新部署。设备或执行账号变更时新增主机。禁用或归档会断开连接，仍需在设备上停止不再使用的进程。机器重启后可在该账号下执行 `cd ~/svr/Lumine_work && sh scripts/worker.sh`，用已有版本和凭据重新连接。需要更换凭据时在控制台重新部署。
 6. 版本按后端提交和 Worker 版本比较。后端升级只在总览和主机页提示。停止接单、等运行结束并核对未知调用后，管理员点击「更新 Worker」并确认。目标提交已变、部署失败或心跳超时，核对原因后再手动重试。兼容的旧 Worker 仍可继续工作。部署期间不分配新任务。
+
+#### 目录与回连凭据
+
+- 一个执行账号的固定目录绑定一个纳管身份。`.lumine/identity` 保存主机识别码，`.lumine/worker.json` 保存回连地址、令牌、识别码、CLI 路径和版本。目录权限为 0700，两个文件均为 0600。令牌以明文保存在该账号的私有文件中，重新部署时原子替换。SSH 密码只在控制中心加密保存。不要分享或提交这些文件。
+- 从带后缀的旧目录升级时，管理员在「主机」手动更新 Worker。部署程序只匹配本主机的 `~/svr/Lumine-worker-<引用>`。依赖就绪并核验旧进程后，原目录改名为 `~/svr/Lumine_work`，已安装的版本及日志一并保留。若新旧目录同时存在、目录属于其他身份或缺少身份文件，先核实归属和进程，再处理冲突。不要直接改写识别码。
+- 纳管安装与手动部署使用各自的启动方式。同一账号不要同时运行两种方式。安装时使用 `~/svr/.lumine-worker-install.lock` 目录互斥，若远程进程被强制终止，确认没有部署在进行后才能用 `rmdir` 移除残留的空锁目录。
 
 ### 自行部署
 
@@ -103,7 +109,7 @@ docker compose run --rm --no-deps lumine .venv/bin/python -m lumine.users set_pa
 
 1. 生成独立的随机值 `openssl rand -hex 32`，在控制中心 `.env` 中设置 `LUMINE_RESOURCE_EAST_TOKEN`，至少 32 个字符。安全地将同一个值交给对应设备。其他设备换用新引用和新令牌。
 2. 在「主机 → 新增主机」选择 Worker，引用填 `EAST`，保存并记下主机 ID。每台主机一个连接，Worker 从执行机主动发起连接。无需向控制中心开放执行机的入站端口。
-3. 安装 uv、Python 3.11 或更高版本及已登录的目标 CLI。将同一版本的 `src/lumine/worker.py`、`probe.py`、`codex_host.py`、`project_codex.py`、`cli_turn.py`、`native_cli.py` 和 `project_tools.py` 放在同一目录。也可以使用项目 checkout。通过本机服务管理器的受保护环境文件设置以下变量。不要提交环境文件。
+3. 安装 uv、Python 3.11 或更高版本及已登录的目标 CLI。将同一版本的 `src/lumine/worker.py`、`probe.py`、`codex_host.py`、`project_codex.py`、`cli_turn.py`、`native_cli.py` 和 `project_tools.py` 放在 `~/svr/Lumine_work`。以 0700 权限创建其中的 `.lumine` 目录，通过权限为 0600 的 `.lumine/worker.env` 设置以下变量。不要提交环境文件。
 
 ```dotenv
 LUMINE_WORKER_URL=wss://lumine.ahri.cool/api/worker/<主机ID>
@@ -118,7 +124,7 @@ LUMINE_WORKER_DIRS=/srv/lumine/tmp
 LUMINE_PROJECT_ROOTS=/srv/projects:/srv/examples
 ```
 
-4. 在脚本目录执行 `uv run --env-file /path/to/worker.env worker.py`。可将同一命令交给 systemd 或 launchd 托管，设置异常退出后重启。Worker 自行重连，令牌放在 Authorization 请求头中。仅本机回环测试使用 ws。主机页面的连接测试会主动请求一次资源采集。CLI 版本检查不消耗模型预算，登录是否有效需通过实际任务确认。
+4. 在脚本目录执行 `uv run --env-file .lumine/worker.env worker.py`。可将同一命令交给 systemd 或 launchd 托管，设置异常退出后重启。Worker 自行重连，令牌放在 Authorization 请求头中。仅本机回环测试使用 ws。主机页面的连接测试会主动请求一次资源采集。CLI 版本检查不消耗模型预算，登录是否有效需通过实际任务确认。
 
 Worker 从服务进程的 PATH 和 `~/.local/bin` 探测 CLI。服务环境可能与交互终端不同。可用上面的路径变量指定可执行文件。Claude Code 使用 `--restricted`，请确认服务账号在该模式下能够认证，不能仅依赖交互式设置。凭据保存在执行机。
 5. 使用现有 HTTPS 网关时，先核实上游支持 WebSocket Upgrade，SSE 不缓冲，并保留原来源地址与 HTTPS 头。以下指令可合入现有代理 location，保留该站点原有的唯一 proxy_pass。将 map 放在 http 层。此处只给出运维说明，本次开发没有更改网关。
@@ -140,7 +146,7 @@ proxy_read_timeout 90s;
 
 本版要求控制协议 2。Worker 2.0 仍可执行文本任务。原生工作台需要 Worker 2.4 及以上 2.x 版本，并且心跳声明 projects 能力。先对主机开启维护或停止接单，等 Run 和调用排空后替换上述七个 Python 文件，再启动新版服务。确认主机页显示版本、协议、心跳、延迟和 CLI，再执行隔离文本任务，最后恢复接单。同一主机新连接替换旧连接，旧会话回执失效。网络故障自动随机退避重连，退避基数从 1 秒增加至 40 秒。不要同时运行两份相同主机身份的服务。
 
-Linux 模板为 [lumine-worker.service](scripts/lumine-worker.service)。示例用户为 lumine，六个脚本位于 /opt/lumine，环境文件为 /etc/lumine/worker.env，权限 0600 并归服务用户。核对 uv 与 CLI 的实际绝对路径后在目标执行机安装。
+Linux 模板为 [lumine-worker.service](scripts/lumine-worker.service)。示例用户为 lumine，七个脚本位于 `/home/lumine/svr/Lumine_work`，环境文件为该目录下的 `.lumine/worker.env`，权限 0600 并归服务用户。核对 uv 与 CLI 的实际绝对路径后在目标执行机安装。
 
 ```sh
 sudo install -m 0644 scripts/lumine-worker.service /etc/systemd/system/
@@ -149,7 +155,7 @@ sudo systemctl enable --now lumine-worker.service
 sudo systemctl status lumine-worker.service
 ```
 
-macOS 使用已登录所选 CLI 的用户执行。将 [launchd 模板](scripts/cool.ahri.lumine.worker.plist) 中的 /Users/lumine 换成实际家目录，按需替换 /opt/homebrew/bin/uv。脚本放在 ~/lumine，环境文件放在 ~/.config/lumine/worker.env 并设为 0600。LaunchAgent 随用户登录启动。
+macOS 使用已登录所选 CLI 的用户执行。将 [launchd 模板](scripts/cool.ahri.lumine.worker.plist) 中的 /Users/lumine 换成实际家目录，按需替换 /opt/homebrew/bin/uv。脚本放在 `~/svr/Lumine_work`，环境文件放在该目录下的 `.lumine/worker.env` 并设为 0600。LaunchAgent 随用户登录启动。
 
 ```sh
 mkdir -p ~/Library/LaunchAgents

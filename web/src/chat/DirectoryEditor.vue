@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppSelect from '../ui/AppSelect.vue'
 import { computed, ref, watch } from 'vue'
 import { X } from 'lucide-vue-next'
 import { request } from '../account'
@@ -75,10 +76,13 @@ async function save() {
         </button>
       </div>
       <label
-        >所属主机<select v-model="fields.host_id" :disabled="!!original" required>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.config.name }}</option>
-        </select></label
-      >
+        >所属主机<AppSelect
+          v-model="fields.host_id"
+          :disabled="!!original"
+          required
+          label="所属主机"
+          :options="hosts.map((h) => ({ value: h.id, label: h.config.name }))"
+      /></label>
       <p v-if="!host">请先在主机管理中添加 Worker。</p>
       <p v-else-if="!host.online">Worker 离线，请在主机上线后校验目录。</p>
       <p v-else-if="!host.health.projects" class="negative">
@@ -133,7 +137,7 @@ legend {
   margin: 5px 12px 4px 0;
 }
 .check input {
-  width: auto;
+  flex-shrink: 0;
   margin: 0;
 }
 </style>

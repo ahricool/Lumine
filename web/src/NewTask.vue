@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppSelect from './ui/AppSelect.vue'
 import { ref, computed } from 'vue'
 import { X, Play } from 'lucide-vue-next'
 import { request } from './account'
@@ -85,11 +86,14 @@ defineExpose({ show })
             v-model.trim="f.title"
             placeholder="为任务起一个名字" /></label
         ><label
-          >执行模式<select v-model="f.mode">
-            <option value="direct">直接执行</option>
-            <option value="rsi">RSI 探索与评估</option>
-          </select></label
-        >
+          >执行模式<AppSelect
+            v-model="f.mode"
+            label="执行模式"
+            :options="[
+              { value: 'direct', label: '直接执行' },
+              { value: 'rsi', label: 'RSI 探索与评估' },
+            ]"
+        /></label>
       </div>
       <label
         >任务目标<textarea
@@ -112,35 +116,51 @@ defineExpose({ show })
 
       <div class="row">
         <label
-          >主机<select v-model="f.host_id" @change="f.agent_id = null">
-            <option :value="null">自动选择主机</option>
-            <option v-for="h in data.hosts.filter((h) => !h.config.archived)" :value="h.id">
-              {{ h.config.name }} · {{ h.online ? '在线' : '离线' }}
-            </option>
-          </select></label
-        >
+          >主机<AppSelect
+            v-model="f.host_id"
+            @change="f.agent_id = null"
+            label="主机"
+            :options="[
+              { value: null, label: '自动选择主机' },
+              ...data.hosts
+                .filter((h) => !h.config.archived)
+                .map((h) => ({ value: h.id, label: h.config.name + ' · ' + (h.online ? '在线' : '离线') })),
+            ]"
+        /></label>
         <label
-          >Agent<select v-model="f.agent_id">
-            <option :value="null">自动选择 Agent</option>
-            <option v-for="a in candidates" :value="a.id">
-              {{ a.config.name }} · {{ data.hosts.find((h) => h.id === a.host_id)?.config.name }} ·
-              {{ a.status }}
-            </option>
-          </select></label
-        >
+          >Agent<AppSelect
+            v-model="f.agent_id"
+            label="Agent"
+            :options="[
+              { value: null, label: '自动选择 Agent' },
+              ...candidates.map((a) => ({
+                value: a.id,
+                label:
+                  a.config.name +
+                  ' · ' +
+                  data.hosts.find((h) => h.id === a.host_id)?.config.name +
+                  ' · ' +
+                  a.status,
+              })),
+            ]"
+        /></label>
       </div>
       <div class="row">
         <label
-          >分配策略<select v-model="f.strategy">
-            <option v-for="(label, key) in strategies" :value="key">{{ label }}</option>
-          </select></label
-        >
+          >分配策略<AppSelect
+            v-model="f.strategy"
+            label="分配策略"
+            :options="Object.entries(strategies).map(([value, label]) => ({ value, label }))"
+        /></label>
         <label
-          >工作空间<select v-model="f.workspace_id">
-            <option :value="null">独立临时空间</option>
-            <option v-for="s in data.spaces" :value="s.id">{{ s.project }} / {{ s.name }}</option>
-          </select></label
-        >
+          >工作空间<AppSelect
+            v-model="f.workspace_id"
+            label="工作空间"
+            :options="[
+              { value: null, label: '独立临时空间' },
+              ...data.spaces.map((s) => ({ value: s.id, label: s.project + ' / ' + s.name })),
+            ]"
+        /></label>
       </div>
       <div class="row">
         <label>优先级<input type="number" required min="-10" max="10" v-model.number="f.priority" /></label
@@ -158,14 +178,18 @@ defineExpose({ show })
       <template v-if="f.mode === 'rsi'">
         <div class="row">
           <label
-            >每轮探索节点<select v-model.number="f.budget">
-              <option v-for="i in 7" :value="i + 2">{{ i + 2 }}</option>
-            </select></label
+            >每轮探索节点<AppSelect
+              v-model="f.budget"
+              label="每轮探索节点"
+              :options="
+                Array.from({ length: 7 }, (_, i) => ({ value: i + 3, label: String(i + 3) }))
+              " /></label
           ><label
-            >运行轮数<select v-model.number="rounds">
-              <option v-for="i in 10" :value="i">{{ i }}</option>
-            </select></label
-          >
+            >运行轮数<AppSelect
+              v-model="rounds"
+              label="运行轮数"
+              :options="Array.from({ length: 10 }, (_, i) => ({ value: i + 1, label: String(i + 1) }))"
+          /></label>
         </div>
         <div class="row">
           <label>必含关键词<input v-model="keywords" placeholder="用逗号分隔" /></label
@@ -179,13 +203,16 @@ defineExpose({ show })
         <summary>匹配条件与标签</summary>
         <div class="row">
           <label
-            >Runtime<select v-model="f.runtime">
-              <option :value="null">不限</option>
-              <option value="codex">Codex</option>
-              <option value="agy">Antigravity (agy)</option>
-              <option value="claude">Claude Code</option>
-              <option value="api">外部 API</option>
-            </select></label
+            >Runtime<AppSelect
+              v-model="f.runtime"
+              label="Runtime"
+              :options="[
+                { value: null, label: '不限' },
+                { value: 'codex', label: 'Codex' },
+                { value: 'agy', label: 'Antigravity (agy)' },
+                { value: 'claude', label: 'Claude Code' },
+                { value: 'api', label: '外部 API' },
+              ]" /></label
           ><label>模型名称<input v-model="f.model_filter" placeholder="不限" /></label>
         </div>
         <label>标签<input v-model="labels" placeholder="全部匹配，用逗号分隔" /></label>

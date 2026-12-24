@@ -293,25 +293,45 @@ def claim(store):
 
 
 def bootstrap(row):
-    folder = "Lumine-worker-" + row["config"]["reference"]
     return (
         "exec sh -ec "
-        + shlex.quote("""
+        + shlex.quote(r"""
         umask 077
         export GIT_TERMINAL_PROMPT=0
+        IFS= read -r reference || exit 26
+        case "$reference" in ''|*[!A-Z0-9_]*) exit 26;; esac
         mkdir -p "$HOME/svr"
         cd "$HOME/svr"
-        if [ ! -e "$1" ]; then
-            git clone --no-checkout --depth 1 "$2" "$1" </dev/null || exit 21
+        # Serialize clone, ownership check and migration across controllers.
+        lock="$PWD/.lumine-worker-install.lock"
+        mkdir "$lock" || exit 27
+        trap 'rmdir "$lock"' EXIT
+        folder=Lumine_work
+        legacy="Lumine-worker-$reference"
+        initialize=false
+        if [ -e "$legacy" ] || [ -L "$legacy" ]; then
+            [ ! -e "$folder" ] && [ ! -L "$folder" ] || exit 26
+            folder=$legacy
+            initialize=true
+        elif [ ! -e "$folder" ] && [ ! -L "$folder" ]; then
+            git clone --no-checkout --depth 1 "$1" "$folder" </dev/null || exit 21
+            initialize=true
         fi
-        [ ! -L "$1" ] && cd "$1" && [ -d .git ] &&
-            [ "$(git remote get-url origin)" = "$2" ] || exit 22
-        git fetch --depth 1 origin "$3" </dev/null || exit 21
-        git checkout --detach "$3" </dev/null && git diff --quiet HEAD -- scripts src || exit 22
-        exec sh scripts/worker.sh "$3"
+        [ ! -L "$folder" ] && cd "$folder" && [ -d .git ] &&
+            [ "$(git remote get-url origin)" = "$1" ] || exit 22
+        [ ! -L .lumine ] || exit 26
+        if [ "$initialize" = true ] && [ ! -e .lumine ]; then
+            mkdir .lumine
+            printf '%s\n' "$reference" > .lumine/identity
+        fi
+        [ -f .lumine/identity ] && [ ! -L .lumine/identity ] &&
+            [ "$(cat .lumine/identity)" = "$reference" ] || exit 26
+        git fetch --depth 1 origin "$2" </dev/null || exit 21
+        git checkout --detach "$2" </dev/null && git diff --quiet HEAD -- scripts src || exit 22
+        sh scripts/worker.sh "$2"
     """)
         + " lumine "
-        + shlex.join([folder, REPOSITORY, row["target"]])
+        + shlex.join([REPOSITORY, row["target"]])
     )
 
 
@@ -332,6 +352,7 @@ async def install(row):
         return "无法解密，请检查部署密钥或重新填写密码"
     payload = json.dumps(
         {
+            "reference": cfg["reference"],
             "url": f"{row['origin']}/api/worker/{host}",
             "token": row["token"],
             "path": row["codex_path"],
@@ -355,7 +376,7 @@ async def install(row):
         ):
             result = await conn.run(
                 bootstrap(row),
-                input=payload + "\n",
+                input=cfg["reference"] + "\n" + payload + "\n",
                 stdout=asyncssh.DEVNULL,
                 stderr=asyncssh.DEVNULL,
             )
@@ -366,6 +387,8 @@ async def install(row):
             23: "安装 uv 失败，请检查 curl 和网络",
             24: "Python 或依赖安装失败",
             25: "旧进程退出或新进程启动失败",
+            26: "Worker 目录身份不匹配或新旧目录冲突，请检查 ~/svr/Lumine_work",
+            27: "Worker 目录正在部署或已锁定，请检查 ~/svr/.lumine-worker-install.lock",
         }.get(result.exit_status, "Worker 部署脚本执行失败")
     except asyncssh.PermissionDenied:
         return "SSH 登录失败，请检查账号和密码"

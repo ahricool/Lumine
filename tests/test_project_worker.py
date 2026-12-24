@@ -79,6 +79,8 @@ def test_tool_authorization(tmp_path):
     (repo / "jump").symlink_to(tmp_path)
     (repo / "hard").hardlink_to(outside)
     (repo / "README.md").write_text("old")
+    (repo / ".lumine").mkdir()
+    (repo / ".lumine" / "worker.json").write_text("private")
     data = validate(str(repo), False)
 
     async def check():
@@ -96,6 +98,8 @@ def test_tool_authorization(tmp_path):
                     ".env",
                     ".ENV",
                     ".GIT/config",
+                    ".lumine/worker.json",
+                    ".lumine/identity",
                     str(outside),
                 ):
                     assert not (await project.tool("read_file", {"path": name}))[1]

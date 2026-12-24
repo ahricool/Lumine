@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppSelect from './ui/AppSelect.vue'
 import { computed, ref } from 'vue'
 import { ArrowUpRight, ArrowDownRight, Info } from 'lucide-vue-next'
 import { type Round, score } from './model'
@@ -37,9 +38,13 @@ const labels = computed(() =>
         class="hint"
         ><Info :size="15"
       /></span>
-      <select class="push" v-model.number="count" @change="focus = undefined" aria-label="趋势范围">
-        <option v-for="n in [8, 16, 32]" :value="n">近 {{ n }} 轮</option>
-      </select>
+      <AppSelect
+        class="push"
+        v-model="count"
+        @change="focus = undefined"
+        label="趋势范围"
+        :options="[8, 16, 32].map((n) => ({ value: n, label: '近 ' + n + ' 轮' }))"
+      />
     </div>
     <div class="readout">
       <strong>{{ score(current.replay_score) }}</strong>

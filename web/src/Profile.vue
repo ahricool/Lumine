@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppSelect from './ui/AppSelect.vue'
 import { ref } from 'vue'
 import AccountMenu from './AccountMenu.vue'
 import { LogOut, X } from 'lucide-vue-next'
@@ -122,12 +123,15 @@ function logout() {
       <template v-else>
         <label>昵称<input required maxlength="64" v-model.trim="username" /></label>
         <label
-          >性别<select v-model="gender">
-            <option value="unknown">未知</option>
-            <option value="female">女</option>
-            <option value="male">男</option>
-          </select></label
-        >
+          >性别<AppSelect
+            v-model="gender"
+            label="性别"
+            :options="[
+              { value: 'unknown', label: '未知' },
+              { value: 'female', label: '女' },
+              { value: 'male', label: '男' },
+            ]"
+        /></label>
         <div class="upload">
           <input
             ref="picker"

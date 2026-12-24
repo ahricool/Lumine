@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ConfirmDialog from './ui/ConfirmDialog.vue'
+import AppSelect from './ui/AppSelect.vue'
 import { computed, ref, onMounted } from 'vue'
 import { Plus, Server, Pencil, Activity, X } from 'lucide-vue-next'
 import DirectoryEditor from './chat/DirectoryEditor.vue'
@@ -113,10 +115,13 @@ function inspectKey() {
     fingerprint.value = result.fingerprint
   })
 }
-function deploy(host: Host) {
+async function deploy(host: Host) {
   const target = host.deployment!.target
   if (
-    !window.confirm('将 ' + host.config.name + ' 的 Worker 部署到 ' + target.slice(0, 10) + '，并重启进程？')
+    !(await confirmation.value?.ask(
+      '部署并重启',
+      '将 ' + host.config.name + ' 的 Worker 部署到 ' + target.slice(0, 10) + '，并重启进程？',
+    ))
   )
     return
   perform(async () => {
@@ -211,8 +216,10 @@ const env = computed(
   () => !!editing.value && p.data.hosts.find((x) => x.id === editing.value)?.config.reference === 'ENV',
 )
 const current = (id: number) => p.data.running.filter((r) => r.host_id === id)
+const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
 </script>
 <template>
+  <ConfirmDialog ref="confirmation" />
   <div class="row section">
     <h1>主机管理</h1>
     <button class="link" @click="archived = !archived">{{ archived ? '返回列表' : '已归档' }}</button>
@@ -283,7 +290,9 @@ const current = (id: number) => p.data.running.filter((r) => r.host_id === id)
         <button v-if="admin" class="link" @click="directoryEditor?.show(x.id)">
           <Plus :size="15" />添加目录
         </button>
-        <small v-if="x.online && !nativeSessions(x)" class="negative">原生会话需要手动升级到 Worker 2.4 或更高版本。</small>
+        <small v-if="x.online && !nativeSessions(x)" class="negative"
+          >原生会话需要手动升级到 Worker 2.4 或更高版本。</small
+        >
         <small v-else-if="nativeSessions(x)">支持原生会话</small>
       </div>
       <details v-if="admin && !archived && x.config.transport === 'worker'" @toggle="showDirectories">
@@ -377,19 +386,17 @@ const current = (id: number) => p.data.running.filter((r) => r.host_id === id)
     </article>
   </div>
   <p class="panel empty" v-if="!data.hosts.some((x) => x.config.archived === archived)">暂无主机</p>
-  <dialog ref="dialog" @close="sshPassword = ''">
+  <dialog ref="dialog" class="editor" aria-labelledby="host-heading" @close="sshPassword = ''">
     <form class="pad" @submit.prevent="submit">
       <div class="row">
-        <h2>{{ editing ? '编辑' : '新增' }}主机</h2>
+        <h2 id="host-heading">{{ editing ? '编辑' : '新增' }}主机</h2>
         <button class="push" type="button" aria-label="关闭" @click="dialog?.close()"><X /></button>
       </div>
-      <div class="row">
+      <div class="row capacities">
         <label>名称<input v-model.trim="form.name" required maxlength="80" /></label
         ><label
           >最大并发 Run<input type="number" min="1" max="100" v-model.number="form.capacity" required
         /></label>
-      </div>
-      <div class="row">
         <label
           >主机调用并发<input
             type="number"
@@ -400,22 +407,31 @@ const current = (id: number) => p.data.running.filter((r) => r.host_id === id)
         /></label>
       </div>
       <small>本机所有执行器共享调用名额。每次生成、评分或改写占用一个名额。</small>
-      <label
-        >连接方式<select :disabled="env || (!!editing && managed)" v-model="h.transport">
-          <option value="worker">Worker · WebSocket</option>
-          <option value="ssh">SSH · Codex</option>
-          <option value="http">HTTP · Chat Completions</option>
-        </select></label
-      >
-      <label v-if="h.transport === 'worker' && !editing"
-        >部署方式<select aria-label="部署方式" v-model="managed">
-          <option :value="true">纳管 · 保存后部署</option>
-          <option :value="false">自行部署 · 令牌接入</option>
-        </select></label
-      >
+      <div class="row connection">
+        <label
+          >连接方式<AppSelect
+            :disabled="env || (!!editing && managed)"
+            v-model="h.transport"
+            label="连接方式"
+            :options="[
+              { value: 'worker', label: 'Worker · WebSocket' },
+              { value: 'ssh', label: 'SSH · Codex' },
+              { value: 'http', label: 'HTTP · Chat Completions' },
+            ]"
+        /></label>
+        <label v-if="h.transport === 'worker' && !editing"
+          >部署方式<AppSelect
+            v-model="managed"
+            label="部署方式"
+            :options="[
+              { value: true, label: '纳管 · 保存后部署' },
+              { value: false, label: '自行部署 · 令牌接入' },
+            ]"
+        /></label>
+      </div>
       <template v-if="automatic">
         <small>主机自身也需添加。SSH 仅用于部署，任务通过 WebSocket 执行。版本变化后由管理员手动更新。</small>
-        <div class="row">
+        <div class="row address">
           <label
             >SSH 地址<input
               v-model.trim="h.address"
@@ -454,13 +470,14 @@ const current = (id: number) => p.data.running.filter((r) => r.host_id === id)
               :placeholder="editing ? '留空保留原密码' : '加密保存到数据库'"
           /></label>
         </div>
-        <label
-          >Worker 回连地址<input v-model.trim="setup.origin" required placeholder="wss://lumine.ahri.cool"
-        /></label>
+        <div class="row endpoints">
+          <label
+            >Worker 回连地址<input v-model.trim="setup.origin" required placeholder="wss://lumine.ahri.cool"
+          /></label>
+          <label>Codex 路径（可选）<input v-model.trim="setup.codex_path" placeholder="自动探测" /></label>
+        </div>
         <p v-if="error && !setup.host_key" class="error">{{ error }}</p>
-        <small>填写执行机可访问的 WebSocket 服务地址，无需路径。仅回环地址支持 ws。</small>
-        <label>Codex 路径（可选）<input v-model.trim="setup.codex_path" placeholder="自动探测" /></label>
-        <small>Worker 自动探测 Codex、agy 和 Claude Code，安装其中一个即可。</small>
+        <small>回连地址无需路径，仅回环地址支持 ws。自动探测 Codex、agy 和 Claude Code，安装其一即可。</small>
         <small v-if="editing">保存配置后，点击主机卡片上的部署或更新按钮使配置生效。</small>
       </template>
       <div class="row" v-if="h.transport === 'ssh'">
@@ -492,13 +509,19 @@ const current = (id: number) => p.data.running.filter((r) => r.host_id === id)
               '。此处只填引用名称。'
         }}
       </p>
-      <label
-        >资源授权<select v-model="access">
-          <option value="admin">管理员专用</option>
-          <option value="some">指定用户</option>
-          <option value="all">全体共享</option>
-        </select></label
-      >
+      <div class="row access">
+        <label
+          >资源授权<AppSelect
+            v-model="access"
+            label="资源授权"
+            :options="[
+              { value: 'admin', label: '管理员专用' },
+              { value: 'some', label: '指定用户' },
+              { value: 'all', label: '全体共享' },
+            ]"
+        /></label>
+        <label>标签<input v-model="keywords" placeholder="用逗号分隔" /></label>
+      </div>
       <div v-if="access === 'some'">
         <label
           class="grant-option"
@@ -510,8 +533,7 @@ const current = (id: number) => p.data.running.filter((r) => r.host_id === id)
         </label>
         <small>可使用这台主机的用户也可以读写其工作目录。</small>
       </div>
-      <label>标签<input v-model="keywords" placeholder="用逗号分隔" /></label
-      ><label>描述<textarea v-model="form.description" maxlength="500" /></label>
+      <label>描述<textarea v-model="form.description" maxlength="500" /></label>
       <p class="error" v-if="error && (!automatic || setup.host_key)">{{ error }}</p>
       <button class="btn primary" :disabled="busy">
         {{ automatic && !editing ? '保存并部署' : '保存' }}
@@ -519,3 +541,32 @@ const current = (id: number) => p.data.running.filter((r) => r.host_id === id)
     </form>
   </dialog>
 </template>
+
+<style scoped>
+.capacities > label:first-child {
+  flex: 1.5;
+}
+.address > label:first-child {
+  flex: 2.5;
+}
+.endpoints > label:first-child {
+  flex: 1.5;
+}
+.fingerprint {
+  margin: 9px 0 0;
+}
+.fingerprint small {
+  flex: 1 1 180px;
+  line-height: 1.6;
+}
+@media (max-width: 540px) {
+  .capacities > label:first-child,
+  .endpoints > label:first-child,
+  .connection > label {
+    flex: 1 1 100%;
+  }
+  .row {
+    row-gap: 0;
+  }
+}
+</style>

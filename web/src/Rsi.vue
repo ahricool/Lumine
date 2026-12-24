@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppSelect from './ui/AppSelect.vue'
 import { computed, ref } from 'vue'
 import {
   History,
@@ -107,7 +108,8 @@ async function copy(text: string) {
           <div>
             <small>{{ s.label }}</small>
             <div class="value">
-              <strong :class="{ text: !s.unit }">{{ s.value }}</strong><span>{{ s.unit }}</span>
+              <strong :class="{ text: !s.unit }">{{ s.value }}</strong
+              ><span>{{ s.unit }}</span>
             </div>
           </div>
         </div>
@@ -130,10 +132,14 @@ async function copy(text: string) {
           <div class="section-head">
             <Network class="accent" :size="18" />
             <h2>探索树</h2>
-            <select v-model.number="selected" aria-label="探索轮次">
-              <option :value="0">最新 · 第 {{ trees[0].number }} 轮</option>
-              <option v-for="r of trees" :value="r.number">第 {{ r.number }} 轮</option>
-            </select>
+            <AppSelect
+              v-model="selected"
+              label="探索轮次"
+              :options="[
+                { value: 0, label: '最新 · 第 ' + trees[0].number + ' 轮' },
+                ...trees.map((r) => ({ value: r.number, label: '第 ' + r.number + ' 轮' })),
+              ]"
+            />
             <button class="push icon-btn" @click="open('探索树', world)" aria-label="放大探索树">
               <Maximize2 :size="16" />
             </button>
@@ -144,9 +150,7 @@ async function copy(text: string) {
         <article v-else class="panel pad">
           <h2>运行进度</h2>
           <p>{{ task.stage }} · 已评估 {{ world.nodes.length }} / {{ task.budget }} 个节点</p>
-          <p v-for="n in world.pending">
-            {{ directions[n.branch!] }} · {{ n.answer ? '评估中' : '生成中' }}
-          </p>
+          <p v-for="n in world.pending">{{ directions[n.branch!] }} · {{ n.answer ? '评估中' : '生成中' }}</p>
           <p>首轮完成后，将在这里展示回放评分。</p>
         </article>
       </div>
@@ -174,11 +178,7 @@ async function copy(text: string) {
             </tr>
           </thead>
           <tbody>
-            <tr
-              v-for="r of history.slice(0, tab ? undefined : 5)"
-              :key="r.number"
-              @click="open('探索树', r)"
-            >
+            <tr v-for="r of history.slice(0, tab ? undefined : 5)" :key="r.number" @click="open('探索树', r)">
               <td>
                 <button class="round">#{{ String(r.number).padStart(3, '0') }}</button>
               </td>
@@ -207,10 +207,16 @@ async function copy(text: string) {
       <div class="inline">
         <Layers class="accent" :size="20" />
         <h2>回放池</h2>
-        <select class="push" v-if="latest" v-model.number="selected" aria-label="回放轮次">
-          <option :value="0">最新 · 第 {{ latest.number }} 轮</option>
-          <option v-for="r of history" :value="r.number">截至第 {{ r.number }} 轮</option>
-        </select>
+        <AppSelect
+          class="push"
+          v-if="latest"
+          v-model="selected"
+          label="回放轮次"
+          :options="[
+            { value: 0, label: '最新 · 第 ' + latest.number + ' 轮' },
+            ...history.map((r) => ({ value: r.number, label: '截至第 ' + r.number + ' 轮' })),
+          ]"
+        />
       </div>
       <template v-if="latest">
         <p>
@@ -223,9 +229,7 @@ async function copy(text: string) {
         </p>
         <details v-for="(entry, i) in pool.rankings">
           <summary>
-            {{ i ? '改写 ' + i : '原策略' }}　{{ policyName(entry.policy) }}　<b>{{
-              score(entry.score)
-            }}</b>
+            {{ i ? '改写 ' + i : '原策略' }}　{{ policyName(entry.policy) }}　<b>{{ score(entry.score) }}</b>
           </summary>
           <p>
             质量与成本曲线面积 {{ score(entry.auc) }}　串行比例 {{ score(entry.penalty) }}　以下展示第
