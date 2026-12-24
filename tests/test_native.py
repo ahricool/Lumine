@@ -147,6 +147,7 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
 def test_claude_rechecks_cwd_and_appends_without_timestamp(tmp_path, monkeypatch):
     import asyncio
     import json
+    import os
     import re
     from uuid import uuid4
 
@@ -191,7 +192,9 @@ def test_claude_rechecks_cwd_and_appends_without_timestamp(tmp_path, monkeypatch
         )
 
     append("user", "one")
+    os.utime(path, (1, 1))
     first = read()
+    assert first["session"]["updated_at"] == "1970-01-01T00:00:01+00:00"
     assert read(revision=first["session"]["revision"])["unchanged"]
     append(
         "assistant",
@@ -225,15 +228,82 @@ def test_agy_uses_steps_and_status_even_in_same_second(tmp_path, monkeypatch):
         )
         db.commit()
         old = agy_index(str(root))[0]
+        assert old["updated_at"] == "2026-12-20T00:00:00+00:00"
         assert old["state"] == "running"
         assert not agy_index(str(tmp_path))
         db.execute("UPDATE conversation_summaries SET status='IDLE',step_count=3")
         db.commit()
         new = agy_index(str(root))[0]
         assert new["state"] == "completed" and new["revision"] != old["revision"]
+        db.execute("""UPDATE conversation_summaries
+                      SET last_modified_time='2026-12-20T08:00:00+08:00'""")
+        db.commit()
+        assert agy_index(str(root))[0]["updated_at"] == old["updated_at"]
         db.execute(
             "UPDATE conversation_summaries SET workspace_uris=?",
             (json.dumps([root.as_uri(), tmp_path.as_uri()]),),
         )
         db.commit()
         assert not agy_index(str(root))
+
+
+def test_claude_orders_by_visible_activity_not_file_writes(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import os
+    import re
+    from uuid import uuid4
+
+    from lumine.native_cli import history
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    root = str(tmp_path / "project")
+    folder = tmp_path / "projects" / re.sub("[^a-zA-Z0-9]", "-", root)
+    folder.mkdir(parents=True)
+    old, recent = str(uuid4()), str(uuid4())
+
+    def append(key, timestamp, text, role="user", **extra):
+        record = dict(
+            sessionId=key,
+            cwd=root,
+            type=role,
+            timestamp=timestamp,
+            message={"content": text},
+            **extra,
+        )
+        with (folder / f"{key}.jsonl").open("a") as f:
+            print(json.dumps(record), file=f)
+
+    def fetch(**params):
+        request = dict(engine="claude", project={"path": root}, **params)
+        return asyncio.run(history(request, tmp_path))
+
+    append(recent, "2026-12-01T00:00:00Z", "question")
+    append(recent, "2026-12-07T04:05:08Z", "reply", "assistant")
+    append(recent, "2026-12-02T00:00:00Z", "older entry")
+    append(old, "2026-12-07T12:05:07.904+08:00", "old")
+    later = "2026-12-24T07:33:15Z"
+    append(old, later, "metadata", "cost-state")
+    append(old, later, "hidden", isMeta=True)
+    append(old, later, "other", isSidechain=True)
+    append(old, later, [{"type": "tool_result"}])
+    append(old, later, '{"worker_result":{}}')
+    append(old, later, "   ")
+    append(old, "bad timestamp", "undated")
+    os.utime(folder / f"{recent}.jsonl", (1, 1))
+
+    rows = fetch(op="list")["sessions"]
+    assert [r["thread"] for r in rows] == [recent, old]
+    assert rows[1]["updated_at"] == "2026-12-07T04:05:07.904000+00:00"
+    assert fetch(op="read", thread=old)["session"] == rows[1]
+
+    append(old, later, "metadata", "api-request-route")
+    refreshed = fetch(op="list")["sessions"][1]
+    assert refreshed["updated_at"] == rows[1]["updated_at"]
+    assert refreshed["revision"] != rows[1]["revision"]
+
+    append(old, later, "new reply", "assistant")
+    first = fetch(op="list")["sessions"][0]
+    assert first["thread"] == old
+    assert first["updated_at"] == "2026-12-24T07:33:15+00:00"
+    assert first["revision"] != rows[1]["revision"]
