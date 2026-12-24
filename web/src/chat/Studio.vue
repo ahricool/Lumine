@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ConfirmDialog from '../ui/ConfirmDialog.vue'
+import AppSelect from '../ui/AppSelect.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Archive,
@@ -162,7 +164,7 @@ async function release(call: Permit) {
   const action = call.review
     ? '确认已在主机核对进程已终止、文件及费用无误？释放名额不会自动重试。'
     : '停止此目录正在运行的调用？'
-  if (!confirm(action)) return
+  if (!(await confirmation.value?.ask(call.review ? '释放名额' : '停止调用', action))) return
   await work(async () => {
     await request(call.review ? '/native/confirm' : '/native/stop', {
       client_id: call.id,
@@ -364,7 +366,13 @@ const newDir = ref<Directory>(),
 function installed(id: number) {
   const a = p.data.agents.find((item) => item.id === id)
   const h = hosts.value.find((item) => item.id === a?.host_id)
-  return !!(a?.config.enabled && !a.config.archived && h?.online && nativeSessions(h) && h.health.engines?.[a.engine || 'codex'])
+  return !!(
+    a?.config.enabled &&
+    !a.config.archived &&
+    h?.online &&
+    nativeSessions(h) &&
+    h.health.engines?.[a.engine || 'codex']
+  )
 }
 function begin(current?: Chat) {
   const d = current ? directory.value : selected.value
@@ -423,8 +431,10 @@ onUnmounted(() => {
   clearTimeout(timer)
   media.removeEventListener('change', resize)
 })
+const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
 </script>
 <template>
+  <ConfirmDialog ref="confirmation" />
   <div class="studio-inner" @keydown.esc="drawer = ''">
     <div class="desk-filters">
       <div class="inline">
@@ -440,18 +450,22 @@ onUnmounted(() => {
           <component :is="pane.icon" :size="16" />{{ pane.title }}
         </button>
       </div>
-      <select aria-label="工作台主机" v-model="host">
-        <option value="">全部主机</option>
-        <option v-for="h in hosts" :key="h.id" :value="h.id">
-          {{ h.config.name }}{{ h.online ? '' : ' · 离线' }}
-        </option>
-      </select>
-      <select aria-label="工作台 Agent" v-model="agent">
-        <option value="">全部 Agent</option>
-        <option v-for="a in agents" :key="a.id" :value="a.id">
-          {{ a.config.name }} · {{ findHost(a.host_id) }}
-        </option>
-      </select>
+      <AppSelect
+        v-model="host"
+        label="工作台主机"
+        :options="[
+          { value: '', label: '全部主机' },
+          ...hosts.map((h) => ({ value: h.id, label: h.config.name + (h.online ? '' : ' · 离线') })),
+        ]"
+      />
+      <AppSelect
+        v-model="agent"
+        label="工作台 Agent"
+        :options="[
+          { value: '', label: '全部 Agent' },
+          ...agents.map((a) => ({ value: a.id, label: a.config.name + ' · ' + findHost(a.host_id) })),
+        ]"
+      />
       <div class="desk-search">
         <Search :size="15" /><input type="search" placeholder="搜索目录或路径" v-model="directoryQuery" />
       </div>
@@ -660,12 +674,18 @@ onUnmounted(() => {
         </div>
         <p>{{ findHost(newDir.host_id) }} · {{ newDir.path }}</p>
         <label
-          >会话 Agent<select aria-label="会话 Agent" v-model="targetAgent" required>
-            <option v-for="a in newDir.agent_ids" :key="a" :value="a" :disabled="!installed(a)">
-              {{ findAgent(a) }}{{ installed(a) ? '' : '（不可用）' }}
-            </option>
-          </select></label
-        >
+          >会话 Agent<AppSelect
+            v-model="targetAgent"
+            required
+            label="会话 Agent"
+            :options="
+              newDir.agent_ids.map((a) => ({
+                value: a,
+                label: findAgent(a) + (installed(a) ? '' : '（不可用）'),
+                disabled: !installed(a),
+              }))
+            "
+        /></label>
         <p v-if="!targetAgent || !installed(targetAgent)" class="negative">
           请检查主机连接、Worker 版本和已安装的 Agent。
         </p>

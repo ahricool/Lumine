@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ConfirmDialog from './ui/ConfirmDialog.vue'
+import AppSelect from './ui/AppSelect.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ChevronLeft, Play, Pause, Square, History, Radio } from 'lucide-vue-next'
 import { request } from './account'
@@ -143,12 +145,15 @@ async function older(type: 'runs' | 'events') {
 }
 async function act(action: string) {
   if (busy.value) return
+  const expected = task.value?.run_id
+  const call_ids = task.value?.unresolved
   if (
     ['confirm', 'abandon'].includes(action) &&
-    !confirm(
+    !(await confirmation.value?.ask(
+      action === 'confirm' ? '授权重试' : '释放名额',
       '请先确认远端进程已停止并核对结果。' +
         (action === 'confirm' ? '再次执行可能重复计费。确认授权？' : '放弃后此任务不可重试。确认释放名额？'),
-    )
+    ))
   )
     return
   busy.value = true
@@ -156,8 +161,8 @@ async function act(action: string) {
   try {
     await request(path + '/' + action, {
       rounds: rounds.value,
-      expected: task.value?.run_id,
-      call_ids: task.value?.unresolved,
+      expected,
+      call_ids,
     })
     selected.value = 0
     emit('refresh')
@@ -175,8 +180,10 @@ onMounted(() => {
 })
 onUnmounted(() => clearInterval(timer))
 watch(() => p.signal, load)
+const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
 </script>
 <template>
+  <ConfirmDialog ref="confirmation" />
   <button class="link" @click="emit('back')"><ChevronLeft :size="16" />任务中心</button>
   <p v-if="error" class="error">{{ error }}<button @click="load">刷新</button></p>
   <template v-if="task">
@@ -207,13 +214,16 @@ watch(() => p.signal, load)
             ].includes(task.state)
           "
         >
-          <select
-            v-if="!task.session_id && task.mode !== 'direct' && !['paused', 'waiting', 'interrupted'].includes(task.state)"
-            v-model.number="rounds"
-            aria-label="运行轮数"
-          >
-            <option v-for="n in 10" :value="n">{{ n }} 轮</option>
-          </select>
+          <AppSelect
+            v-if="
+              !task.session_id &&
+              task.mode !== 'direct' &&
+              !['paused', 'waiting', 'interrupted'].includes(task.state)
+            "
+            v-model="rounds"
+            label="运行轮数"
+            :options="Array.from({ length: 10 }, (_, i) => ({ value: i + 1, label: String(i + 1) + ' 轮' }))"
+          />
           <button
             class="btn primary"
             :disabled="busy || task.compatible === false"
@@ -251,21 +261,20 @@ watch(() => p.signal, load)
     <article class="panel pad">
       <div class="row">
         <h2>任务目标</h2>
-        <span class="badge">{{ task.mode === 'direct' ? '直接执行' : 'RSI 探索' }}</span><span
-          class="muted push"
-          >{{
-            task.session_id
-              ? '项目会话 #' + task.session_id
-              : space
-                ? space.project + ' / ' + space.name
-                : '独立临时空间'
-          }}</span
-        >
+        <span class="badge">{{ task.mode === 'direct' ? '直接执行' : 'RSI 探索' }}</span
+        ><span class="muted push">{{
+          task.session_id
+            ? '项目会话 #' + task.session_id
+            : space
+              ? space.project + ' / ' + space.name
+              : '独立临时空间'
+        }}</span>
       </div>
       <p class="bodytext">{{ task.goal }}</p>
       <p class="bodytext">验收标准　{{ task.criteria }}</p>
       <div class="row">
-        <span class="accent">{{ task.stage }}</span><span class="muted"
+        <span class="accent">{{ task.stage }}</span
+        ><span class="muted"
           >优先级 {{ task.priority ?? 0 }} · {{ task.seconds ?? '—' }} 秒 · 调用上限
           {{ task.call_limit ?? '—' }}</span
         >
@@ -283,11 +292,17 @@ watch(() => p.signal, load)
         <article v-if="active" class="panel pad">
           <div class="row">
             <h2>执行记录</h2>
-            <select v-model.number="selected" aria-label="切换运行" class="push">
-              <option v-for="(item, i) in runs" :value="i ? item.id : 0">
-                #{{ item.id }} · {{ data.states[item.state] }} · {{ when(item.created_at) }}
-              </option></select
-            ><button class="link" v-if="hasRuns" @click="older('runs')">更多</button>
+            <AppSelect
+              v-model="selected"
+              class="push"
+              label="切换运行"
+              :options="
+                runs.map((item, i) => ({
+                  value: i ? item.id : 0,
+                  label: '#' + item.id + ' · ' + data.states[item.state] + ' · ' + when(item.created_at),
+                }))
+              "
+            /><button class="link" v-if="hasRuns" @click="older('runs')">更多</button>
           </div>
           <p>
             Run #{{ active.id }} · {{ data.states[active.state] }} · 执行版本 {{ active.epoch }} · 第
@@ -306,8 +321,9 @@ watch(() => p.signal, load)
               >
             </div>
             <p>
-              {{ active.snapshot.agent.engine || active.snapshot.host.runtime }} · {{ active.snapshot.version || '版本未报告' }} · 实际模型
-              {{ active.actual_model || '待报告' }} · {{ active.calls }} 次调用
+              {{ active.snapshot.agent.engine || active.snapshot.host.runtime }} ·
+              {{ active.snapshot.version || '版本未报告' }} · 实际模型 {{ active.actual_model || '待报告' }} ·
+              {{ active.calls }} 次调用
             </p>
             <details>
               <summary>执行配置快照</summary>

@@ -1,11 +1,16 @@
 :root {
-  font-family: 'LXGW WenKai Mono', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-ui: 'LXGW WenKai Mono', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-family: var(--font-ui);
   font-size: 14px;
   font-synthesis: weight;
   -webkit-font-smoothing: antialiased;
   color: var(--text);
   background: var(--page);
   accent-color: var(--brand);
+  --field-height: 40px;
+  --field-radius: 9px;
+  --field-gap: 16px;
+  --action-gap: 20px;
   --brand: rgb(var(--brand-rgb));
   --brand-soft: rgb(var(--brand-rgb) / 8%);
   --brand-hover: color-mix(in srgb, var(--brand) 95%, black);
@@ -79,15 +84,12 @@
 * {
   box-sizing: border-box;
 }
-button,
-select {
+button {
   font: inherit;
   color: inherit;
   border: none;
   cursor: pointer;
   background: none;
-}
-button {
   padding: 0;
   display: inline-flex;
   gap: 7px;
@@ -97,23 +99,13 @@ button {
     background 0.15s,
     color 0.15s;
 }
-button:disabled,
-select:disabled {
+button:disabled {
   opacity: 0.55;
-  cursor: wait;
+  cursor: not-allowed;
 }
-button:focus-visible,
-select:focus-visible {
+button:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
-}
-select {
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--surface);
-  color: var(--body);
-  font-size: 12px;
-  padding: 5px 8px;
 }
 button svg,
 .inline svg {
@@ -241,13 +233,6 @@ main.wrap {
   gap: 10px;
   cursor: pointer;
 }
-.task-picker select {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-}
 .task-picker:hover,
 .help:hover {
   color: var(--brand);
@@ -279,7 +264,7 @@ h3 {
   border: 1px solid var(--control-line);
   border-radius: 9px;
   background: var(--surface);
-  height: 39px;
+  height: var(--field-height);
   padding: 0 17px;
   font-weight: 500;
   font-size: 13px;
@@ -377,7 +362,7 @@ h3 {
   padding: 0 21px;
   height: 59px;
 }
-.section-head h2 + select {
+.section-head h2 + .field-select {
   margin-left: 4px;
 }
 .icon-btn {
@@ -505,7 +490,7 @@ dialog::backdrop {
 dialog.wide {
   width: min(1080px, 98%);
 }
-dialog .primary {
+dialog .foot .primary {
   margin-left: 12px;
 }
 dialog .tree {
@@ -703,8 +688,8 @@ dialog .tree {
   background: rgb(var(--brand-rgb) / 5%);
   border-color: rgb(var(--brand-rgb) / 18%);
 }
-.actions select {
-  height: 39px;
+.row:has(> .btn) > .field-select {
+  height: var(--field-height);
   min-width: 78px;
   font-size: 14px;
 }
@@ -756,13 +741,12 @@ summary b {
 form label {
   display: block;
   flex: 1;
-  margin-top: 14px;
+  margin-top: var(--field-gap);
   font-size: 13px;
   font-weight: 550;
 }
 form input,
-form textarea,
-form select {
+form textarea {
   display: block;
   width: 100%;
   border: 1px solid var(--control-line);
@@ -887,9 +871,6 @@ main.wrap,
 dialog {
   overflow-wrap: anywhere;
 }
-select {
-  max-width: 100%;
-}
 small {
   color: var(--muted);
 }
@@ -988,7 +969,7 @@ small {
   font-size: 15px;
 }
 .filters input,
-.filters select {
+.filters .field-select {
   border: 1px solid var(--line);
   color: var(--body);
   font: inherit;
@@ -998,7 +979,7 @@ small {
   background: var(--surface);
   min-width: 0;
 }
-.filters input:first-child {
+.filters > input:first-child {
   flex: 1;
   min-width: 160px;
 }
@@ -1031,7 +1012,8 @@ small {
   width: min(640px, 94vw);
 }
 form details {
-  margin-top: 18px;
+  padding: 12px 0 0;
+  margin-top: var(--field-gap);
 }
 form .row label {
   min-width: 100px;
@@ -1098,12 +1080,11 @@ nav {
   .filters {
     gap: 7px;
   }
-  .filters input:first-child {
+  .filters > input:first-child {
     flex-basis: 100%;
   }
-  .filters input[type='date'] {
-    flex: 1;
-    max-width: 42%;
+  .filters .field-select {
+    flex: 1 1 42%;
   }
   .row {
     gap: 9px;
@@ -1152,7 +1133,7 @@ nav {
   align-items: center;
   gap: 8px;
 }
-.grant-option input[type=checkbox] {
+.grant-option input[type='checkbox'] {
   width: 17px;
   height: 17px;
   accent-color: var(--brand);
@@ -1166,4 +1147,207 @@ details .resource.link {
 .fingerprint {
   margin: 12px 0;
   gap: 6px 12px;
+}
+
+/* Shared controls */
+.field-select {
+  min-width: 0;
+  max-width: 100%;
+  height: 34px;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 11px;
+  font-size: 13px;
+  color: var(--body);
+  background: var(--surface);
+  border: 1px solid var(--control-line);
+  border-radius: var(--field-radius);
+  text-align: left;
+}
+.field-select > svg {
+  color: var(--muted);
+  transition: transform 150ms;
+}
+.field-select[aria-expanded='true'] > svg:last-child {
+  transform: rotate(180deg);
+  color: var(--brand);
+}
+.field-select:not(:disabled):hover,
+.filters input:hover {
+  border-color: color-mix(in srgb, var(--brand) 48%, var(--control-line));
+}
+.field-select[aria-expanded='true'],
+.filters input:focus {
+  border-color: var(--brand);
+  outline: 3px solid rgb(var(--brand-rgb) / 12%);
+}
+.field-popup {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 5px;
+  box-shadow: var(--shadow);
+  color: var(--body);
+  background: var(--popover);
+  font: 400 13px/1.5 var(--font-ui);
+  max-width: min(460px, 100vw - 16px);
+  overscroll-behavior: contain;
+  overflow: auto;
+  scrollbar-width: thin;
+  text-align: left;
+}
+.select-menu [role='option'] {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 36px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.select-menu [role='option'] svg {
+  flex: none;
+}
+.select-menu [aria-selected='true'] {
+  font-weight: 600;
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+.select-menu .highlight {
+  box-shadow: inset 0 0 0 1px rgb(var(--brand-rgb) / 28%);
+}
+.select-menu .highlight[aria-selected='false'] {
+  background: var(--subtle);
+}
+.select-menu [aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.select-menu small {
+  display: block;
+  padding: 10px;
+}
+label > .field-select {
+  width: 100%;
+  height: var(--field-height);
+  margin-top: 6px;
+  color: var(--text);
+  font-weight: 400;
+}
+form input:not([type='checkbox'], [type='radio'], [type='hidden']),
+form textarea,
+.filters > input,
+.filters .field-select {
+  border-radius: var(--field-radius);
+  min-height: var(--field-height);
+}
+form > small {
+  display: block;
+  margin-top: 6px;
+  line-height: 1.65;
+}
+form > .btn.primary,
+form > .row:has(> .btn.primary) {
+  margin-top: var(--action-gap);
+}
+form textarea {
+  min-height: 76px;
+  line-height: 1.6;
+}
+form .row:has(> label) {
+  align-items: flex-start;
+}
+form input[type='number'] {
+  appearance: textfield;
+}
+form input::-webkit-inner-spin-button,
+form input::-webkit-outer-spin-button,
+input[type='search']::-webkit-search-cancel-button {
+  appearance: none;
+}
+input[type='checkbox'],
+input[type='radio'] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  width: 17px;
+  height: 17px;
+  flex: none;
+  margin-block: 0;
+  padding: 0;
+  border: 1px solid var(--control-line);
+  border-radius: 5px;
+  background: var(--surface);
+  cursor: pointer;
+}
+input[type='radio'] {
+  border-radius: 50%;
+}
+input:is([type='checkbox'], [type='radio']):checked {
+  background: var(--brand);
+  border-color: var(--brand);
+}
+input[type='radio']:checked::after {
+  content: '';
+  background: var(--on-brand);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+input[type='checkbox']:checked::after {
+  content: '';
+  width: 8px;
+  height: 4px;
+  border: solid var(--on-brand);
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+summary {
+  list-style: none;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+summary::before {
+  display: inline-block;
+  content: '';
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  margin: 0 10px 2px 2px;
+  transform: rotate(-45deg);
+}
+details[open] > summary::before {
+  transform: rotate(45deg);
+}
+.date-range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+.date-range .date-field {
+  justify-content: flex-start;
+  gap: 7px;
+}
+.filters > .field-select {
+  max-width: 210px;
+}
+@media (max-width: 540px) {
+  .date-range {
+    width: 100%;
+    order: 2;
+  }
+  .date-range .date-field {
+    flex: 1;
+    justify-content: center;
+  }
+  .filters > .field-select {
+    max-width: none;
+  }
 }
