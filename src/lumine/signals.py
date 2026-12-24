@@ -17,11 +17,16 @@ class Signals:
         self.waiters = {}
         self.listener = None
         self.pages = {}
+        self.relay = Relay()
+        self.native_jobs = set()
 
     def start(self):
         self.listener = asyncio.create_task(self.listen())
 
     async def close(self):
+        for job in list(self.native_jobs):
+            job.cancel()
+        await asyncio.gather(*self.native_jobs, return_exceptions=True)
         if self.listener:
             self.listener.cancel()
             await asyncio.gather(self.listener, return_exceptions=True)
@@ -34,6 +39,9 @@ class Signals:
                 ) as db:
                     await db.execute("LISTEN lumine")
                     async for n in db.notifies():
+                        if n.payload.startswith("rpc:"):
+                            self.relay.feed(n.payload)
+                            continue
                         for event in self.waiters.get(n.payload, ()):
                             event.set()
             except (OSError, psycopg.Error):
@@ -61,3 +69,85 @@ class Signals:
             self.pages[key] = future
             future.add_done_callback(lambda _: self.pages.pop(key, None))
         return await asyncio.shield(future)
+
+
+class Relay:
+    """Ephemeral RPC. Deliver locally or fan out encrypted, ordered NOTIFY fragments.
+
+    No durable inbox or replay. Only the process holding the addressed live
+    socket or request accepts a message. A lost reply is an unknown outcome.
+    """
+
+    def __init__(self):
+        import base64
+        import hashlib
+        import os
+
+        from cryptography.fernet import Fernet
+
+        self.routes = {}
+        self.fragments = {}
+        key = os.getenv("SECRET_KEY") or os.urandom(32).hex()
+        self.cipher = Fernet(
+            base64.urlsafe_b64encode(
+                hashlib.sha256(("native-rpc/" + key).encode()).digest()
+            )
+        )
+
+    async def deliver(self, store, address, data):
+        import json
+        from uuid import uuid4
+
+        if address in self.routes:
+            self.routes[address].put_nowait(data)
+            return
+        encoded = self.cipher.encrypt(
+            json.dumps([address, data], ensure_ascii=False).encode()
+        ).decode()
+        prefix = f"rpc:{address}:{uuid4().hex}:"
+
+        def send():
+            with store.session() as db:
+                for i in range(0, len(encoded), 7400):
+                    notify(
+                        db,
+                        prefix
+                        + str(i)
+                        + ":"
+                        + str(len(encoded))
+                        + ":"
+                        + encoded[i : i + 7400],
+                    )
+
+        await asyncio.to_thread(send)
+
+    def feed(self, payload):
+        import json
+
+        from cryptography.fernet import InvalidToken
+
+        try:
+            _, address, key, start, total, part = payload.split(":", 5)
+            if address not in self.routes or int(total) > 4_000_000:
+                return
+            if start == "0":
+                self.fragments[address] = (key, "")
+            current, body = self.fragments.get(address, (None, ""))
+            if current != key or len(body) != int(start):
+                return
+            body += part
+            if len(body) == int(total):
+                self.fragments.pop(address, None)
+                destination, data = json.loads(
+                    self.cipher.decrypt(body.encode(), ttl=30)
+                )
+                if address == destination:
+                    self.routes[address].put_nowait(data)
+            else:
+                self.fragments[address] = (key, body)
+        except (InvalidToken, ValueError, asyncio.QueueFull):
+            return
+
+    def remove(self, address):
+        self.routes.pop(address, None)
+        self.fragments.pop(address, None)

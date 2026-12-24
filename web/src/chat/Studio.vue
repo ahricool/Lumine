@@ -9,8 +9,6 @@ import {
   FolderPlus,
   MessageSquare,
   Pencil,
-  Pin,
-  PinOff,
   Plus,
   RefreshCw,
   Search,
@@ -20,16 +18,21 @@ import {
 import logo from '../logo.svg'
 import NewTask from '../NewTask.vue'
 import type { Overview } from '../platform'
-import { when } from '../platform'
+import { nativeSessions, when } from '../platform'
 import { account, request } from '../account'
 import DirectoryEditor from './DirectoryEditor.vue'
 import Conversation from './Conversation.vue'
 import { active, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
 import './studio.css'
 
-const p = defineProps<{ data: Overview; directoryId: number; chatId: number; views: Map<number, View> }>()
+const p = defineProps<{
+  data: Overview
+  directoryId: number
+  chatId: number | string
+  views: Map<number | string, View>
+}>()
 const emit = defineEmits<{
-  select: [session: number, directory: number]
+  select: [session: number | string, directory: number]
   open: [string]
   hosts: []
 }>()
@@ -67,7 +70,7 @@ const directoryEditor = ref<InstanceType<typeof DirectoryEditor>>()
 const chatPanel = ref<InstanceType<typeof Conversation>>()
 const editor = ref<InstanceType<typeof NewTask>>()
 const modal = ref<HTMLDialogElement>()
-const rename = ref<HTMLDialogElement>()
+
 const hosts = computed(() =>
   p.data.hosts.filter((h) => !h.config.archived && h.config.transport === 'worker'),
 )
@@ -91,7 +94,7 @@ const sessions = ref<Chat[]>([])
 const directoryQuery = ref(''),
   query = ref(''),
   archivedDirs = ref(false),
-  archivedChats = ref(false)
+  legacy = ref(typeof p.chatId === 'number' && !!p.chatId)
 const directory = computed(() => directories.value.find((d) => d.id === p.directoryId))
 const matched = computed(() =>
   directories.value.filter(
@@ -110,7 +113,7 @@ const outOfScope = computed(() => {
   return (
     !selected.value ||
     (!!agent.value && agent.value !== chat.agent_id) ||
-    archivedChats.value !== chat.archived ||
+    legacy.value !== (typeof chat.id === 'number') ||
     !chat.title.toLowerCase().includes(query.value.trim().toLowerCase())
   )
 })
@@ -141,29 +144,126 @@ async function loadDirs() {
     if (n === dirsTicket) loading.value = false
   }
 }
-async function loadChats() {
-  const n = ++listTicket
-  if (!selected.value) return
-  const params = new URLSearchParams({
-    directory_id: String(selected.value.id),
-    q: query.value.trim(),
-    archived: String(archivedChats.value),
-    offset: String(offset.value),
-    limit: String(limit),
-  })
-  if (agent.value) params.set('agent_id', String(agent.value))
+interface Permit {
+  id: string
+  agent_id: number
+  directory_id: number
+  review: boolean
+}
+const permits = ref<Permit[]>([])
+async function loadPermits() {
   try {
-    const result = await request('/sessions?' + params)
-    if (n !== listTicket) return
-    if (offset.value && !result.sessions.length) {
-      offset.value = Math.max(0, offset.value - limit)
-      loadChats()
-      return
+    permits.value = await request('/native/permits')
+  } catch {
+    permits.value = []
+  }
+}
+async function release(call: Permit) {
+  const action = call.review
+    ? '确认已在主机核对进程已终止、文件及费用无误？释放名额不会自动重试。'
+    : '停止此目录正在运行的调用？'
+  if (!confirm(action)) return
+  await work(async () => {
+    await request(call.review ? '/native/confirm' : '/native/stop', {
+      client_id: call.id,
+      directory_id: call.directory_id,
+      agent_id: call.agent_id,
+    })
+    await loadPermits()
+    refresh()
+  })
+}
+const listError = ref('')
+const reading = ref(false)
+let pendingList = false
+function nativeChat(d: Directory, id: number, row?: Partial<Chat>): Chat {
+  return {
+    id: d.id + '.' + id + '.' + (row?.thread || 'new'),
+    directory_id: d.id,
+    host_id: d.host_id,
+    agent_id: id,
+    host_name: findHost(d.host_id),
+    agent_name: findAgent(id),
+    engine: p.data.agents.find((a) => a.id === id)?.engine || 'codex',
+    path: d.path,
+    title: row?.title || '新会话',
+    updated_at: row?.updated_at || '',
+    state: row?.state || 'pending',
+    reason: d.reason,
+    pinned: false,
+    archived: false,
+    thread: row?.thread,
+  }
+}
+const nativeTarget = computed(() => {
+  if (typeof p.chatId !== 'string' || !directory.value) return
+  const [, id, thread] = p.chatId.split('.')
+  return nativeChat(directory.value, Number(id), { thread: thread === 'new' ? undefined : thread })
+})
+async function loadChats() {
+  if (reading.value) {
+    pendingList = true
+    return
+  }
+  const n = ++listTicket
+  const d = selected.value
+  if (!d) return
+  reading.value = true
+  try {
+    const issues: string[] = []
+    let items: Chat[] = []
+    if (legacy.value) {
+      const pages = await Promise.all(
+        [true, false].map(async (archived) => {
+          const items: Chat[] = []
+          while (true) {
+            const result = await request(
+              '/sessions?' +
+                new URLSearchParams({
+                  offset: String(items.length),
+                  directory_id: String(d.id),
+                  archived: String(archived),
+                  limit: '100',
+                  q: query.value.trim(),
+                  ...(agent.value ? { agent_id: String(agent.value) } : {}),
+                }),
+            )
+            items.push(...result.sessions)
+            if (!result.more || n !== listTicket) return items
+          }
+        }),
+      )
+      items = pages.flat()
+    } else if (!d.reason && !d.archived) {
+      const groups = await Promise.all(
+        d.agent_ids
+          .filter((id) => !agent.value || agent.value === id)
+          .map(async (id) => {
+            try {
+              const result = await request('/native/list', { directory_id: d.id, agent_id: id })
+              return result.sessions.map((row: Chat) => nativeChat(d, id, row)) as Chat[]
+            } catch (e) {
+              issues.push(findAgent(id) + ' · ' + (e as Error).message)
+              return []
+            }
+          }),
+      )
+      items = groups.flat().filter((c) => c.title.toLowerCase().includes(query.value.trim().toLowerCase()))
     }
-    sessions.value = result.sessions
-    more.value = result.more
+    if (n !== listTicket) return
+    listError.value = issues.join(' · ')
+    items.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+    if (offset.value >= items.length) offset.value = 0
+    sessions.value = items.slice(offset.value, offset.value + limit)
+    more.value = items.length > offset.value + limit
   } catch (e) {
-    if (n === listTicket) error.value = (e as Error).message
+    if (n === listTicket) listError.value = (e as Error).message
+  } finally {
+    reading.value = false
+    if (pendingList) {
+      pendingList = false
+      loadChats()
+    }
   }
 }
 function refresh() {
@@ -171,16 +271,18 @@ function refresh() {
   loadDirs()
   loadChats()
   chatPanel.value?.sync()
+  loadPermits()
 }
 watch(archivedDirs, () => {
   directories.value = []
   loadDirs()
 })
-watch([() => selected.value?.id, agent, archivedChats, query], () => {
+watch([() => selected.value?.id, agent, legacy, query], () => {
   ++listTicket
   offset.value = 0
   more.value = false
   sessions.value = []
+  listError.value = ''
   clearTimeout(timer)
   timer = window.setTimeout(loadChats, 100)
 })
@@ -190,21 +292,21 @@ function paginate(step: number) {
 }
 function reveal() {
   reset()
-  archivedChats.value = !!currentChat.value?.archived
+  legacy.value = typeof p.chatId === 'number'
   archivedDirs.value = currentChat.value?.reason === '目录已归档'
 }
 function reset() {
   host.value = agent.value = ''
   directoryQuery.value = query.value = ''
   offset.value = 0
-  archivedDirs.value = archivedChats.value = false
+  archivedDirs.value = legacy.value = false
   loadChats()
 }
 function choose(d: Directory) {
   if (p.directoryId !== d.id) {
     emit('select', 0, d.id)
     query.value = ''
-    archivedChats.value = false
+    legacy.value = false
   }
   if (mobile.value) drawer.value = 'sessions'
   else if (collapsed.value.sessions) toggle('sessions')
@@ -262,7 +364,7 @@ const newDir = ref<Directory>(),
 function installed(id: number) {
   const a = p.data.agents.find((item) => item.id === id)
   const h = hosts.value.find((item) => item.id === a?.host_id)
-  return !!(a?.config.enabled && !a.config.archived && h?.online && h.health.engines?.[a.engine || 'codex'])
+  return !!(a?.config.enabled && !a.config.archived && h?.online && nativeSessions(h) && h.health.engines?.[a.engine || 'codex'])
 }
 function begin(current?: Chat) {
   const d = current ? directory.value : selected.value
@@ -281,48 +383,43 @@ function begin(current?: Chat) {
   modal.value?.showModal()
 }
 function create() {
-  work(async () => {
-    const chat = await request('/sessions', {
-      directory_id: newDir.value?.id,
-      agent_id: targetAgent.value,
-    })
-    modal.value?.close()
-    query.value = ''
-    offset.value = 0
-    archivedChats.value = false
-    if (!selected.value) directoryQuery.value = ''
-    if (host.value && host.value !== chat.host_id) host.value = ''
-    if (agent.value && agent.value !== chat.agent_id) agent.value = ''
-    openChat(chat)
-  }, true)
+  if (!newDir.value || !targetAgent.value) return
+  modal.value?.close()
+  query.value = ''
+  offset.value = 0
+  legacy.value = false
+  host.value = agent.value = ''
+  directoryQuery.value = ''
+  openChat(nativeChat(newDir.value, targetAgent.value))
 }
-const title = ref(''),
-  renaming = ref<Chat>()
-function renameChat(c: Chat) {
-  title.value = c.title
-  renaming.value = c
-  modalError.value = ''
-  rename.value?.showModal()
+function sent(thread: string) {
+  if (!nativeTarget.value) return
+  openChat({
+    ...nativeTarget.value,
+    id: p.directoryId + '.' + nativeTarget.value.agent_id + '.' + thread,
+    thread,
+  })
+  loadChats()
 }
-function edit(c: Chat, patch: Partial<Chat>) {
-  work(async () => {
-    await request('/sessions/' + c.id, patch)
-    if (patch.title) rename.value?.close()
-    if (patch.archived && c.id === p.chatId) emit('select', 0, c.directory_id)
-    else if (c.id === p.chatId) chatPanel.value?.sync()
-    await loadChats()
-  }, !!patch.title)
-}
+let listPoll: number
 onMounted(() => {
   loadDirs()
   media.addEventListener('change', resize)
+  loadPermits()
   poll = window.setInterval(() => {
-    loadDirs()
-    loadChats()
-  }, 15000)
+    if (!document.hidden) {
+      loadDirs()
+      loadPermits()
+    }
+  }, 5000)
+  listPoll = window.setInterval(() => {
+    if (!document.hidden && !reading.value && !legacy.value) loadChats()
+  }, 2000)
 })
 onUnmounted(() => {
   clearInterval(poll)
+  clearInterval(listPoll)
+  ++listTicket
   clearTimeout(timer)
   media.removeEventListener('change', resize)
 })
@@ -364,6 +461,18 @@ onUnmounted(() => {
       <button class="link standalone" @click="editor?.show(true)"><Workflow :size="16" />独立 RSI</button>
     </div>
     <div v-if="error" class="error">{{ error }}<button @click="refresh">刷新</button></div>
+    <div
+      class="error"
+      v-for="call in permits.filter(
+        (x) => x.review || !Array.from(p.views.values()).some((v) => v.pending?.client_id === x.id),
+      )"
+      :key="call.id"
+    >
+      {{ findAgent(call.agent_id) }} ·
+      {{ directories.find((d) => d.id === call.directory_id)?.path || '目录 #' + call.directory_id }} ·
+      {{ call.review ? '上次调用结果待核对' : '执行中' }}
+      <button class="link" @click="release(call)">{{ call.review ? '确认已终止' : '停止该调用' }}</button>
+    </div>
     <div class="desk panel">
       <button v-if="mobile && drawer" aria-label="关闭抽屉" class="shade" @click="drawer = ''"></button>
       <aside v-if="visible('dirs')" class="side directories" aria-label="工作目录">
@@ -451,8 +560,8 @@ onUnmounted(() => {
         <div class="side-list">
           <article v-for="c in sessions" :key="c.id" :class="{ chosen: p.chatId === c.id }">
             <button class="session-open" :data-session-id="c.id" @click="openChat(c)">
-              <b><Pin v-if="c.pinned" :size="14" />{{ c.title }}</b>
-              <small>{{ c.agent_name }}</small>
+              <b>{{ c.title }}</b>
+              <small>{{ c.agent_name }}{{ legacy ? ' · 旧记录' : '' }}</small>
               <small
                 ><span
                   :class="{ positive: active(c.state), negative: uncertain(c.state) || retryable(c.state) }"
@@ -461,24 +570,20 @@ onUnmounted(() => {
                 · {{ when(c.updated_at).slice(0, -3) }}</small
               >
             </button>
-            <div class="item-actions">
-              <button :disabled="busy" @click="edit(c, { pinned: !c.pinned })">
-                <PinOff v-if="c.pinned" :size="13" /><Pin v-else :size="13" />{{
-                  c.pinned ? '取消置顶' : '置顶'
-                }}
-              </button>
-              <button :disabled="busy" @click="renameChat(c)"><Pencil :size="13" />重命名</button>
-              <button :disabled="busy" @click="edit(c, { archived: !c.archived })">
-                <Archive :size="13" />{{ c.archived ? '恢复' : '归档' }}
-              </button>
-            </div>
           </article>
-          <p v-if="!sessions.length" class="side-info">
+          <p v-if="listError" class="side-info negative">{{ listError }}</p>
+          <p v-if="!sessions.length && !listError" class="side-info">
             {{
               !selected
                 ? '请从左侧选择匹配的工作目录。'
                 : selected.reason ||
-                  (query ? '没有匹配的会话。' : archivedChats ? '暂无归档会话。' : '新建会话，开始项目对话。')
+                  (query
+                    ? '没有匹配的会话。'
+                    : legacy
+                      ? '暂无旧记录。'
+                      : reading
+                        ? '正在读取原生会话…'
+                        : '此目录还没有原生会话。')
             }}
           </p>
         </div>
@@ -489,15 +594,17 @@ onUnmounted(() => {
             <ChevronRight :size="16" />
           </button>
         </div>
-        <button class="archive-filter" @click="archivedChats = !archivedChats">
-          <Archive :size="15" />{{ archivedChats ? '查看活动会话' : '已归档会话' }}
+        <button class="archive-filter" @click="legacy = !legacy">
+          <Archive :size="15" />{{ legacy ? '返回原生会话' : '旧版记录（只读）' }}
         </button>
       </aside>
       <Conversation
-        v-if="p.chatId"
+        v-if="p.chatId && (typeof p.chatId === 'number' || nativeTarget)"
         :key="p.chatId"
         ref="chatPanel"
         :id="p.chatId"
+        :target="nativeTarget"
+        @sent="sent"
         :data="data"
         :view="chatViews"
         :filtered="outOfScope"
@@ -560,26 +667,13 @@ onUnmounted(() => {
           </select></label
         >
         <p v-if="!targetAgent || !installed(targetAgent)" class="negative">
-          请选择已安装的 Agent，或检查主机连接。
+          请检查主机连接、Worker 版本和已安装的 Agent。
         </p>
-        <p>会话可修改项目文件和运行测试。更换 Agent 请新建会话。</p>
+        <p>首条消息发出后，Agent 在主机上保存会话。拥有此目录和 Agent 权限的用户可查看并续聊。</p>
         <p v-if="modalError" class="error">{{ modalError }}</p>
         <button class="btn primary" :disabled="busy || !targetAgent || !installed(targetAgent)">
           创建会话
         </button>
-      </form>
-    </dialog>
-    <dialog ref="rename">
-      <form v-if="renaming" @submit.prevent="edit(renaming, { title })" class="pad">
-        <div class="row">
-          <h2>重命名会话</h2>
-          <button type="button" class="push" aria-label="关闭" @click="rename?.close()">
-            <X :size="16" />
-          </button>
-        </div>
-        <label>会话标题<input v-model.trim="title" required maxlength="120" /></label>
-        <p v-if="modalError" class="error">{{ modalError }}</p>
-        <button class="btn primary foot" :disabled="busy || !title">保存</button>
       </form>
     </dialog>
   </div>

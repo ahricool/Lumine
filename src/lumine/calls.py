@@ -32,9 +32,9 @@ def reserve(db, row, method):
     # Keep the same per-host lock across control center versions.
     db.execute("SELECT pg_advisory_xact_lock(70704,hashtext(%s))", (f"h:{host_id}",))
     busy = db.execute(
-        """SELECT count(*) AS used FROM usage_records
+        """SELECT (SELECT count(*) FROM native_permits WHERE host_id=%s)+count(*) AS used FROM usage_records
         WHERE host_id=%s AND NOT stopped AND state IN ('reserved','sent','running','unknown')""",
-        (host_id,),
+        (host_id, host_id),
     ).fetchone()["used"]
     if busy >= call_capacity(cfg):
         return None

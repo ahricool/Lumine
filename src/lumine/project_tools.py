@@ -20,7 +20,7 @@ class ProjectError(Exception):
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 MAX_FILE = 2 * 1024 * 1024
 TOOL_OUTPUT_LIMIT = 48000
-PRIVATE = {".git", ".ssh", ".codex", ".aws", ".gnupg", ".lumine"}
+PRIVATE = {".git", ".ssh", ".codex", ".claude", ".claude.json", ".gemini", ".aws", ".gnupg", ".lumine"}
 
 
 def identity(info):

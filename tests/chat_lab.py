@@ -12,7 +12,6 @@ import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from uuid import uuid4
 
 import httpx
 
@@ -179,6 +178,7 @@ uv run uvicorn src.main:app
                 LLM_CLI_AGY_PATH="/stream-cli",
                 LLM_CLI_CLAUDE_PATH="/stream-cli",
                 LUMINE_PROJECT_ROOTS="/projects",
+                HOME="/tmp",
             )
             fixtures.append({"name": name, "id": hid})
         for _ in range(150):
@@ -207,33 +207,32 @@ uv run uvicorn src.main:app
         def check_offline():
             # Both browser-registered directories have the same path. Lose EAST
             # after the page closes and leave the WEST Worker connected.
-            sessions = client.get("/api/sessions").raise_for_status().json()["sessions"]
-            sid = next(
-                s["id"]
-                for s in sessions
-                if s["host_name"] == "EAST" and s["path"] == "/projects/app"
-            )
-            path = f"/api/sessions/{sid}"
-            before = client.get(path).raise_for_status().json()["messages"]
-            assert before
+            dirs = client.get("/api/directories").json()["directories"]
+            east, west = fixtures
+
+            def target(host):
+                return {
+                    "directory_id": next(
+                        d["id"]
+                        for d in dirs
+                        if d["host_id"] == host["id"] and d["path"] == "/projects/app"
+                    ),
+                    "agent_id": host["agents"]["Codex"],
+                }
+
+            route = "/api/native/list"
+            assert client.post(route, json=target(east)).json()["sessions"]
+            assert not client.get("/api/sessions").json()["sessions"]
             docker("kill", workers["EAST"])
-            for _ in range(250):
-                current = client.get(path).raise_for_status().json()
-                if "离线" in current["session"]["reason"]:
+            for _ in range(100):
+                response = client.post(route, json=target(east))
+                if response.status_code == 409 and "离线" in response.text:
                     break
                 time.sleep(0.1)
             else:
-                raise AssertionError("Offline Worker was not detected")
-            assert current["messages"] == before
-            hosts = client.get("/api/overview").raise_for_status().json()["hosts"]
-            assert any(h["config"]["name"] == "WEST" and h["online"] for h in hosts)
-            response = client.post(
-                path + "/messages",
-                json={"client_id": str(uuid4()), "content": "read project"},
-            )
-            assert response.status_code == 409 and "离线" in response.text
-            assert client.get(path).raise_for_status().json()["messages"] == before
-            print("EAST offline, history intact, WEST available, no fallback")
+                raise AssertionError("offline Worker was not detected")
+            assert client.post(route, json=target(west)).json()["sessions"]
+            print("EAST offline, no stored history or fallback, WEST still available")
 
         yield {"url": url, "auth": auth, "hosts": fixtures}, check_offline
 

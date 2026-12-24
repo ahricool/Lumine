@@ -62,7 +62,9 @@ def project(dsn, tmp_path, monkeypatch):
     for name in ("README.md", "answer.txt", "schema.json"):
         (repo / name).write_text("fixture-" + name)
     cli = Path(__file__).with_name("chat_cli.py").resolve()
-    with lab(dsn, port(), 2, real_cli=cli, project_roots=str(root)) as (
+    with lab(
+        dsn, port(), 2, real_cli=cli, legacy_sessions=True, project_roots=str(root)
+    ) as (
         c,
         workers,
         servers,
@@ -471,6 +473,7 @@ def test_discovered_cli_sessions_and_default_writes(dsn, tmp_path):
         dsn,
         port(),
         real_cli=Path(__file__).with_name("chat_cli.py").resolve(),
+        legacy_sessions=True,
         project_roots=str(repo),
         cli_paths=paths,
     ) as (c, _, _):
@@ -538,6 +541,7 @@ def test_sole_cli_removed_and_reinstalled(dsn, tmp_path):
         dsn,
         port(),
         real_cli=repo / "missing",
+        legacy_sessions=True,
         project_roots=str(repo),
         cli_paths={"agy": str(cli)},
     ) as (c, _, _):

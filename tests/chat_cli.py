@@ -51,12 +51,43 @@ def answer(prompt):
 
 
 def app_server():
+    import uuid
+
+    global THREAD
+    store = Path.home() / ".fixture-history"
+    native = False
     for raw in sys.stdin:
         req = json.loads(raw)
         method = req.get("method")
         if method == "initialize":
             send(id=req["id"], result={"userAgent": "codex/0.179.0"})
-        elif method == "thread/start":
+        elif method == "thread/list":
+            paths = req["params"]["cwd"]
+            rows = [json.loads(f.read_text()) for f in store.glob("*.json")]
+            send(id=req["id"], result={"data": [r for r in rows if r["cwd"] in paths]})
+        elif method == "thread/turns/list":
+            row = json.loads(
+                (store / (req["params"]["threadId"] + ".json")).read_text()
+            )
+            send(id=req["id"], result={"data": row["turns"][::-1]})
+        elif method in ("thread/start", "thread/resume"):
+            native = not req["params"].get("ephemeral", False)
+            if native:
+                store.mkdir(exist_ok=True)
+                THREAD = req["params"].get("threadId", str(uuid.uuid4()))
+                IDS["threadId"] = THREAD
+                dest = store / (THREAD + ".json")
+                row = (
+                    json.loads(dest.read_text())
+                    if dest.exists()
+                    else {
+                        "id": THREAD,
+                        "updatedAt": int(time.time()),
+                        "cwd": req["params"]["cwd"],
+                        "turns": [],
+                    }
+                )
+
             send(
                 id=req["id"],
                 result={
@@ -65,6 +96,7 @@ def app_server():
                     "modelProvider": "test",
                     "cwd": req["params"]["cwd"],
                     "isolatedDynamicTools": True,
+                    "sandbox": {"type": "readOnly"},
                 },
             )
         elif method == "turn/start":
@@ -91,6 +123,17 @@ def app_server():
                 "text": text + body,
                 "phase": "final_answer",
             }
+            if native:
+                row["preview"] = row.get("preview", prompt)
+                row["turns"].append(
+                    {
+                        "items": [
+                            {"type": "userMessage", "content": req["params"]["input"]},
+                            item,
+                        ]
+                    }
+                )
+                dest.write_text(json.dumps(row))
             send(method="item/completed", params=dict(IDS, item=item))
             send(
                 method="turn/completed",

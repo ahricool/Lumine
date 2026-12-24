@@ -34,10 +34,11 @@ const tabs = [
   { page: 3, title: '任务中心', icon: Layers },
   { page: 4, title: '设置', icon: Settings },
 ]
-const initial = /^#sessions(?:\/(\d+))?$/.exec(location.hash)
-const chatId = ref(Number(initial?.[1] || 0))
-const directoryId = ref(0)
-const views = reactive(new Map<number, View>())
+const initial = /^#sessions(?:\/(\d+|\d+\.\d+\.(?:[a-f0-9-]{36}|new)))?$/.exec(location.hash)
+const route = initial?.[1] || ''
+const chatId = ref<string | number>(route.includes('.') ? route : Number(route))
+const directoryId = ref(route.includes('.') ? Number(route.split('.')[0]) : 0)
+const views = reactive(new Map<string | number, View>())
 const page = ref(initial ? 6 : 0),
   data = ref<Overview>(),
   error = ref(''),
@@ -138,7 +139,7 @@ async function list() {
     error.value = (e as Error).message
   }
 }
-function selectChat(session: number, directory = directoryId.value) {
+function selectChat(session: number | string, directory = directoryId.value) {
   chatId.value = session
   directoryId.value = directory
   if (page.value === 6) history.replaceState(null, '', '#sessions' + (session ? '/' + session : ''))

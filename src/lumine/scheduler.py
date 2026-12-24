@@ -452,7 +452,7 @@ class Scheduler:
                     )
             settings = db.execute("SELECT * FROM scheduler_settings").fetchone()
             busy = db.execute(
-                "SELECT count(*) n FROM task_runs WHERE worker IS NOT NULL"
+                "SELECT count(*)+(SELECT count(*) FROM native_permits) n FROM task_runs WHERE worker IS NOT NULL"
             ).fetchone()["n"]
             pending = db.execute("""WITH candidates AS MATERIALIZED (
                 SELECT candidate.id,u.role,u.enabled,u.quota,u.dispatched,candidate.priority
@@ -464,7 +464,7 @@ class Scheduler:
             )
             SELECT r.*,c.role,c.enabled,c.quota,t.binding,
                 EXISTS(SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown') unresolved,
-                (SELECT count(*) FROM task_runs b WHERE b.owner_id=r.owner_id AND worker IS NOT NULL) used
+                (SELECT count(*) FROM task_runs b WHERE b.owner_id=r.owner_id AND worker IS NOT NULL) + (SELECT count(*) FROM native_permits WHERE owner_id=r.owner_id) used
                 FROM candidates c JOIN task_runs r ON r.id=c.id JOIN tasks t ON t.id=r.task_id
                 WHERE r.state='queued' ORDER BY c.dispatched NULLS FIRST,c.priority DESC,r.id
                 FOR UPDATE OF r SKIP LOCKED""").fetchall()

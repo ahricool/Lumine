@@ -1,181 +1,125 @@
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { ApiError, request } from '../account'
-import { active, uncertain, type Chat, type ChatMessage, type HistoryPage } from './types'
+import { account, request } from '../account'
+import { onMounted, onBeforeUnmount, ref } from 'vue'
+import type { Chat, ChatMessage, View } from './types'
 
-type Chunk = {
-  session_id: number
-  message_id: number
-  run_id: number
-  epoch: number
-  seq: number
-  kind: 'text' | 'tool' | 'file' | 'sync'
-  text: string
+export function binding(chat: Chat) {
+  return { directory_id: chat.directory_id, agent_id: chat.agent_id }
+}
+export async function sendNative(chat: Chat, pending: NonNullable<View['pending']>) {
+  const uid = account.value!.uid
+  const res = await fetch('/api/native/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Lumine': 'agent', 'X-Lumine-Uid': String(uid) },
+    body: JSON.stringify({
+      ...binding(chat),
+      thread: chat.thread,
+      client_id: pending.client_id,
+      content: pending.content,
+    }),
+  })
+  if (!res.ok || !res.body) {
+    if (res.status === 401 && account.value?.uid === uid) account.value = null
+    throw new Error((await res.json().catch(() => null))?.detail || '发送失败')
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) throw new Error('连接中断，请先核对主机上的会话记录。')
+    buffer += value
+    const lines = buffer.split('\n')
+    buffer = lines.pop()!
+    for (const line of lines) {
+      if (!line.trim()) continue
+      const item = JSON.parse(line)
+      if (item.error) throw new Error(item.error)
+      if (item.thread) return item.thread as string
+      if (item.kind === 'text') pending.preview += item.delta
+      else pending.tools.push(item.delta)
+    }
+  }
 }
 
-// One instance lives for one immutable session id. Replacing the component
-// closes only its EventSource. It never cancels the server's task.
-export function useConversation(id: number, changed: (session: Chat) => void) {
-  const path = '/sessions/' + id
-  const chat = ref<Chat>()
+export function useConversation(id: string | number, target: Chat | undefined, changed: (c: Chat) => void) {
+  const chat = ref<Chat | undefined>(target)
   const messages = ref<ChatMessage[]>([])
-  const connected = ref(false)
-  const error = ref('')
-  const more = ref(false)
-  const paging = ref(false)
-  const direct = computed(() => messages.value.find((m) => m.role === 'assistant' && active(m.state)))
-  const exploring = computed(() => messages.value.some((m) => m.role === 'rsi' && active(m.state)))
-  let cursor = 0
-  let source: EventSource | undefined
-  let disposed = false
-  let refresh: Promise<void> | undefined
-  let pending = false
-  let timer: number, polling: number
-  let queue: [number, Chunk][] = []
-
-  function fail(e: unknown) {
-    error.value = (e as Error).message
-    if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
-      messages.value = []
-      chat.value = undefined
-      source?.close()
-      source = undefined
-      connected.value = false
+  const error = ref(''),
+    more = ref(false),
+    paging = ref(false),
+    busy = ref(false)
+  let timer: number,
+    disposed = false,
+    reading = false
+  async function load(previous = false) {
+    if (reading || disposed) return
+    if (target && !target.thread) {
+      changed(target)
+      return
+    }
+    reading = true
+    const before = previous ? messages.value[0]?.id : undefined
+    try {
+      const page = target
+        ? await request('/native/read', {
+            ...binding(target),
+            thread: target.thread,
+            before,
+            revision: chat.value?.revision,
+          })
+        : await request('/sessions/' + id + (before ? '?before=' + before : ''))
+      if (disposed) return
+      error.value = ''
+      busy.value = !!page.busy
+      const current: Chat = target ? { ...target, ...page.session } : page.session
+      if (!page.unchanged) {
+        const rows: ChatMessage[] = page.messages.map((m: ChatMessage) => ({
+          ...m,
+          state: m.state || 'completed',
+        }))
+        if (previous) messages.value = [...rows, ...messages.value]
+        else if (
+          target &&
+          rows.length &&
+          messages.value.length &&
+          rows[0].id <= messages.value.at(-1)!.id + 1
+        ) {
+          messages.value = [...messages.value.filter((m) => m.id < rows[0].id), ...rows]
+        } else messages.value = rows
+        more.value = !!page.more && messages.value[0]?.id > 1
+        if (!target) more.value = page.more
+      }
+      if (!previous) {
+        chat.value = current
+        changed(current)
+      }
+    } catch (e) {
+      error.value = (e as Error).message
+      if (target) {
+        messages.value = []
+        chat.value = { ...target }
+      }
+    } finally {
+      reading = false
     }
   }
   async function older() {
-    if (paging.value || !more.value || !messages.value.length) return
     paging.value = true
     try {
-      const page: HistoryPage = await request(path + '?before=' + messages.value[0].id)
-      if (disposed || !chat.value) return
-      const first = messages.value[0].id
-      messages.value.unshift(...page.messages.filter((m) => m.id < first))
-      more.value = page.more
-    } catch (e) {
-      fail(e)
+      await load(true)
     } finally {
       paging.value = false
     }
   }
-  function schedule() {
-    if (!timer && !disposed)
-      timer = window.setTimeout(() => {
-        timer = 0
-        sync()
-      }, 120)
-  }
-  function apply(eventId: number, data: Chunk) {
-    if (eventId <= cursor || data.session_id !== id) return
-    if (data.kind === 'sync') return schedule()
-    const m = messages.value.find((m) => m.id === data.message_id)
-    if (!m || m.epoch !== data.epoch || m.run_id !== data.run_id) return schedule()
-    if (data.seq <= (m.seq || 0)) return
-    if (data.seq !== (m.seq || 0) + 1) return schedule()
-    if (data.kind === 'text') m.content += data.text
-    else m.events.push({ run_id: data.run_id, epoch: data.epoch, kind: data.kind, text: data.text })
-    m.seq = data.seq
-    cursor = eventId
-  }
-  function connect() {
-    if (disposed || !chat.value || (source && source.readyState !== EventSource.CLOSED)) return
-    const stream = new EventSource('/api' + path + '/stream?after=' + cursor)
-    source = stream
-    let reconnect = false
-    stream.onopen = () => {
-      if (stream !== source) return
-      connected.value = true
-      if (reconnect) schedule()
-    }
-    stream.onerror = () => {
-      if (stream !== source) return
-      connected.value = false
-      reconnect = true
-      if (stream.readyState === EventSource.CLOSED) {
-        source = undefined
-        schedule()
-      }
-    }
-    stream.onmessage = (e) => {
-      if (stream !== source || disposed) return
-      const chunk: Chunk = JSON.parse(e.data)
-      if (refresh) queue.push([Number(e.lastEventId), chunk])
-      else apply(Number(e.lastEventId), chunk)
-    }
-  }
-  // Buffer frames while reading the durable snapshot. Only replay frames
-  // beyond its transaction cursor, even if the previous request completed late.
-  function sync() {
-    if (disposed) return Promise.resolve()
-    if (refresh) {
-      pending = true
-      return refresh
-    }
-    refresh = (async () => {
-      try {
-        const page: HistoryPage = await request(path)
-        if (disposed) return
-        // A reconnect can span multiple pages. Include any older mutable cards
-        // that were already loaded, without discarding immutable chat history.
-        const previous = messages.value
-        const mutable = previous.find(
-          (m) =>
-            (m.role === 'rsi' && !m.abandoned && m.state !== 'completed') ||
-            active(m.state) ||
-            uncertain(m.state),
-        )
-        const boundary = mutable?.id ?? previous.at(-1)?.id
-        const fresh = page.messages
-        let hasMore = page.more
-        while (boundary && hasMore && fresh[0]?.id > boundary) {
-          const next: HistoryPage = await request(path + '?limit=100&before=' + fresh[0].id)
-          if (disposed) return
-          if (!next.messages.length || next.messages[0].id >= fresh[0].id) break
-          fresh.unshift(...next.messages)
-          hasMore = next.more
-        }
-        const old = messages.value.filter((m) => m.id < fresh[0]?.id)
-        // Extra rows at the head would shift the reader's scroll position.
-        const first = messages.value[0]?.id
-        const updated = first ? fresh.filter((m) => m.id >= first) : fresh
-        if (!old.length) more.value = hasMore || updated.length !== fresh.length
-        messages.value = [...old, ...updated]
-        chat.value = page.session
-        cursor = page.cursor
-        error.value = ''
-        changed(page.session)
-        connect()
-      } catch (e) {
-        fail(e)
-      } finally {
-        refresh = undefined
-        if (chat.value && !disposed) for (const event of queue) apply(...event)
-        queue = []
-        if (pending) {
-          pending = false
-          schedule()
-        }
-      }
-    })()
-    return refresh
-  }
   onMounted(() => {
-    sync()
-    let ticks = 0
-    polling = window.setInterval(() => {
-      if (!connected.value || exploring.value || ++ticks >= 10) {
-        ticks = 0
-        sync()
-      }
-    }, 3000)
-    window.addEventListener('online', sync)
+    load()
+    if (target?.thread)
+      timer = window.setInterval(() => {
+        if (!document.hidden) load()
+      }, 1800)
   })
-  onUnmounted(() => {
+  onBeforeUnmount(() => {
     disposed = true
-    source?.close()
-    source = undefined
-    window.removeEventListener('online', sync)
-    clearInterval(polling)
-    clearTimeout(timer)
+    clearInterval(timer)
   })
-  return { chat, messages, connected, error, more, paging, direct, sync, older }
+  return { chat, messages, error, more, paging, busy, sync: () => load(), older }
 }

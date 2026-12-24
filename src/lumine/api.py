@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import bridge, console, projects, sessions
+from . import bridge, console, native, projects, sessions
 from .auth import Sessions, User, router
 from .model import Agent
 from .provision import Provisioner
@@ -83,6 +83,7 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     app.include_router(bridge.router)
     app.include_router(projects.router)
     app.include_router(sessions.router)
+    app.include_router(native.router)
 
     @app.exception_handler(KeyError)
     async def missing(request, exc):

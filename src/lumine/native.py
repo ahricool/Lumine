@@ -1,0 +1,356 @@
+"""Stateless native history proxy. Persist permits only, never chat data."""
+
+import asyncio
+import json
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+
+from .auth import User
+from .calls import call_capacity
+from .chat_stream import StreamFilter
+from .console import audit
+from .projects import allowed
+from .resources import scrub
+
+router = APIRouter(prefix="/api/native")
+
+
+class Target(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    directory_id: PositiveInt
+    agent_id: PositiveInt
+
+
+class Read(Target):
+    thread: UUID
+    before: int | None = Field(None, gt=0)
+    revision: str = Field("", max_length=150)
+
+
+class Send(Target):
+    thread: UUID | None = None
+    content: str = Field(min_length=1, max_length=16000)
+    client_id: UUID
+
+
+class Control(Target):
+    client_id: UUID
+
+
+def target(db, uid, body):
+    d = allowed(db, uid, body.directory_id, body.agent_id)
+    link = db.execute(
+        "SELECT session,version FROM worker_links WHERE host_id=%s FOR SHARE",
+        (d["host_id"],),
+    ).fetchone()
+    if not link:
+        raise ValueError("Worker 已断线")
+    if int(link["version"].split(".")[1]) < 4:
+        raise ValueError("原生会话需要管理员手动更新 Worker 至 2.4 或更高版本")
+    return d, link["session"]
+
+
+def dispatchable(store, link, msg):
+    """Recheck at the process holding the authenticated Worker, including after a relay delay."""
+    if msg["type"] == "native_stop":
+        return True
+    uid = msg.pop("uid")
+    body = Target(directory_id=msg["directory_id"], agent_id=msg["agent_id"])
+    try:
+        with store.session() as db:
+            d, current = target(db, uid, body)
+            if (
+                current != link
+                or d["spec"].get("engine", "codex") != msg["engine"]
+                or (d["path"], d["identity"])
+                != (msg["project"]["path"], msg["project"]["identity"])
+            ):
+                return False
+            if msg["op"] == "send":
+                return bool(
+                    db.execute(
+                        """UPDATE native_permits SET sent=true
+                    WHERE id=%s AND owner_id=%s AND directory_id=%s AND agent_id=%s
+                    AND link=%s AND NOT sent AND NOT uncertain AND expires>now()
+                    RETURNING id""",
+                        (msg["client_id"], uid, body.directory_id, body.agent_id, link),
+                    ).fetchone()
+                )
+            return True
+    except (PermissionError, ValueError):
+        return False
+
+
+def permit(db, uid, d, body, link):
+    host = d["host_id"]
+    cfg = d["config"]
+    if (
+        cfg["maintenance"]
+        or not cfg["accepting"]
+        or db.execute(
+            "SELECT 1 FROM worker_deployments WHERE host_id=%s AND state IN ('queued','deploying','connecting')",
+            (host,),
+        ).fetchone()
+    ):
+        raise ValueError("主机正在维护或已停止接单")
+    db.execute("SELECT pg_advisory_xact_lock(70704,hashtext(%s))", (f"h:{host}",))
+    if db.execute(
+        """SELECT 1 FROM native_permits WHERE directory_id=%s
+       UNION ALL SELECT 1 FROM task_runs r WHERE requirements->>'project_write'='true'
+       AND requirements->>'directory_id'=%s AND (worker IS NOT NULL OR EXISTS(
+       SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown'))""",
+        (d["id"], str(d["id"])),
+    ).fetchone():
+        raise ValueError("目录有运行中或待核对的调用")
+    usage = db.execute(
+        """WITH busy AS (
+        SELECT owner_id,host_id,agent_id FROM task_runs WHERE worker IS NOT NULL
+        UNION ALL SELECT owner_id,host_id,agent_id FROM native_permits)
+        SELECT count(*) >= (SELECT capacity FROM scheduler_settings) AS global_full,
+        count(*) FILTER(WHERE owner_id=%s)>=(SELECT quota FROM users WHERE id=%s) user_full,
+        count(*) FILTER(WHERE host_id=%s)>=%s host_full,
+        count(*) FILTER(WHERE agent_id=%s)>=%s agent_full,
+        (SELECT count(*) FROM native_permits WHERE host_id=%s)+
+        (SELECT count(*) FROM usage_records WHERE host_id=%s AND NOT stopped AND state IN ('reserved','sent','running','unknown'))>=%s calls_full
+        FROM busy""",
+        (
+            uid,
+            uid,
+            host,
+            cfg["capacity"],
+            body.agent_id,
+            d["spec"]["capacity"],
+            host,
+            host,
+            call_capacity(cfg),
+        ),
+    ).fetchone()
+    if any(usage.values()):
+        raise ValueError("当前并发名额已满，请稍后再试")
+    if db.execute(
+        "SELECT 1 FROM audit_logs WHERE action='native.send' AND details->>'request'=%s",
+        (str(body.client_id),),
+    ).fetchone():
+        raise ValueError("该请求已提交，请刷新原生记录核对结果")
+    db.execute(
+        """INSERT INTO native_permits(id,owner_id,host_id,agent_id,directory_id,link,expires)
+       VALUES(%s,%s,%s,%s,%s,%s,now()+make_interval(secs=>%s))""",
+        (
+            body.client_id,
+            uid,
+            host,
+            body.agent_id,
+            d["id"],
+            link,
+            d["spec"]["seconds"] + 20,
+        ),
+    )
+    audit(db, {"uid": uid}, "native.send", host, {"request": str(body.client_id)})
+
+
+def prepare(store, uid, body, op):
+    with store.session() as db:
+        if op == "send":
+            db.execute("SELECT pg_advisory_xact_lock(70701)")
+        d, link = target(db, uid, body)
+        if op == "send":
+            if not body.content.strip():
+                raise ValueError("请输入消息")
+            permit(db, uid, d, body, link)
+            body.content = scrub(body.content)
+        packet = dict(
+            type="native",
+            uid=uid,
+            op=op,
+            id=uuid4().hex,
+            engine=d["spec"].get("engine", "codex"),
+            project={
+                "path": d["path"],
+                "identity": d["identity"],
+                "write": op == "send",
+            },
+            timeout=d["spec"]["seconds"] if op == "send" else 25,
+            **body.model_dump(mode="json"),
+        )
+        return link, packet
+
+
+def finish(store, uid, body, link, outcome):
+    if isinstance(body, Send):
+        with store.session() as db:
+            db.execute(
+                (
+                    "UPDATE native_permits SET uncertain=true"
+                    if outcome.get("unknown")
+                    else "DELETE FROM native_permits"
+                )
+                + " WHERE id=%s AND link=%s AND owner_id=%s",
+                (body.client_id, link, uid),
+            )
+    with store.session() as db:
+        _directory, current = target(db, uid, body)
+        if current != link:
+            raise ValueError("Worker 连接已变化，请刷新核对")
+        if isinstance(body, Read):
+            outcome["busy"] = bool(
+                db.execute(
+                    "SELECT 1 FROM native_permits WHERE directory_id=%s",
+                    (body.directory_id,),
+                ).fetchone()
+            )
+    return scrub(outcome)
+
+
+@router.get("/permits")
+def permits(request: Request, user: User):
+    with request.app.state.store.session() as db:
+        return db.execute(
+            """SELECT p.id,p.directory_id,p.agent_id,
+          (p.uncertain OR p.expires<now() OR l.session IS NULL) AS review
+          FROM native_permits p LEFT JOIN worker_links l ON p.link=l.session
+          WHERE owner_id=%s OR %s""",
+            (user["uid"], user["role"] == "admin"),
+        ).fetchall()
+
+
+def alive(store, link):
+    with store.session() as db:
+        return (
+            db.execute(
+                "SELECT 1 FROM worker_links WHERE session=%s AND heartbeat>now()-interval '20 seconds'",
+                (link,),
+            ).fetchone()
+            is not None
+        )
+
+
+async def exchange(store, uid, body, op, preview=None):
+    link, msg = await asyncio.to_thread(prepare, store, uid, body, op)
+    relay = store.signals.relay
+    address = link + "." + msg["id"]
+    queue = relay.routes[address] = asyncio.Queue()
+    stream = StreamFilter()
+    outcome = {"unknown": True, "error": "Worker 未确认结果，请刷新原生会话核对"}
+    try:
+        await relay.deliver(store, link, msg)
+        async with asyncio.timeout(msg["timeout"] + 12):
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), 3)
+                except TimeoutError:
+                    if not await asyncio.to_thread(alive, store, link):
+                        break
+                    continue
+                if "delta" not in item:
+                    outcome = item
+                    break
+                if preview is not None and not preview.full():
+                    text = (
+                        stream.text(item["delta"])
+                        if item["kind"] == "text"
+                        else scrub(item["delta"])
+                    )
+                    if text:
+                        preview.put_nowait({"delta": text, "kind": item["kind"]})
+    except (TimeoutError, asyncio.QueueFull):
+        pass
+    finally:
+        relay.remove(address)
+        outcome = await asyncio.to_thread(finish, store, uid, body, link, outcome)
+    if outcome.get("error"):
+        raise ValueError(outcome["error"])
+    return outcome
+
+
+@router.post("/list")
+async def listing(request: Request, user: User, body: Target):
+    return await exchange(request.app.state.store, user["uid"], body, "list")
+
+
+@router.post("/read")
+async def read(request: Request, user: User, body: Read):
+    return await exchange(request.app.state.store, user["uid"], body, "read")
+
+
+@router.post("/send")
+async def send(request: Request, user: User, body: Send):
+    # Keep the turn alive across browser disconnects. Whitespace keeps proxies alive.
+    store = request.app.state.store
+    preview = asyncio.Queue(256)
+    job = asyncio.create_task(exchange(store, user["uid"], body, "send", preview))
+    jobs = store.signals.native_jobs
+    jobs.add(job)
+
+    def done(t):
+        jobs.discard(t)
+        if not t.cancelled():
+            t.exception()
+
+    job.add_done_callback(done)
+
+    async def stream():
+        while not job.done():
+            await asyncio.wait([job], timeout=0.2)
+            while not preview.empty():
+                yield json.dumps(preview.get_nowait()) + "\n"
+            if not job.done():
+                yield "\n"
+        try:
+            yield json.dumps(job.result()) + "\n"
+        except (PermissionError, ValueError) as e:
+            yield json.dumps({"error": str(e) or "资源不可用"}) + "\n"
+
+    return StreamingResponse(
+        stream(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"}
+    )
+
+
+@router.post("/stop")
+async def stop(request: Request, user: User, body: Control):
+    store = request.app.state.store
+    with store.session() as db:
+        d, link = target(db, user["uid"], body)
+        row = db.execute(
+            """SELECT 1 FROM native_permits WHERE id=%s AND directory_id=%s AND agent_id=%s
+            AND link=%s AND (owner_id=%s OR %s)""",
+            (
+                body.client_id,
+                body.directory_id,
+                body.agent_id,
+                link,
+                user["uid"],
+                d["role"] == "admin",
+            ),
+        ).fetchone()
+        if row is None:
+            raise PermissionError
+    await store.signals.relay.deliver(
+        store, link, {"type": "native_stop", "id": str(body.client_id)}
+    )
+    return {"requested": True}
+
+
+@router.post("/confirm")
+def confirm(request: Request, user: User, body: Control):
+    with request.app.state.store.session() as db:
+        row = db.execute(
+            """DELETE FROM native_permits p WHERE id=%s AND directory_id=%s AND agent_id=%s
+            AND (uncertain OR expires<now() OR NOT EXISTS(SELECT FROM worker_links l WHERE l.session=p.link))
+            AND (owner_id=%s OR %s) RETURNING host_id""",
+            (
+                body.client_id,
+                body.directory_id,
+                body.agent_id,
+                user["uid"],
+                user["role"] == "admin",
+            ),
+        ).fetchone()
+        if not row:
+            raise PermissionError
+        audit(
+            db, user, "native.confirm", row["host_id"], {"request": str(body.client_id)}
+        )
+        return {"confirmed": True}

@@ -1,0 +1,239 @@
+"""Native session boundaries. No external provider or user profile required."""
+
+from fastapi.testclient import TestClient
+
+from lumine.api import create_app
+
+
+def test_old_session_writes_removed(dsn):
+    app = create_app(dsn)
+    with TestClient(app) as client:
+        paths = client.get("/openapi.json").json()["paths"]
+        assert not [
+            p for p, r in paths.items() if p.startswith("/api/sessions") and "post" in r
+        ]
+        assert "/api/native/list" in paths
+
+
+def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from uuid import uuid4
+
+    import psycopg
+    from lab import lab, port
+
+    root = tmp_path.resolve()
+    monkeypatch.setenv("HOME", str(root))
+    repo = root / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("readback")
+    with lab(
+        dsn,
+        port(),
+        2,
+        real_cli=Path(__file__).with_name("chat_cli.py").resolve(),
+        project_roots=str(root),
+    ) as (c, _, _):
+
+        def post(route, **data):
+            r = c.post("/api/" + route, json=data, timeout=20)
+            assert r.is_success, r.text
+            if route == "native/send":
+                return json.loads(r.text.strip().splitlines()[-1])
+            return r.json()
+
+        def register(folder):
+            return {
+                "directory_id": post(
+                    "directories", host_id=2, path=str(folder), agent_ids=[2]
+                )["id"],
+                "agent_id": 2,
+            }
+
+        target = register(repo)
+        assert not post("native/list", **target)["sessions"]
+        token = str(uuid4())
+        first = post(
+            "native/send", **target, client_id=token, content="UNIQUE_NATIVE_TEXT"
+        )
+        assert "thread" in first, first
+        assert "error" in post(
+            "native/send", **target, client_id=token, content="UNIQUE_NATIVE_TEXT"
+        )
+        sessions = post("native/list", **target)["sessions"]
+        assert len(sessions) == 1 and sessions[0]["thread"] == first["thread"]
+        chosen = dict(target, thread=first["thread"])
+        one = post("native/read", **chosen)
+        assert [m["content"] for m in one["messages"]] == [
+            "UNIQUE_NATIVE_TEXT",
+            "读取项目文件中…\n\nreadback",
+        ]
+        second = post("native/send", **chosen, client_id=str(uuid4()), content="second")
+        assert second == first
+        two = post("native/read", **chosen, revision=one["session"]["revision"])
+        assert len(two["messages"]) == 4
+        assert post("native/read", **chosen, revision=two["session"]["revision"])[
+            "unchanged"
+        ]
+        # Complete requests span several encrypted notifications in both directions.
+        long_text = "原生内容" * 3600
+        assert (
+            post("native/send", **chosen, client_id=str(uuid4()), content=long_text)
+            == first
+        )
+        assert post("native/read", **chosen)["messages"][-2]["content"] == long_text
+        other = register(root)
+        assert (
+            c.post(
+                "/api/native/read", json=dict(other, thread=first["thread"])
+            ).status_code
+            == 409
+        )
+        assert c.post("/api/sessions", json=target).status_code == 405
+        with psycopg.connect(dsn) as db:
+            for table in [
+                "chat_sessions",
+                "chat_messages",
+                "chat_events",
+                "tasks",
+                "task_runs",
+                "native_permits",
+            ]:
+                assert db.execute("SELECT count(*) FROM " + table).fetchone() == (0,), (
+                    table
+                )
+            assert not db.execute(
+                "SELECT FROM audit_logs WHERE details::text LIKE '%UNIQUE_NATIVE_TEXT%'"
+            ).fetchall()
+
+        # Another process appends directly to the Agent's store, without a timestamp change.
+        dest = root / ".fixture-history" / (first["thread"] + ".json")
+        transcript = json.loads(dest.read_text())
+        transcript["turns"].append(
+            {"items": [{"type": "agentMessage", "text": "external terminal reply"}]}
+        )
+        dest.write_text(json.dumps(transcript))
+        latest = post("native/read", **chosen, revision=two["session"]["revision"])
+        assert latest["messages"][-1]["content"] == "external terminal reply"
+        # Verify the runtime retains the directory lock after a lost write.
+        failed = str(uuid4())
+        assert "error" in post(
+            "native/send", **chosen, client_id=failed, content="LAB_LOST"
+        )
+        held = c.get("/api/native/permits").json()
+        assert held == [dict(target, id=failed, review=True)]
+        assert "error" in post(
+            "native/send", **target, client_id=str(uuid4()), content="no replay"
+        )
+        assert (
+            c.post(
+                "/api/native/confirm", json=dict(other, client_id=failed)
+            ).status_code
+            == 403
+        )
+        assert post("native/confirm", **target, client_id=failed)["confirmed"]
+        assert not c.get("/api/native/permits").json()
+        # Revoking the binding must invalidate even a known UUID.
+        post(
+            "directories/" + str(target["directory_id"]),
+            host_id=2,
+            path=str(repo),
+            agent_ids=[],
+        )
+        assert c.post("/api/native/read", json=chosen).status_code == 409
+
+
+def test_claude_rechecks_cwd_and_appends_without_timestamp(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import re
+    from uuid import uuid4
+
+    import pytest
+
+    from lumine.native_cli import history
+    from lumine.project_tools import ProjectError
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    root = str(tmp_path / "project-a")
+    folder = tmp_path / "projects" / re.sub("[^a-zA-Z0-9]", "-", root)
+    folder.mkdir(parents=True)
+    key = str(uuid4())
+    path = folder / (key + ".jsonl")
+
+    def append(role, text, cwd=root):
+        with path.open("a") as f:
+            print(
+                json.dumps(
+                    {
+                        "sessionId": key,
+                        "cwd": cwd,
+                        "type": role,
+                        "message": {"content": text},
+                    }
+                ),
+                file=f,
+            )
+
+    def read(**params):
+        return asyncio.run(
+            history(
+                dict(
+                    engine="claude",
+                    op="read",
+                    thread=key,
+                    project={"path": root},
+                    **params,
+                ),
+                tmp_path,
+            )
+        )
+
+    append("user", "one")
+    first = read()
+    assert read(revision=first["session"]["revision"])["unchanged"]
+    append(
+        "assistant",
+        [{"type": "text", "text": "two"}, {"type": "thinking", "thinking": "private"}],
+    )
+    assert (
+        read(revision=first["session"]["revision"])["messages"][-1]["content"] == "two"
+    )
+    append("user", "other", str(tmp_path / "project_a"))
+    with pytest.raises(ProjectError):
+        read()
+
+
+def test_agy_uses_steps_and_status_even_in_same_second(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    from uuid import uuid4
+
+    from lumine.native_cli import agy_index
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "project"
+    index = tmp_path / ".gemini/antigravity-cli/conversation_summaries.db"
+    index.parent.mkdir(parents=True)
+    with sqlite3.connect(index) as db:
+        db.execute("""CREATE TABLE conversation_summaries(conversation_id,title,preview,last_modified_time,
+                workspace_uris,status,step_count,nesting_depth,parent_conversation_id)""")
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES(?,'test','','2026-12-20 00:00:00',?,'RUNNING',2,0,'')",
+            (str(uuid4()), json.dumps([root.as_uri()])),
+        )
+        db.commit()
+        old = agy_index(str(root))[0]
+        assert old["state"] == "running"
+        assert not agy_index(str(tmp_path))
+        db.execute("UPDATE conversation_summaries SET status='IDLE',step_count=3")
+        db.commit()
+        new = agy_index(str(root))[0]
+        assert new["state"] == "completed" and new["revision"] != old["revision"]
+        db.execute(
+            "UPDATE conversation_summaries SET workspace_uris=?",
+            (json.dumps([root.as_uri(), tmp_path.as_uri()]),),
+        )
+        db.commit()
+        assert not agy_index(str(root))
