@@ -25,6 +25,11 @@ def stamp(seconds):
     return datetime.fromtimestamp(seconds, UTC).isoformat()
 
 
+def utc_time(value):
+    parsed = datetime.fromisoformat(value)
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
 def aliases(root):
     paths = [root]
     if sys.platform == "darwin" and root.startswith(("/private/var/", "/private/tmp/")):
@@ -113,6 +118,7 @@ def claude(root, key=None):
                 continue
             stat = path.stat()
             msgs = []
+            latest = None
             title = ""
             with path.open("rb") as f:
                 for line in f:
@@ -142,14 +148,23 @@ def claude(root, key=None):
                         )
                     if isinstance(text, str) and text:
                         m = message(r["type"], text, r.get("timestamp"))
-                        if m["content"] and (key or not msgs):
+                        if not m["content"].strip():
+                            continue
+                        if key or not msgs:
                             msgs.append(m)
+                        # Metadata writes change the revision even on long-idle threads.
+                        try:
+                            at = utc_time(m["created_at"])
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        if latest is None or at > latest:
+                            latest = at
             if not msgs:
                 continue
             row = session(
                 path.stem,
                 title or msgs[0]["content"],
-                stamp(stat.st_mtime),
+                latest.isoformat() if latest else stamp(stat.st_mtime),
                 busy=path.stem in active,
                 revision=f"{stat.st_mtime_ns}-{stat.st_size}",
             )
@@ -180,7 +195,7 @@ def agy_index(root):
                 session(
                     key,
                     title or preview,
-                    datetime.fromisoformat(updated).isoformat(),
+                    utc_time(updated).isoformat(),
                     status.endswith(("RUNNING", "BUSY", "WAITING_FOR_USER")),
                     f"{updated}-{steps}-{status}",
                 )
@@ -263,7 +278,7 @@ async def codex(request, key, work):
     )
     try:
         await turn.request_rpc(
-            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.4.0"}}
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.4.1"}}
         )
         await turn.send(method="initialized")
         cursor = None
