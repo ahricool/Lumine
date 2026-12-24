@@ -8,8 +8,8 @@
     <string>/opt/homebrew/bin/uv</string>
     <string>run</string>
     <string>--env-file</string>
-    <string>/Users/lumine/.config/lumine/worker.env</string>
-    <string>/Users/lumine/lumine/worker.py</string>
+    <string>/Users/lumine/svr/Lumine_work/.lumine/worker.env</string>
+    <string>/Users/lumine/svr/Lumine_work/worker.py</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

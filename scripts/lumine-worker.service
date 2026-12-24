@@ -6,9 +6,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=lumine
-WorkingDirectory=/opt/lumine
+WorkingDirectory=/home/lumine/svr/Lumine_work
 Environment=PATH=/home/lumine/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/local/bin/uv run --env-file /etc/lumine/worker.env /opt/lumine/worker.py
+ExecStart=/usr/local/bin/uv run --env-file /home/lumine/svr/Lumine_work/.lumine/worker.env /home/lumine/svr/Lumine_work/worker.py
 Restart=on-failure
 RestartSec=8
 KillMode=mixed

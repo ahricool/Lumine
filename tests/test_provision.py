@@ -2,6 +2,7 @@ import asyncio
 
 import asyncssh
 import httpx
+import pytest
 
 from lumine.api import create_app
 from lumine.store import Store
@@ -144,11 +145,17 @@ def test_deploy_from_console(dsn, sign_in, monkeypatch):
     asyncio.run(check())
 
 
-def test_ssh_to_worker_and_explicit_upgrade(dsn, sign_in, tmp_path, monkeypatch):
+@pytest.mark.parametrize("migrate", [False, True])
+def test_ssh_to_worker_and_explicit_upgrade(
+    dsn, sign_in, tmp_path, monkeypatch, migrate
+):
+    import fcntl
+    import json
     import os
     import shutil
     import signal
     import subprocess
+    import sys
     from pathlib import Path
 
     import uvicorn
@@ -163,6 +170,7 @@ def test_ssh_to_worker_and_explicit_upgrade(dsn, sign_in, tmp_path, monkeypatch)
     cli = home / "codex"
     fake_cli(cli)
     for name in [
+        ".gitignore",
         "src/lumine/worker.py",
         "src/lumine/project_codex.py",
         "src/lumine/cli_turn.py",
@@ -238,13 +246,37 @@ def test_ssh_to_worker_and_explicit_upgrade(dsn, sign_in, tmp_path, monkeypatch)
         ).strip(),
     }
 
+    legacy = None
+
     async def remote(channel):
+        nonlocal legacy
         assert password.strip() not in channel.command
         calls.append(channel.command)
+        incoming = await channel.stdin.read()
+        if migrate and len(calls) == 1:
+            # Model the previous layout, including the inherited lifetime lock.
+            old = home / "svr" / ("Lumine-worker-" + incoming.splitlines()[0])
+            await asyncio.to_thread(
+                subprocess.run, ["git", "clone", "-q", repo.as_uri(), old], check=True
+            )
+            (old / "sentinel").write_text("keep")
+            script = old / ".worker-releases" / second / "worker.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("import time; time.sleep(90)")
+            with (old / ".worker.pid").open("w") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                legacy = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-I",
+                    script,
+                    "--managed",
+                    pass_fds=(f.fileno(),),
+                )
+                f.write(str(legacy.pid))
         proc = await asyncio.create_subprocess_shell(
             channel.command, env=env, cwd=home, stdin=asyncio.subprocess.PIPE
         )
-        await proc.communicate((await channel.stdin.read()).encode())
+        await proc.communicate(incoming.encode())
         channel.exit(proc.returncode)
 
     async def check():
@@ -316,7 +348,29 @@ def test_ssh_to_worker_and_explicit_upgrade(dsn, sign_in, tmp_path, monkeypatch)
 
                 h = await ready(first)
                 assert h["health"]["version"] == "1.2.3" and len(calls) == 1
-                pidfile = next(home.glob("svr/*/.worker.pid"))
+                checkout = home / "svr" / "Lumine_work"
+                pidfile = checkout / ".worker.pid"
+                assert pidfile.is_file()
+                if migrate:
+                    assert await asyncio.wait_for(legacy.wait(), 3) == -signal.SIGTERM
+                    assert not list(home.glob("svr/Lumine-worker-*"))
+                    assert (checkout / "sentinel").read_text() == "keep"
+                    (checkout / "sentinel").unlink()
+                identity = checkout / ".lumine" / "identity"
+                config = checkout / ".lumine" / "worker.json"
+                reference = h["config"]["reference"]
+                assert identity.read_text().strip() == reference
+                assert config.stat().st_mode & 0o777 == 0o600
+                assert identity.stat().st_mode & 0o777 == 0o600
+                saved = json.loads(config.read_text())
+                assert saved["revision"] == first and saved["token"]
+                assert password.strip() not in config.read_text()
+                assert reference not in calls[0] and saved["token"] not in calls[0]
+                assert not await asyncio.to_thread(
+                    subprocess.check_output,
+                    ["git", "status", "--porcelain"],
+                    cwd=checkout,
+                )
                 original = pidfile.read_text()
                 agent = next(
                     a["id"]
@@ -352,14 +406,44 @@ def test_ssh_to_worker_and_explicit_upgrade(dsn, sign_in, tmp_path, monkeypatch)
                 ).status_code == 409
                 assert not (await ready(second))["deployment"]["outdated"]
                 assert len(calls) == 2 and pidfile.read_text() != original
+                updated = json.loads(config.read_text())
+                assert (
+                    updated["token"] != saved["token"] and updated["revision"] == second
+                )
+                assert updated["token"] not in (checkout / ".worker.log").read_text()
                 await until(c, await submit(c, agent), ["completed"])
                 assert len(calls) == 2
+                conflict = await asyncio.create_subprocess_shell(
+                    provision.bootstrap({"target": first}),
+                    env=env,
+                    cwd=home,
+                    stdin=asyncio.subprocess.PIPE,
+                )
+                await conflict.communicate(b"ANOTHER_HOST\n{}\n")
+                assert conflict.returncode == 26
+                assert json.loads(config.read_text()) == updated
+                current = pidfile.read_text()
+                restart = await asyncio.create_subprocess_exec(
+                    "sh",
+                    "scripts/worker.sh",
+                    cwd=checkout,
+                    env=env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                )
+                assert await restart.wait() == 0
+                assert pidfile.read_text() != current
+                assert json.loads(config.read_text()) == updated
+                await ready(second)
+                await until(c, await submit(c, agent), ["completed"])
                 assert password.strip() not in (await c.get("/api/users")).text
                 assert (
                     password.strip()
                     not in (Path(pidfile.parent) / ".worker.log").read_text()
                 )
         finally:
+            if legacy and legacy.returncode is None:
+                legacy.terminate()
+                await asyncio.wait_for(legacy.wait(), 5)
             for pid in home.glob("svr/*/.worker.pid"):
                 try:
                     os.kill(int(pid.read_text()), signal.SIGTERM)
