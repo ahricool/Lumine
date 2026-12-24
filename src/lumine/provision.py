@@ -352,6 +352,7 @@ async def install(row):
         return "无法解密，请检查部署密钥或重新填写密码"
     payload = json.dumps(
         {
+            "reference": cfg["reference"],
             "url": f"{row['origin']}/api/worker/{host}",
             "token": row["token"],
             "path": row["codex_path"],

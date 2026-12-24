@@ -423,6 +423,22 @@ def test_ssh_to_worker_and_explicit_upgrade(
                 assert conflict.returncode == 26
                 assert json.loads(config.read_text()) == updated
                 current = pidfile.read_text()
+                # A copied config from another Worker must not displace this process.
+                config.write_text(json.dumps(dict(updated, reference="OTHER")))
+                attempt = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-I",
+                    "scripts/launch_worker.py",
+                    second,
+                    cwd=checkout,
+                    stdin=asyncio.subprocess.PIPE,
+                )
+                await attempt.communicate(json.dumps(updated).encode())
+                assert attempt.returncode == 25
+                assert pidfile.read_text() == current
+                assert json.loads(config.read_text())["reference"] == "OTHER"
+                os.kill(int(current), 0)
+                config.write_text(json.dumps(updated))
                 restart = await asyncio.create_subprocess_exec(
                     "sh",
                     "scripts/worker.sh",

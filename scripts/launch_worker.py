@@ -55,14 +55,26 @@ def launch():
         open(".worker.pid", "a+") as pidfile,
     ):
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Check both copies before signalling a process, including on rotation.
+        saved = None
+        if config.exists():
+            if not config.is_file():
+                raise ValueError
+            saved = json.loads(config.read_text())
+            if not isinstance(saved, dict) or saved.get("reference") != reference:
+                raise ValueError
         if restart:
-            if config.stat().st_mode & 0o077:
+            if (
+                not saved
+                or config.stat().st_mode & 0o077
+                or saved.get("revision") != revision
+            ):
                 raise ValueError
-            data = json.loads(config.read_text())
-            if data.get("revision") != revision or data.get("reference") != reference:
-                raise ValueError
+            data = saved
         else:
             data = json.loads(sys.stdin.readline())
+            if not isinstance(data, dict) or data.get("reference") != reference:
+                raise ValueError
             data.update(revision=revision, reference=reference)
         if not data.get("url") or not data.get("token"):
             raise ValueError
