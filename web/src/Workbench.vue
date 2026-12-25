@@ -151,9 +151,9 @@ async function act(action: string) {
   if (
     ['confirm', 'abandon'].includes(action) &&
     !(await confirmation.value?.ask(
-      action === 'confirm' ? '授权重试' : '释放名额',
+      action === 'confirm' ? '授权重试' : '放弃本次调用',
       '请先确认远端进程已停止并核对结果。' +
-        (action === 'confirm' ? '再次执行可能重复计费。确认授权？' : '放弃后此任务不可重试。确认释放名额？'),
+        (action === 'confirm' ? '再次执行可能重复计费。确认授权？' : '放弃后此任务不可重试。确认放弃本次调用？'),
     ))
   )
     return

@@ -172,7 +172,7 @@ def test_gateway_timeout_is_not_proof_of_remote_failure(dsn, monkeypatch):
         runner.queue.enqueue(key, 1, 1, "retry")
 
 
-def test_legacy_pool_does_not_reduce_host_capacity(dsn):
+def test_legacy_limits_are_ignored(dsn):
     from psycopg.types.json import Jsonb
 
     from lumine.calls import reserve
@@ -199,20 +199,20 @@ def test_legacy_pool_does_not_reduce_host_capacity(dsn):
     runner.queue.begin(assignment.row)
     with runner.queue.fenced(assignment.row) as (db, row):
         assert not {"pool", "pool_capacity"}.intersection(row["snapshot"]["host"])
-        # A pre-upgrade reservation occupies one host slot but its pool limit is inert.
+        # A pre-upgrade reservation must not block later requests.
         first = reserve(db, row, "propose")
         assert first
         db.execute(
             "UPDATE usage_records SET pool='group',pool_limit=1 WHERE id=%s", (first,)
         )
         assert reserve(db, row, "propose")
-        assert reserve(db, row, "propose") is None
+        assert reserve(db, row, "propose")
 
 
 @pytest.mark.parametrize(
     "action,target", [("pause", "paused"), ("cancel", "cancelled")]
 )
-def test_stop_while_unknown_call_holds_last_permit(dsn, action, target):
+def test_other_run_can_start_and_stop_while_call_is_unknown(dsn, action, target):
     from lumine.calls import mark_sent, reserve
 
     runner = Runner(Store(dsn), Fake())
@@ -234,13 +234,14 @@ def test_stop_while_unknown_call_holds_last_permit(dsn, action, target):
     assert runner.store.get(key)["unresolved"] == [usage]
 
     async def attempt():
+        runner.agent.block = True
         other, lease = start()
         job = asyncio.create_task(runner.execute(lease))
         async with asyncio.timeout(5):
             while True:
                 with runner.store.connect() as db:
                     if db.execute(
-                        "select 1 from run_events where task_id=%s and kind='capacity'",
+                        "select 1 from task_runs where task_id=%s and calls>0",
                         (other,),
                     ).fetchone():
                         break
@@ -249,13 +250,13 @@ def test_stop_while_unknown_call_holds_last_permit(dsn, action, target):
             await job
         assert runner.store.get(other)["state"] == target
         with runner.store.connect() as db:
-            assert db.execute("select state,stopped from usage_records").fetchall() == [
-                ("unknown", False)
-            ]
+            assert db.execute(
+                "select state,stopped from usage_records where id=%s", (usage,)
+            ).fetchall() == [("unknown", False)]
         queue.enqueue(key, 1, 1, "abandon", original.row["id"], [usage])
         with runner.store.connect() as db:
-            assert db.execute("select state,stopped from usage_records").fetchall() == [
-                ("abandoned", True)
-            ]
+            assert db.execute(
+                "select state,stopped from usage_records where id=%s", (usage,)
+            ).fetchall() == [("abandoned", True)]
 
     asyncio.run(attempt())

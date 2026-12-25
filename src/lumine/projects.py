@@ -99,16 +99,16 @@ def allowed(db, uid, directory, agent):
     return row
 
 
-def directory_busy(db, directory_id):
-    """Unconfirmed writes keep the directory busy even after the lease ends."""
+def legacy_write_busy(db, directory_id):
+    """Only legacy Direct tools serialize their read/replace operations."""
     return (
         db.execute(
-            """SELECT 1 FROM native_permits WHERE directory_id=%s
-        UNION ALL SELECT 1 FROM task_runs r WHERE requirements->>'project_write'='true'
+            """SELECT 1 FROM task_runs r WHERE requirements->>'mode'='direct'
+        AND requirements->>'project_write'='true'
         AND requirements->>'directory_id'=%s AND (worker IS NOT NULL OR EXISTS(
         SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown'))
         LIMIT 1""",
-            (directory_id, str(directory_id)),
+            (str(directory_id),),
         ).fetchone()
         is not None
     )
@@ -138,7 +138,12 @@ def verify(db, uid, req, *, admission=False):
         raise PermissionError
     if directory["identity"] != req["directory_identity"]:
         raise ValueError("目录身份变化，请核对后新建会话")
-    if admission and write and directory_busy(db, directory["id"]):
+    if (
+        admission
+        and write
+        and req["mode"] == "direct"
+        and legacy_write_busy(db, directory["id"])
+    ):
         raise ValueError("目录写入中或存在待核对的写入，请等待或核对原运行")
     return {
         "path": directory["path"],

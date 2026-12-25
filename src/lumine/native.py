@@ -11,10 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from . import native_cache
 from .auth import User, current_user
-from .calls import call_capacity
 from .chat_stream import StreamFilter
 from .console import audit
-from .projects import allowed, directory_busy
+from .projects import allowed
 from .resources import scrub
 
 router = APIRouter(prefix="/api/native")
@@ -72,10 +71,12 @@ def target(db, uid, body):
     ).fetchone()
     if not link:
         raise ValueError("Worker 已断线")
-    if int(link["version"].split(".")[1]) < 4:
+    minor = int(link["version"].split(".")[1])
+    if minor < 4:
         raise ValueError("原生会话需要管理员手动更新 Worker 至 2.4 或更高版本")
-    if isinstance(body, Steer) and int(link["version"].split(".")[1]) < 7:
+    if isinstance(body, Steer) and minor < 7:
         raise ValueError("连续发送需要管理员手动更新 Worker 至 2.7.0 或更高版本")
+    d["worker_minor"] = minor
     return d, link["session"]
 
 
@@ -107,14 +108,50 @@ def dispatchable(store, link, msg):
                     db.execute(
                         """UPDATE native_permits SET sent=true
                     WHERE id=%s AND owner_id=%s AND directory_id=%s AND agent_id=%s
+                    AND engine=%s AND thread IS NOT DISTINCT FROM %s::uuid
                     AND link=%s AND NOT sent AND NOT uncertain AND expires>now()
                     RETURNING id""",
-                        (msg["client_id"], uid, body.directory_id, body.agent_id, link),
+                        (
+                            msg["client_id"],
+                            uid,
+                            body.directory_id,
+                            body.agent_id,
+                            msg["engine"],
+                            msg.get("thread"),
+                            link,
+                        ),
                     ).fetchone()
                 )
             return True
     except (PermissionError, ValueError):
         return False
+
+
+def session_busy(db, body, engine):
+    return (
+        body.thread is not None
+        and db.execute(
+            """SELECT 1 FROM native_permits
+        WHERE directory_id=%s AND engine=%s AND thread=%s""",
+            (body.directory_id, engine, body.thread),
+        ).fetchone()
+        is not None
+    )
+
+
+def bind_thread(store, uid, body, link, thread):
+    # A fresh CLI supplies its UUID at startup. Keep the binding on a lost reply.
+    with store.session() as db:
+        db.execute("SELECT pg_advisory_xact_lock(70701)")
+        bound = db.execute(
+            """UPDATE native_permits p SET thread=%s
+            WHERE id=%s AND owner_id=%s AND link=%s AND thread IS NULL
+            AND NOT EXISTS (SELECT FROM native_permits n WHERE n.directory_id=p.directory_id
+                AND n.engine=p.engine AND n.thread=%s)""",
+            (thread, body.client_id, uid, link, thread),
+        )
+        if bound.rowcount != 1:
+            raise ValueError("无法关联原生会话，请核对调用记录")
 
 
 def permit(db, uid, d, body, link):
@@ -129,48 +166,35 @@ def permit(db, uid, d, body, link):
         ).fetchone()
     ):
         raise ValueError("主机正在维护或已停止接单")
-    db.execute("SELECT pg_advisory_xact_lock(70704,hashtext(%s))", (f"h:{host}",))
-    if directory_busy(db, d["id"]):
-        raise ValueError("目录有运行中或待核对的调用")
-    usage = db.execute(
-        """WITH busy AS (
-        SELECT owner_id,host_id,agent_id FROM task_runs WHERE worker IS NOT NULL
-        UNION ALL SELECT owner_id,host_id,agent_id FROM native_permits)
-        SELECT count(*) >= (SELECT capacity FROM scheduler_settings) AS global_full,
-        count(*) FILTER(WHERE owner_id=%s)>=(SELECT quota FROM users WHERE id=%s) user_full,
-        count(*) FILTER(WHERE host_id=%s)>=%s host_full,
-        count(*) FILTER(WHERE agent_id=%s)>=%s agent_full,
-        (SELECT count(*) FROM native_permits WHERE host_id=%s)+
-        (SELECT count(*) FROM usage_records WHERE host_id=%s AND NOT stopped AND state IN ('reserved','sent','running','unknown'))>=%s calls_full
-        FROM busy""",
-        (
-            uid,
-            uid,
-            host,
-            cfg["capacity"],
-            body.agent_id,
-            d["spec"]["capacity"],
-            host,
-            host,
-            call_capacity(cfg),
-        ),
-    ).fetchone()
-    if any(usage.values()):
-        raise ValueError("当前并发名额已满，请稍后再试")
+    engine = d["spec"].get("engine", "codex")
+    if session_busy(db, body, engine):
+        raise ValueError("该会话有运行中或待核对的调用")
+    # Old Workers key steering by directory and Agent, so a second process
+    # would overwrite the first one's control channel.
+    if (
+        d["worker_minor"] < 8
+        and db.execute(
+            "SELECT 1 FROM native_permits WHERE directory_id=%s AND agent_id=%s AND link=%s",
+            (body.directory_id, body.agent_id, link),
+        ).fetchone()
+    ):
+        raise ValueError("同一 Agent 并行对话需手动更新 Worker 至 2.8.0 或更高版本")
     if db.execute(
         "SELECT 1 FROM audit_logs WHERE action='native.send' AND details->>'request'=%s",
         (str(body.client_id),),
     ).fetchone():
         raise ValueError("该请求已提交，请刷新原生记录核对结果")
     db.execute(
-        """INSERT INTO native_permits(id,owner_id,host_id,agent_id,directory_id,link,expires)
-       VALUES(%s,%s,%s,%s,%s,%s,now()+make_interval(secs=>%s))""",
+        """INSERT INTO native_permits(id,owner_id,host_id,agent_id,directory_id,engine,thread,link,expires)
+       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,now()+make_interval(secs=>%s))""",
         (
             body.client_id,
             uid,
             host,
             body.agent_id,
             d["id"],
+            engine,
+            body.thread,
             link,
             d["spec"]["seconds"] + 20,
         ),
@@ -222,11 +246,13 @@ def finish(store, uid, body, link, outcome):
                 (body.client_id, link, uid),
             )
     with store.session() as db:
-        _directory, current = target(db, uid, body)
+        directory, current = target(db, uid, body)
         if current != link:
             raise ValueError("Worker 连接已变化，请刷新核对")
         if isinstance(body, Read):
-            outcome["busy"] = directory_busy(db, body.directory_id)
+            outcome["busy"] = session_busy(
+                db, body, directory["spec"].get("engine", "codex")
+            )
     return scrub(outcome)
 
 
@@ -234,7 +260,7 @@ def finish(store, uid, body, link, outcome):
 def permits(request: Request, user: User):
     with request.app.state.store.session() as db:
         return db.execute(
-            """SELECT p.id,p.directory_id,p.agent_id,
+            """SELECT p.id,p.directory_id,p.agent_id,p.thread,
           (p.uncertain OR p.expires<now() OR l.session IS NULL) AS review
           FROM native_permits p LEFT JOIN worker_links l ON p.link=l.session
           WHERE owner_id=%s OR %s""",
@@ -271,7 +297,18 @@ async def exchange(store, uid, body, op, preview=None):
                         break
                     continue
                 if item.get("kind") == "ready" and op == "send":
-                    await preview.put({"ready": True})
+                    if not body.thread and item.get("delta"):
+                        thread = UUID(item["delta"])
+                        await asyncio.to_thread(
+                            bind_thread, store, uid, body, link, thread
+                        )
+                        body.thread = thread
+                    await preview.put(
+                        {
+                            "ready": True,
+                            "native_id": str(body.thread) if body.thread else None,
+                        }
+                    )
                     continue
                 if "prompt" in item and op == "send":
                     await preview.put({"prompt": scrub(item["prompt"])})

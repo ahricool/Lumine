@@ -41,7 +41,7 @@ def test_sessions_upgrade_keeps_old_data(empty_dsn, migration):
 def test_selected_resources_before_assignment(dsn):
     with psycopg.connect(dsn) as db:
         email = db.execute(
-            "UPDATE users SET password_hash=%s,quota=0 RETURNING email",
+            "UPDATE users SET password_hash=%s RETURNING email",
             (hash_password("test-only"),),
         ).fetchone()[0]
     with TestClient(create_app(dsn, Fake()), headers={"X-Lumine": "agent"}) as c:
@@ -49,6 +49,10 @@ def test_selected_resources_before_assignment(dsn):
             "/api/v1/auth/login", json={"email": email, "password": "test-only"}
         ).raise_for_status()
         task = c.post("/api/tasks", json=dict(PARAMS, agent_id=1, host_id=1)).json()
+        with psycopg.connect(dsn) as db:
+            db.execute(
+                """UPDATE hosts SET config=config||'{"maintenance":true}' WHERE id=1"""
+            )
         for run in [False, True]:
             if run:
                 c.post("/api/tasks/" + task["id"] + "/run", json={}).raise_for_status()
@@ -196,3 +200,91 @@ def test_cancelled_cache_read_allows_immediate_retry(cache_store, monkeypatch):
         asyncio.run(native.refresh(cache_store, 1, body))
     with cache_store.session() as db:
         assert native_cache.claim(db, body, False)
+
+
+def test_native_permits_upgrade_and_downgrade(empty_dsn, migration):
+    from uuid import uuid4
+
+    command.upgrade(migration, "0009_native_cache")
+    with psycopg.connect(empty_dsn) as db:
+        db.execute("INSERT INTO hosts(config) VALUES ('{}')")
+        db.execute("INSERT INTO agents(host_id,config) VALUES(1,'{}')")
+        db.execute(
+            "INSERT INTO work_directories(host_id,path,identity) VALUES (1,'/repo','1:2')"
+        )
+        db.execute("""INSERT INTO native_permits
+            (id, owner_id, host_id, agent_id, directory_id, link, expires, uncertain)
+            VALUES(gen_random_uuid(),1,1,1,1,'old',now(),true)""")
+    command.upgrade(migration, "head")
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute(
+            "SELECT engine,thread,uncertain FROM native_permits"
+        ).fetchall() == [("codex", None, True)]
+        start = """INSERT INTO native_permits
+            (id, owner_id, host_id, agent_id, directory_id, link, expires, engine, thread)
+            VALUES(gen_random_uuid(),1,1,1,1,'new',now(),'codex',%s)"""
+        same = uuid4()
+        for thread in (None, None, same, uuid4()):
+            db.execute(start, (thread,))
+        with pytest.raises(psycopg.errors.UniqueViolation), db.transaction():
+            db.execute(start, (same,))
+    with pytest.raises(Exception, match="仍有原生调用"):
+        command.downgrade(migration, "0009_native_cache")
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute("DELETE FROM native_permits").rowcount == 5
+    command.downgrade(migration, "0009_native_cache")
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute(
+            "SELECT 1 FROM pg_indexes WHERE indexname='native_permits_directory_id_key'"
+        ).fetchone()
+
+
+def test_remove_concurrency_config(empty_dsn, migration):
+    command.upgrade(migration, "0010_native_threads")
+    with psycopg.connect(empty_dsn) as db:
+        db.execute("UPDATE users SET quota=0")
+        db.execute("UPDATE scheduler_settings SET capacity=1, strategy='round'")
+        db.execute(
+            """INSERT INTO hosts(config) VALUES ('{"capacity":2,"call_capacity":1,"name":"host"}')"""
+        )
+        db.execute(
+            """INSERT INTO agents(host_id,config) VALUES(1,'{"capacity":1,"calls":40}')"""
+        )
+    command.upgrade(migration, "head")
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute("SELECT config FROM hosts").fetchone()[0] == {"name": "host"}
+        assert db.execute("SELECT config FROM agents").fetchone()[0] == {"calls": 40}
+        assert db.execute("SELECT strategy FROM scheduler_settings").fetchone() == (
+            "round",
+        )
+        assert not db.execute("""SELECT 1 FROM information_schema.columns WHERE table_schema='public'
+            AND (table_name,column_name) IN (('users','quota'),('scheduler_settings','capacity'))""").fetchone()
+    command.downgrade(migration, "0010_native_threads")
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute(
+            "SELECT capacity,quota FROM scheduler_settings,users"
+        ).fetchone() == (16, 16)
+
+
+def test_native_thread_binding_conflict(cache_store):
+    from uuid import uuid4
+
+    from lumine.native import Send, bind_thread
+
+    def start():
+        body = Send(client_id=uuid4(), directory_id=1, agent_id=1, content="start")
+        with cache_store.session() as db:
+            db.execute(
+                """INSERT INTO native_permits
+                (id,owner_id,host_id,agent_id,directory_id,link,expires,engine)
+                VALUES(%s,1,1,1,1,'worker',now(),'codex')""",
+                (body.client_id,),
+            )
+        return body
+
+    first, second = start(), start()
+    thread = uuid4()
+    bind_thread(cache_store, 1, first, "worker", thread)
+    with pytest.raises(ValueError, match="无法关联原生会话"):
+        bind_thread(cache_store, 1, second, "worker", thread)
+    bind_thread(cache_store, 1, second, "worker", uuid4())

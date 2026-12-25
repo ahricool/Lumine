@@ -1,25 +1,9 @@
-"""Durable call permits. A lost execution lease never proves a remote stop."""
-
-import os
+"""Durable call records. A lost execution lease never proves a remote stop."""
 
 from psycopg.types.json import Jsonb
 
 from .model import ModelError
 from .store import event
-
-
-def call_capacity(cfg):
-    limit = (
-        cfg.get("call_capacity")
-        or (3 if cfg["runtime"] == "api" else 1) * cfg["capacity"]
-    )
-    if cfg["runtime"] == "codex" and cfg["reference"] == "ENV":
-        try:
-            legacy = max(1, int(os.getenv("LUMINE_CODEX_CONCURRENCY") or "1"))
-        except ValueError:
-            legacy = 1
-        limit = min(cfg.get("call_capacity") or legacy, legacy)
-    return limit
 
 
 def reserve(db, row, method):
@@ -29,15 +13,6 @@ def reserve(db, row, method):
     cfg = db.execute(
         "SELECT config FROM hosts WHERE id=%s FOR SHARE", (host_id,)
     ).fetchone()["config"]
-    # Keep the same per-host lock across control center versions.
-    db.execute("SELECT pg_advisory_xact_lock(70704,hashtext(%s))", (f"h:{host_id}",))
-    busy = db.execute(
-        """SELECT (SELECT count(*) FROM native_permits WHERE host_id=%s)+count(*) AS used FROM usage_records
-        WHERE host_id=%s AND NOT stopped AND state IN ('reserved','sent','running','unknown')""",
-        (host_id, host_id),
-    ).fetchone()["used"]
-    if busy >= call_capacity(cfg):
-        return None
     return db.execute(
         """INSERT INTO usage_records(run_id,epoch,host_id,agent_id,runtime,operation,state)
         VALUES(%s,%s,%s,%s,%s,%s,'reserved') RETURNING id""",

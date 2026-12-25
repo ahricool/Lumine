@@ -61,6 +61,7 @@ export async function sendNative(chat: Chat, pending: Pending) {
       if (item.thread) return item.thread as string
       if (item.ready) {
         if (pending.ready === false) continue
+        pending.nativeId = item.native_id
         pending.ready = true
         deliver(chat, pending)
       } else if (item.prompt) pending.prompt = item.prompt

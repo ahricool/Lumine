@@ -92,7 +92,7 @@ def test_unknown_on_parallel_rsi(dsn, monkeypatch):
     asyncio.run(runner.execute(runner.queue.claim()))
     t = runner.store.get(key)
     assert t["state"] == "waiting"
-    assert len(t["unresolved"]) == len(observed) == 1
+    assert 1 <= len(observed) <= len(t["unresolved"]) <= 2
     assert time.monotonic() - start < 4
 
 
@@ -214,7 +214,7 @@ def test_hosts_with_same_ssh_account_have_independent_permits(dsn, monkeypatch):
     assert peak == 2
 
 
-def test_cancel_unsent_extra_ssh(dsn, monkeypatch):
+def test_cancel_parallel_ssh_tracks_both_dispatches(dsn, monkeypatch):
     import asyncssh
 
     from lumine.codex_ssh import CodexSSH
@@ -266,19 +266,22 @@ def test_cancel_unsent_extra_ssh(dsn, monkeypatch):
                             "select count(*) from usage_records where state IN ('reserved','sent','running')"
                         ).fetchone()[0]
                         == 2
-                        and actual
+                        and len(actual) == 2
                     ):
                         break
                 await asyncio.sleep(0.04)
             r.queue.control(key, 1, "pause")
             await job
         u = r.store.get(key).get("unresolved", [])
-        assert len(u) == len(actual) == 1
+        assert len(u) == len(actual) == 2
         with r.store.connect() as db:
-            assert db.execute(
-                "select state,stopped from usage_records order by state"
-            ).fetchall() == [("cancelled", True), ("unknown", False)]
-            assert db.execute("select calls from task_runs").fetchone() == (1,)
+            assert (
+                db.execute(
+                    "select state,stopped from usage_records order by state"
+                ).fetchall()
+                == [("unknown", False)] * 2
+            )
+            assert db.execute("select calls from task_runs").fetchone() == (2,)
 
     asyncio.run(run())
 

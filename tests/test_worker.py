@@ -95,6 +95,7 @@ def test_crash_preserves_queue_checkpoint_and_cursor(dsn):
                     "mode": mode,
                     "agent_id": 1,
                     "title": "restart",
+                    "tags": ["after-restart"] if mode == "direct" else [],
                     "goal": "restart",
                     "criteria": "check",
                     "budget": 9,
@@ -136,6 +137,9 @@ def test_crash_preserves_queue_checkpoint_and_cursor(dsn):
             # Accelerate expiry only after proving a valid lease wasn't disturbed.
             db.execute(
                 "UPDATE task_runs SET expires=now()-interval '1 second' WHERE state='running'"
+            )
+            db.execute(
+                """UPDATE hosts SET config=config||'{"tags":["after-restart"]}' WHERE id=1"""
             )
             for _ in range(100):
                 if c.get(second).json()["state"] == "completed":
@@ -375,19 +379,20 @@ def test_http_permits_across_processes_and_credential_aliases(dsn):
                 print("provider peaks", c.meter.peaks, c.meter.peak)
                 return c.meter.peak
 
-            assert batch([1, ids[1]] * 4) == 3
-            assert c.meter.peaks == {"v1": 2, "CLOUD": 1}
-            assert batch([1, ids[2]] * 4) == 4
-            assert c.meter.peaks == {"v1": 2, "SHARED": 2}
+            assert batch([1, ids[1]] * 4) > 3
+            assert c.meter.peaks["CLOUD"] > 1
+            assert batch([1, ids[2]] * 4) > 3
+            assert c.meter.peaks["v1"] > 2
             # Exercise both persisted configs and requests from an older console.
             with psycopg.connect(dsn) as db:
                 db.execute(
                     """UPDATE hosts SET config=config||'{"pool":"ACCOUNT","pool_capacity":1}'
                     WHERE id IN (1,4)"""
                 )
-            assert batch([1, ids[1]] * 4) == 3
+            assert batch([1, ids[1]] * 4) > 3
             for host in c.get("/api/overview").json()["hosts"]:
-                assert "pool_limit" not in host
+                assert "pool_limit" not in host and "call_limit" not in host
+                assert not {"capacity", "call_capacity"}.intersection(host["config"])
                 assert not {"pool", "pool_capacity"}.intersection(host["config"])
                 if host["id"] in (1, 4):
                     save(

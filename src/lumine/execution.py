@@ -111,17 +111,7 @@ class Execution:
                 )
 
     async def call(self, method, *args):
-        delay = 0.08
-        while True:
-            usage = await asyncio.to_thread(self.update, reserve, method)
-            if usage:
-                break
-            if delay == 0.08:
-                await asyncio.to_thread(
-                    self.update, event, "capacity", "等待主机调用名额"
-                )
-            await asyncio.sleep(delay)
-            delay = min(0.75, delay * 1.4)
+        usage = await asyncio.to_thread(self.update, reserve, method)
         record = Receipt(call_id=usage)
 
         async def dispatch():
@@ -139,8 +129,7 @@ class Execution:
             self.task["calls"] += 1
             record.before_send = None
 
-        # SSH must also pass its process-local gate. Until then the durable
-        # reservation is cancellable without claiming an external request.
+        # Account for an SSH request only when the adapter is ready to send.
         if isinstance(getattr(self.runtime.client, "ssh", None), CodexSSH):
             record.before_send = dispatch
         else:
@@ -268,8 +257,7 @@ class Execution:
             try:
                 await self.attempt(task, node)
             except Uncertain:
-                # An unknown request can hold the last shared permit until
-                # human review. Siblings cannot wait for it to become free.
+                # Stop sibling work until this run has been reconciled.
                 raise
             except Exception as exc:  # noqa: BLE001 - re-raised after siblings finish
                 return exc

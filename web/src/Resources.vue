@@ -64,7 +64,6 @@ const dialog = ref<HTMLDialogElement>()
 const editing = ref<number>()
 const base = () => ({
   name: '',
-  capacity: 1,
   description: '',
   tags: [] as string[],
   shared: false,
@@ -74,7 +73,6 @@ const base = () => ({
 })
 const newHost = (): HostConfig => ({
   ...base(),
-  call_capacity: 1,
   runtime: 'codex',
   transport: 'worker',
   reference: '',
@@ -195,7 +193,6 @@ function submit() {
   }
   form.value.shared = access.value === 'all'
   if (access.value !== 'some') form.value.users = []
-  h.value.call_capacity = h.value.call_capacity || null
   form.value.tags = tags(keywords.value)
   h.value.runtime = h.value.transport === 'http' ? 'api' : 'codex'
   if (automatic.value && !setup.value.host_key) {
@@ -257,14 +254,14 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         <template v-if="x.config.transport !== 'worker'">
           · {{ x.config.runtime === 'api' ? 'Chat Completions' : 'Codex CLI' }} {{ x.health.version }}
         </template>
-        · {{ x.used }} / {{ x.config.capacity }} Run
+        · 当前运行 {{ x.used }}
       </p>
       <div class="row">
         <span v-for="tag in x.config.tags" class="badge">{{ tag }}</span>
       </div>
       <p>
-        在途调用 {{ x.active }} / {{ x.call_limit }}
-        <span v-if="x.held" class="negative"> · 待核对占用 {{ x.held }}</span>
+        在途调用 {{ x.active }}
+        <span v-if="x.held" class="negative"> · 待核对 {{ x.held }}</span>
       </p>
       <small v-if="admin">{{ scope(x.config) }}</small>
       <div class="resource" v-if="x.config.transport === 'worker'">
@@ -392,21 +389,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         <h2 id="host-heading">{{ editing ? '编辑' : '新增' }}主机</h2>
         <button class="push" type="button" aria-label="关闭" @click="dialog?.close()"><X /></button>
       </div>
-      <div class="row capacities">
-        <label>名称<input v-model.trim="form.name" required maxlength="80" /></label
-        ><label
-          >最大并发 Run<input type="number" min="1" max="100" v-model.number="form.capacity" required
-        /></label>
-        <label
-          >主机调用并发<input
-            type="number"
-            min="1"
-            max="500"
-            placeholder="沿用默认值"
-            v-model.number="h.call_capacity"
-        /></label>
-      </div>
-      <small>本机所有执行器共享调用名额。每次生成、评分或改写占用一个名额。</small>
+      <label>名称<input v-model.trim="form.name" required maxlength="80" /></label>
       <div class="row connection">
         <label
           >连接方式<AppSelect
@@ -543,9 +526,6 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
 </template>
 
 <style scoped>
-.capacities > label:first-child {
-  flex: 1.5;
-}
 .address > label:first-child {
   flex: 2.5;
 }
@@ -560,7 +540,6 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
   line-height: 1.6;
 }
 @media (max-width: 540px) {
-  .capacities > label:first-child,
   .endpoints > label:first-child,
   .connection > label {
     flex: 1 1 100%;

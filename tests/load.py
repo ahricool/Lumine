@@ -68,7 +68,7 @@ def bench(n, stack):
     db.execute("DELETE FROM tasks WHERE id=%s", (key,))
     pwd = secrets.token_hex(24)
     db.execute(
-        "update users set email='test@localhost',password_hash=%s,quota=16",
+        "update users set email='test@localhost',password_hash=%s",
         (hash_password(pwd),),
     )
     ThreadingHTTPServer.request_queue_size = 256
@@ -99,9 +99,7 @@ def bench(n, stack):
         ):
             env[f"LUMINE_RESOURCE_{ref}_{k}"] = v
         if i:
-            h = Host(
-                runtime="api", transport="http", name=ref, reference=ref, capacity=2
-            )
+            h = Host(runtime="api", transport="http", name=ref, reference=ref)
             db.execute("insert into hosts(config) values(%s)", (Jsonb(h.model_dump()),))
         for j in range(5 if i else 4):
             a = AgentSpec(name=f"a{i}-{j}", host_id=i + 1)

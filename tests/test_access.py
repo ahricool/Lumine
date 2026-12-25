@@ -10,7 +10,7 @@ from lumine.api import create_app
 from lumine.users import hash_password
 
 
-def test_grants_quota_and_revocation(dsn):
+def test_grants_and_revocation(dsn):
     pwd = secrets.token_hex(15)
     with psycopg.connect(dsn) as db:
         db.execute(
@@ -27,7 +27,12 @@ def test_grants_quota_and_revocation(dsn):
             )
 
         assert login(1).is_success
-        assert len(c.get("/api/users").json()["users"]) == 3
+        users = c.get("/api/users").json()["users"]
+        assert len(users) == 3 and all("quota" not in u for u in users)
+        assert c.post(
+            "/api/settings", json={"strategy": "load", "quota": 1, "capacity": 1}
+        ).is_success
+        assert c.get("/api/overview").json()["settings"] == {"strategy": "load"}
 
         def update(n, **kw):
             return c.post(
@@ -136,7 +141,6 @@ def test_blocked_pages_do_not_starve_the_other_account(dsn):
         db.execute(
             "insert into users(email,username,role) values('other@local','other','user')"
         )
-        db.execute("update users set quota=0 where id=1")
     head = runner.create(PARAMS, uid=1)
     runner.queue.enqueue(head["id"], 1, 1)
     with runner.store.connect() as db:
@@ -149,6 +153,7 @@ def test_blocked_pages_do_not_starve_the_other_account(dsn):
         select id,1,0,%s,'queued' from tasks where id<>%s""",
             (Jsonb(req), head["id"]),
         )
+        db.execute("update users set enabled=false where id=1")
     tail = runner.create(PARAMS, uid=2)
     runner.queue.enqueue(tail["id"], 2, 1)
     assert runner.queue.claim().row["task_id"] == tail["id"]

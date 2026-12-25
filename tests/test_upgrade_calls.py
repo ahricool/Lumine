@@ -193,7 +193,7 @@ def test_legacy_actual_peak_across_runners(dsn, monkeypatch):
         await asyncio.gather(*jobs)
 
     asyncio.run(run())
-    assert peak == 1
+    assert peak > 1
     with store.connect() as db:
         assert db.execute(
             "SELECT count(*),sum(calls) FROM task_runs WHERE state='completed'"
@@ -210,7 +210,6 @@ def test_0003_pending_delivery_is_not_redispatched(empty_dsn, migration, state):
     agent = Fake()
     old = legacy(agent, agent.name)
     h, a = defaults(agent)
-    h.pop("call_capacity")
     h["capacity"] = 5
     h["tags"] = ["old"]
     req = dict.fromkeys(
@@ -257,7 +256,9 @@ def test_0003_pending_delivery_is_not_redispatched(empty_dsn, migration, state):
     with pytest.raises(ValueError):
         runner.queue.enqueue("old", 1, 1, "retry")
     with store.connect() as db:
-        assert db.execute("SELECT config FROM hosts").fetchone() == (h,)
+        assert db.execute("SELECT config FROM hosts").fetchone() == (
+            {k: v for k, v in h.items() if k != "capacity"},
+        )
         assert db.execute("SELECT config FROM agents").fetchone() == (a,)
         assert db.execute("SELECT epoch,snapshot FROM run_allocations").fetchone() == (
             3,
