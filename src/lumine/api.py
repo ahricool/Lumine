@@ -9,6 +9,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import bridge, console, native, projects, sessions
@@ -17,6 +18,8 @@ from .model import Agent
 from .provision import Provisioner
 from .resources import Strategy, Tags, scrub
 from .runner import Runner
+from .scheduler import authorize
+from .signals import notify
 from .store import STATES, Store, fetch
 
 
@@ -27,6 +30,7 @@ class NewTask(BaseModel):
     host_id: int | None = Field(None, gt=0)
     agent_id: int | None = Field(None, gt=0)
     workspace_id: int | None = Field(None, gt=0)
+    directory_id: int | None = Field(None, gt=0)
     priority: int = Field(0, ge=-10, le=10)
     seconds: int = Field(3600, ge=1, le=86400)
     call_limit: int = Field(200, ge=1, le=10000)
@@ -41,6 +45,14 @@ class NewTask(BaseModel):
         default_factory=list, max_length=10
     )
     budget: int = Field(default=7, ge=3, le=9)
+
+
+class TaskAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: int = Field(gt=0)
+    token: str = Field(pattern="^[0-9a-f]{32}$")
+    choice: Literal["allow", "deny", "answer"]
+    text: str = Field("", max_length=16000)
 
 
 class Run(BaseModel):
@@ -208,6 +220,7 @@ def create_app(dsn: str = "", agent: Agent | None = None):
             or config.host_id
             or config.runtime
             or config.tags
+            or config.directory_id
             or config.workspace_id
             or config.mode == "direct"
         ):
@@ -220,6 +233,22 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     def state(key: str, user: User, known_rounds: int | None = None):
         with runner.store.session() as db:
             task = fetch(db, key, user["uid"], known_rounds=known_rounds)
+            task["prompts"] = (
+                [
+                    dict(row["prompt"], request_id=row["id"])
+                    for row in db.execute(
+                        """SELECT q.id,q.payload->'prompt' AS prompt
+                    FROM worker_requests q JOIN task_runs r ON r.id=q.run_id
+                    WHERE r.id=%s AND r.owner_id=%s AND r.state='running' AND r.epoch=q.epoch
+                    AND q.sent AND NOT q.cancelling AND q.response IS NULL AND q.payload ? 'prompt'
+                    AND r.expires>clock_timestamp() AND r.deadline>clock_timestamp()
+                    ORDER BY q.id""",
+                        (task.get("run_id"), user["uid"]),
+                    )
+                ]
+                if task.get("mode") == "rsi" and task["state"] == "running"
+                else []
+            )
             assigned = (
                 db.execute(
                     "SELECT host_id,agent_id FROM task_runs WHERE id=%s",
@@ -235,6 +264,42 @@ def create_app(dsn: str = "", agent: Agent | None = None):
         if known_rounds == len(task.get("history", [])):
             task.pop("history", None)
         return scrub({**task, "compatible": not reason, "incompatible_reason": reason})
+
+    @app.post("/api/tasks/{key}/answer")
+    def answer(key: str, body: TaskAnswer, user: User):
+        with runner.store.session() as db:
+            row = db.execute(
+                """SELECT r.host_id,r.agent_id,r.requirements FROM worker_requests q
+              JOIN task_runs r ON r.id=q.run_id JOIN worker_links l ON l.session=q.session AND l.host_id=r.host_id
+              WHERE q.id=%s AND r.task_id=%s AND r.owner_id=%s AND q.epoch=r.epoch AND r.state='running'
+              AND r.expires>clock_timestamp() AND r.deadline>clock_timestamp()
+              AND q.sent AND NOT q.cancelling AND q.response IS NULL AND q.payload->'prompt'->>'token'=%s
+              FOR UPDATE OF q""",
+                (body.request_id, key, user["uid"], body.token),
+            ).fetchone()
+            if not row:
+                raise ValueError("请求已失效，请刷新任务")
+            person = db.execute(
+                "SELECT id,role,enabled FROM users WHERE id=%s", (user["uid"],)
+            ).fetchone()
+            authorize(
+                db,
+                person,
+                dict(
+                    row["requirements"],
+                    host_id=row["host_id"],
+                    agent_id=row["agent_id"],
+                ),
+            )
+            db.execute(
+                "UPDATE worker_requests SET payload=%s WHERE id=%s",
+                (
+                    Jsonb({"answer": scrub(body.model_dump(exclude={"request_id"}))}),
+                    body.request_id,
+                ),
+            )
+            notify(db, f"host:{row['host_id']}")
+        return {"accepted": True}
 
     @app.post("/api/tasks/{key}/{action}", status_code=202)
     async def control(

@@ -91,13 +91,20 @@ class Agent:
         if self.config_error:
             raise ModelError(self.config_error)
         if self.provider == "codex":
+            message = f"{system}\n\n{prompt}"
+            project_chat = (
+                task and task.get("session_id") and task.get("mode") == "direct"
+            )
+            native_rsi = (
+                task
+                and task.get("mode") == "rsi"
+                and getattr(self.ssh, "worker_channel", False)
+            )
+            if not (project_chat or native_rsi):
+                message = "只处理以下文本，不使用任何工具。" + message
             try:
                 model, provider, answer = await self.ssh.chat(
-                    (
-                        f"{system}\n\n{prompt}"
-                        if task and task.get("session_id") and task["mode"] == "direct"
-                        else f"只处理以下文本，不使用任何工具。{system}\n\n{prompt}"
-                    ),
+                    message,
                     output_schema(schema) if schema else None,
                 )
             except DeliveryUnknown as exc:

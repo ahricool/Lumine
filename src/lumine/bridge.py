@@ -18,6 +18,7 @@ from .provision import in_use, token_hash
 from .resources import ensure_engines, scrub
 from .runtime import receipt
 from .signals import notify
+from .store import event
 from .transport import DeliveryUnknown
 
 router = APIRouter()
@@ -25,6 +26,7 @@ router = APIRouter()
 
 class WorkerChannel:
     config_error = None
+    worker_channel = True
     directory = ""
     model = ""
 
@@ -62,7 +64,8 @@ class WorkerChannel:
             req = self.lease.get("requirements") or {}
             engine = self.lease["snapshot"]["agent"].get("engine", "codex")
             payload["engine"] = engine
-            if req.get("session_id"):
+            payload["native_rsi"] = req.get("mode") == "rsi"
+            if req.get("directory_id"):
                 try:
                     # Agent.directory is only a scratch root for standalone text calls.
                     payload["directory"] = None
@@ -75,6 +78,7 @@ class WorkerChannel:
                 """INSERT INTO worker_requests(session,run_id,epoch,payload,call_id)
                 SELECT w.session,r.id,r.epoch,%s,%s FROM worker_links w JOIN task_runs r ON r.host_id=w.host_id
                 WHERE r.id=%s AND r.epoch=%s AND r.worker=%s AND r.state='running'
+                AND (NOT %s OR split_part(w.version,'.',2)::int>=6)
                 AND (%s='codex' OR split_part(w.version,'.',2)::int>=3)
                 AND r.expires>clock_timestamp() AND w.protocol=2 AND w.heartbeat>now()-interval '20 seconds'
                 RETURNING id""",
@@ -84,6 +88,7 @@ class WorkerChannel:
                     self.lease["id"],
                     self.lease["epoch"],
                     self.lease["worker"],
+                    payload["native_rsi"],
                     engine,
                 ),
             ).fetchone()
@@ -334,6 +339,7 @@ class Link:
                 ).rowcount:
                     notify(db, f"check:{key}")
             elif msg["type"] in (
+                "question",
                 "delta",
                 "started",
                 "result",
@@ -354,7 +360,7 @@ class Link:
                     msg["call_id"],
                 )
                 q = db.execute(
-                    """SELECT q.id,q.cancelling,r.state FROM worker_requests q
+                    """SELECT q.id,q.cancelling,r.state,r.task_id,r.owner_id,r.requirements FROM worker_requests q
                     JOIN task_runs r ON q.run_id=r.id JOIN worker_links w ON q.session=w.session
                     WHERE q.session=%s AND q.id=%s AND q.run_id=%s AND q.epoch=%s AND q.call_id=%s
                     AND q.sent AND q.response IS NULL AND r.epoch=q.epoch AND r.expires>clock_timestamp()
@@ -365,6 +371,29 @@ class Link:
                 if not q or msg["type"] not in ("started", "delta"):
                     self.streams.pop(msg["id"], None)
                 if not q:
+                    return
+                if msg["type"] == "question":
+                    prompt = msg.get("prompt")
+                    if (
+                        q["state"] != "running"
+                        or q["cancelling"]
+                        or q["requirements"].get("mode") != "rsi"
+                        or not isinstance(prompt, dict)
+                        or not re.fullmatch(
+                            "[0-9a-f]{32}", str(prompt.get("token", ""))
+                        )
+                    ):
+                        return
+                    if db.execute(
+                        """UPDATE worker_requests SET payload=%s WHERE id=%s AND payload IS NULL""",
+                        (Jsonb({"prompt": scrub(prompt)}), q["id"]),
+                    ).rowcount:
+                        event(
+                            db,
+                            dict(q, id=msg["run_id"]),
+                            "question",
+                            "Agent 等待确认或回答",
+                        )
                     return
                 if msg["type"] == "delta":
                     chat_stream.delta(db, q, msg, self.streams)
@@ -419,14 +448,27 @@ class Link:
             ).fetchall()
             for row in rows:
                 req = row["requirements"]
-                if row["sent"] or not req.get("session_id"):
+                answer = (row["payload"] or {}).get("answer") if row["sent"] else None
+                if row["sent"] and not answer:
                     continue
                 try:
-                    if row["payload"].get("project") != projects.verify(
-                        db, row["owner_id"], req
-                    ):
-                        raise PermissionError
+                    if req.get("directory_id"):
+                        project = projects.verify(db, row["owner_id"], req)
+                        if not answer and row["payload"].get("project") != project:
+                            raise PermissionError
+                    if answer:
+                        db.execute(
+                            "UPDATE worker_requests SET payload=NULL WHERE id=%s",
+                            (row["id"],),
+                        )
+                        row["answer"] = answer
                 except (PermissionError, ValueError):
+                    if answer:
+                        db.execute(
+                            "UPDATE worker_requests SET cancelling=true,payload=NULL WHERE id=%s",
+                            (row["id"],),
+                        )
+                        continue
                     row["sent"] = True
                     db.execute(
                         """UPDATE worker_requests SET response=%s,payload=NULL WHERE id=%s""",
@@ -517,7 +559,11 @@ async def worker(socket: WebSocket, host: int):
             for key in active.keys() - current.keys():
                 await socket.send_json({"type": "cancel", **active[key]})
             for row in rows:
-                if not row["sent"]:
+                if answer := row.get("answer"):
+                    await socket.send_json(
+                        {"type": "task_answer", **current[row["id"]], **answer}
+                    )
+                elif not row["sent"]:
                     await socket.send_json(
                         {
                             "type": "call",

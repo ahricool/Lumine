@@ -274,6 +274,11 @@ class Execution:
             except Exception as exc:  # noqa: BLE001 - re-raised after siblings finish
                 return exc
 
+        if task.get("directory_id") and task.get("project_write"):
+            # An evaluation must see its candidate's changes before the next writer.
+            for node in nodes:
+                await self.attempt(task, node)
+            return
         jobs = [asyncio.create_task(attempt(node)) for node in nodes]
         try:
             results = await asyncio.gather(*jobs)

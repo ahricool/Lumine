@@ -33,7 +33,7 @@ def resources(db):
     return hosts, agents
 
 
-def readiness(host, spec, runtime, *, project=False):
+def readiness(host, spec, runtime, *, project=False, mode=None):
     cfg = host["config"]
     if (
         not cfg["enabled"]
@@ -46,7 +46,9 @@ def readiness(host, spec, runtime, *, project=False):
         return "Worker 正在部署"
     if not spec["enabled"] or spec["archived"]:
         return "Agent 已停用"
-    if spec["permission"] != "text" or spec["tools"]:
+    # Worker RSI and the workbench use the host CLI, including for legacy profiles.
+    text_only = cfg["transport"] != "worker" or mode == "direct"
+    if text_only and (spec["permission"] != "text" or spec["tools"]):
         return "当前 Runtime 只允许纯文本且禁止工具"
     if runtime.validate():
         return "服务端凭据或 Runtime 配置不完整"

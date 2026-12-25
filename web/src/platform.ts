@@ -121,6 +121,8 @@ export type Overview = {
   logs: { id: number; action: string; at: string; target: number }[]
 }
 export interface Details extends Task {
+  directory_path?: string
+  prompts?: (import('./chat/types').AgentPrompt & { request_id: number })[]
   session_id?: number
   run_id?: number
   incompatible_reason?: string
@@ -180,6 +182,7 @@ export const tags = (v: string) =>
 export const fmt = (v?: number | null) =>
   v == null ? '—' : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 7 })
 export const kind: Record<string, string> = {
+  question: '等待回答',
   capacity: '等待名额',
   call_end: '调用结束',
   abandon: '放弃',

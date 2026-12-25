@@ -1,4 +1,4 @@
-"""One private stream-json process per call. Only the Worker opens project files."""
+"""Isolated stream-json calls for legacy project and text-only jobs."""
 
 import asyncio
 import json
@@ -48,7 +48,6 @@ class StreamTurn(Turn):
         self.engine = request["engine"]
         self.model = request.get("model")
         self.project = Project(request["project"]) if request.get("project") else None
-        self.interactive = self.project and not request["project"].get("snapshot_only")
         self.sent = self.modified = False
         self.ready = False
         self.actual_model = None
@@ -92,10 +91,8 @@ class StreamTurn(Turn):
                     "--strict-mcp-config",
                 ]
             )
-        if not self.request.get("native") and self.engine == "claude":
+        if self.engine == "claude":
             args.append("--no-session-persistence")
-        if key := self.request.get("thread"):
-            args.extend(["--conversation" if self.engine == "agy" else "--resume", key])
         args.append("--disable-slash-commands")
         if self.model:
             args.extend(["--model", self.model])
@@ -103,7 +100,7 @@ class StreamTurn(Turn):
 
     def prompt(self):
         prompt = self.request["prompt"]
-        if self.interactive:
+        if self.project:
             return self.tool_instructions() + prompt
         if self.request.get("schema"):
             prompt += "\nOutput only a JSON object satisfying: " + json.dumps(
@@ -124,20 +121,7 @@ class StreamTurn(Turn):
             packet = await self.receive()
             kind = packet.get("event") if self.engine == "agy" else packet.get("type")
             delta = ""
-            if self.request.get("thread") and (
-                (
-                    kind == "init"
-                    and packet.get("conversation_id") != self.request["thread"]
-                )
-                or (
-                    kind == "system"
-                    and packet.get("subtype") == "init"
-                    and packet.get("session_id") != self.request["thread"]
-                )
-            ):
-                raise OSError("Unexpected session identity")
             if kind == "init":
-                self.request["native_id"] = packet.get("conversation_id")
                 init = packet["init"]
                 if (
                     init.get("permission_mode") != "strict"
@@ -150,7 +134,6 @@ class StreamTurn(Turn):
                 if step["step_type"] == "agent_response":
                     delta = step.get("text_delta", "")
             elif kind == "system" and packet.get("subtype") == "init":
-                self.request["native_id"] = packet.get("session_id")
                 if packet.get("tools") or packet.get("mcp_servers"):
                     raise ProjectError("Claude Code 未禁用内置工具或 MCP")
                 self.model = packet["model"]
@@ -187,7 +170,7 @@ class StreamTurn(Turn):
                 if not self.model or not isinstance(answer, str) or not answer.strip():
                     raise ValueError
                 return answer.replace("\0", "�")
-            if delta and self.interactive:
+            if delta and self.project:
                 if not visible:
                     preview += delta
                     if self.marker.startswith(
@@ -204,26 +187,15 @@ class StreamTurn(Turn):
             self.project or nullcontext(),
             tempfile.TemporaryDirectory(prefix="lumine-cli-") as work,
         ):
-            if self.interactive:
+            if self.project:
                 await self.project.lock()
             args = await self.command(work)
-            self.proc = await spawn(
-                args, self.project.root if self.request.get("native") else work
-            )
+            self.proc = await spawn(args, work)
             try:
                 prompt = self.prompt()
                 for _ in range(32):
                     answer = await self.exchange(prompt)
-                    if not self.interactive or not answer.lstrip().startswith(
-                        self.marker
-                    ):
-                        if self.request.get("native"):
-                            # Let the CLI flush its transcript and final idle state before reaping it.
-                            self.proc.stdin.close()
-                            async with asyncio.timeout(10):
-                                await self.proc.stdout.read()
-                                if await self.proc.wait():
-                                    raise OSError
+                    if not self.project or not answer.lstrip().startswith(self.marker):
                         return [self.actual_model or self.model, self.engine, answer]
                     prompt = await self.structured_result(answer)
                 raise ProjectError("已达到单次会话的工具交互上限")

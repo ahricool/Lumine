@@ -1,0 +1,422 @@
+"""Native workbench and RSI adapters. The CLI owns tools, prompts and permission policy."""
+
+import asyncio
+import json
+import os
+import tempfile
+from contextlib import ExitStack
+from uuid import UUID
+
+if __package__:
+    from . import project_codex
+    from .project_tools import ProjectError, terminate
+else:
+    import project_codex
+    from project_tools import ProjectError, terminate
+
+
+def command(engine, path, thread):
+    cli = os.path.expanduser(path)
+    if engine == "codex":
+        return [cli, "app-server", "--stdio"]
+    if engine == "agy":
+        return [cli, "acp"]
+    if engine != "claude":
+        raise ProjectError("未知 CLI")
+    args = [
+        cli,
+        "-p",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+    ]
+    if thread:
+        args.extend(["--resume", thread])
+    return args
+
+
+def details(data):
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+class NativeTurn(project_codex.Transport):
+    model = None
+    provider = None
+    final = ""
+
+    @property
+    def cwd(self):
+        return self.project.root if self.project else self.scratch
+
+    def identify(self, key):
+        if not isinstance(key, str) or str(UUID(key)) != key:
+            raise ProjectError("CLI 未返回有效会话 ID")
+        if key != (self.request.get("thread") or self.request.get("native_id") or key):
+            raise ProjectError("CLI 返回了其他会话")
+        self.request["native_id"] = key
+
+    async def ask(self, title, detail, *, question=False, options=None):
+        return await self.request["ask"](
+            {
+                "title": title,
+                "detail": detail,
+                "question": question,
+                "options": options or [],
+            }
+        )
+
+    async def approve(self, title, detail):
+        reply = await self.ask(title, detail)
+        return reply["choice"] == "allow"
+
+    async def questions(self, questions):
+        answers = {}
+        for q in questions:
+            reply = await self.ask(
+                q.get("header") or "Agent 提问",
+                q["question"],
+                question=True,
+                options=[o["label"] for o in q.get("options") or []],
+            )
+            if reply["choice"] != "answer":
+                return {}
+            answers[q.get("id") or q["question"]] = reply["text"]
+        return answers
+
+    async def codex_request(self, packet):
+        method, p, key = packet["method"], packet["params"], packet["id"]
+        if method == "item/tool/call":
+            # Codex can retain old dynamic tool names in a resumed transcript.
+            # Do not run them outside the CLI's own permission policy.
+            await self.send(
+                id=key,
+                result={
+                    "success": False,
+                    "contentItems": [
+                        {
+                            "type": "inputText",
+                            "text": "Legacy Lumine tool retired. Use the native Codex tools for this project.",
+                        }
+                    ],
+                },
+            )
+            return
+        if method in (
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+        ):
+            fields = {
+                k: v
+                for k, v in p.items()
+                if v is not None
+                and k
+                in (
+                    "reason",
+                    "command",
+                    "cwd",
+                    "grantRoot",
+                    "networkApprovalContext",
+                    "additionalPermissions",
+                    "kind",
+                )
+            }
+            if method == "item/fileChange/requestApproval":
+                fields["changes"] = self.changes.get(p.get("itemId"), [])
+            allowed = p.get("availableDecisions")
+            ok = (not allowed or "accept" in allowed) and await self.approve(
+                "Codex 请求修改文件"
+                if "fileChange" in method
+                else "Codex 请求执行操作",
+                details(fields),
+            )
+            result = {"decision": "accept" if ok else "decline"}
+        elif method == "item/permissions/requestApproval":
+            ok = await self.approve("Codex 请求本轮权限", details(p["permissions"]))
+            result = {"permissions": p["permissions"] if ok else {}, "scope": "turn"}
+        elif method == "item/tool/requestUserInput":
+            answers = await self.questions(p["questions"])
+            result = {"answers": {k: {"answers": [v]} for k, v in answers.items()}}
+        elif method == "mcpServer/elicitation/request":
+            data = None
+            if p.get("mode") == "form":
+                reply = await self.ask(
+                    "MCP 请求填写数据（JSON）", details(p), question=True
+                )
+                if reply["choice"] == "answer":
+                    try:
+                        data = json.loads(reply["text"])
+                    except ValueError:
+                        pass
+                ok = isinstance(data, dict)
+            else:
+                ok = await self.approve("MCP 请求确认", details(p))
+            result = {
+                "action": "accept" if ok else "decline",
+                "content": data if ok else None,
+                "_meta": None,
+            }
+        else:
+            await self.send(
+                id=key, error={"code": -32601, "message": "Unsupported client method"}
+            )
+            return
+        await self.send(id=key, result=result)
+
+    async def legacy_defaults(self):
+        # Codex persists the old read-only / never pair across thread/resume.
+        # Resolve this project's current policy instead of guessing a write level.
+        cwd = self.cwd
+        config = (await self.request_rpc(4, "config/read", {"cwd": cwd}))["config"]
+        policy = config.get("approval_policy")
+        profile = config.get("default_permissions")
+        mode = config.get("sandbox_mode")
+        if not policy or not (profile or mode):
+            defaults = await self.request_rpc(
+                5, "thread/start", {"cwd": cwd, "ephemeral": True}
+            )
+            policy = defaults["approvalPolicy"]
+            profile = (defaults.get("activePermissionProfile") or {}).get("id")
+            mode = {
+                "workspaceWrite": "workspace-write",
+                "readOnly": "read-only",
+                "dangerFullAccess": "danger-full-access",
+            }.get(defaults["sandbox"]["type"])
+        if profile:
+            return {"permissions": profile, "approvalPolicy": policy}
+        if mode:
+            return {"sandbox": mode, "approvalPolicy": policy}
+        raise ProjectError("无法解析本机 Codex 权限，请新建会话")
+
+    async def codex(self):
+        await self.request_rpc(
+            1,
+            "initialize",
+            {
+                "clientInfo": {"name": "lumine", "title": "Lumine", "version": "2.6.0"},
+                "capabilities": {"experimentalApi": True},
+            },
+        )
+        await self.send(method="initialized")
+        params = {"cwd": self.cwd}
+        resume = self.request.get("thread")
+        if resume:
+            params.update(threadId=resume, excludeTurns=True)
+            if self.request.get("legacy_codex"):
+                params.update(await self.legacy_defaults())
+        thread = await self.request_rpc(
+            2, "thread/resume" if resume else "thread/start", params
+        )
+        if thread.get("cwd") != self.cwd:
+            raise ProjectError("Codex 执行目录不符")
+        self.model, self.provider = thread.get("model"), thread.get("modelProvider")
+        key = thread["thread"]["id"]
+        self.identify(key)
+        if self.project:
+            self.project.check()
+        self.changes = {}
+        self.sent = True
+        started = await self.request_rpc(
+            3,
+            "turn/start",
+            {
+                "threadId": key,
+                "input": [{"type": "text", "text": self.request["content"]}],
+            },
+        )
+        turn = started["turn"]["id"]
+        while True:
+            packet = await self.receive()
+            method = packet.get("method")
+            p = packet.get("params") or {}
+            if "id" in packet and method:
+                await self.codex_request(packet)
+                continue
+            if (
+                p.get("threadId") != key
+                or p.get("turnId", p.get("turn", {}).get("id")) != turn
+            ):
+                continue
+            if method == "item/agentMessage/delta" and self.emit:
+                await self.emit("text", p["delta"])
+            elif method == "item/started" and p["item"]["type"] == "fileChange":
+                self.changes[p["item"]["id"]] = p["item"].get("changes", [])
+            elif method == "item/completed":
+                item = p["item"]
+                if item["type"] == "agentMessage" and item.get("phase") != "commentary":
+                    self.final = item["text"]
+            elif method == "turn/completed":
+                if p["turn"]["status"] != "completed":
+                    raise ProjectError("Codex 未完成本轮，请核对原生会话")
+                return
+
+    async def agy_rpc(self, n, method, **params):
+        await self.send(jsonrpc="2.0", id=n, method=method, params=params)
+        while True:
+            packet = await self.receive()
+            if packet.get("id") == n and "method" not in packet:
+                if "error" in packet:
+                    raise ProjectError("agy 未完成请求，请检查原生会话和登录状态")
+                return packet["result"]
+            p = packet.get("params") or {}
+            expected = self.request.get("native_id") or self.request.get("thread")
+            if expected and p.get("sessionId", expected) != expected:
+                raise ProjectError("agy 返回了其他会话")
+            if packet.get("method") == "session/update" and self.sent:
+                update = p["update"]
+                # ACP can emit a progress message before invoking a tool. Only
+                # the final response is the structured review or policy.
+                if update["sessionUpdate"] == "tool_call" and self.request.get(
+                    "schema"
+                ):
+                    self.final = ""
+                if (
+                    update["sessionUpdate"] == "agent_message_chunk"
+                    and update["content"]["type"] == "text"
+                ):
+                    text = update["content"]["text"]
+                    if self.request.get("native_rsi"):
+                        self.final += text
+                    if self.emit:
+                        await self.emit("text", text)
+            elif packet.get("method") == "session/request_permission":
+                options = {o["kind"]: o["optionId"] for o in p["options"]}
+                ok = "allow_once" in options and await self.approve(
+                    "agy 请求执行操作", details(p["toolCall"])
+                )
+                choice = options.get("allow_once" if ok else "reject_once")
+                outcome = (
+                    {"outcome": "selected", "optionId": choice}
+                    if choice is not None
+                    else {"outcome": "cancelled"}
+                )
+                await self.send(
+                    jsonrpc="2.0", id=packet["id"], result={"outcome": outcome}
+                )
+            elif "id" in packet and "method" in packet:
+                await self.send(
+                    jsonrpc="2.0",
+                    id=packet["id"],
+                    error={"code": -32601, "message": "Unsupported client method"},
+                )
+
+    async def agy(self):
+        await self.agy_rpc(1, "initialize", protocolVersion=1, clientCapabilities={})
+        key = self.request.get("thread")
+        params = {"cwd": self.cwd, "mcpServers": []}
+        if key:
+            result = await self.agy_rpc(2, "session/load", sessionId=key, **params)
+        else:
+            result = await self.agy_rpc(2, "session/new", **params)
+        self.model = ((result or {}).get("models") or {}).get("currentModelId")
+        key = (result or {}).get("sessionId", key)
+        self.identify(key)
+        if self.project:
+            self.project.check()
+        self.sent = True
+        result = await self.agy_rpc(
+            3,
+            "session/prompt",
+            sessionId=key,
+            prompt=[{"type": "text", "text": self.request["content"]}],
+        )
+        if result.get("stopReason") != "end_turn":
+            raise ProjectError("agy 提前结束，请核对原生会话")
+
+    async def claude_request(self, packet):
+        req = packet["request"]
+        response = {"subtype": "success", "request_id": packet["request_id"]}
+        if req["subtype"] == "can_use_tool":
+            name, data = req["tool_name"], req["input"]
+            if name == "AskUserQuestion":
+                answers = await self.questions(data["questions"])
+                ok = bool(answers)
+                data = dict(data, answers=answers)
+            else:
+                ok = await self.approve("Claude Code 请求使用 " + name, details(data))
+            response["response"] = (
+                {"behavior": "allow", "updatedInput": data}
+                if ok
+                else {"behavior": "deny", "message": "User declined"}
+            )
+        else:
+            response.update(subtype="error", error="Unsupported client request")
+        await self.send(type="control_response", response=response)
+
+    async def claude(self):
+        self.sent = True
+        await self.send(
+            type="user", message={"role": "user", "content": self.request["content"]}
+        )
+        while True:
+            packet = await self.receive()
+            kind = packet.get("type")
+            if kind == "system" and packet.get("subtype") == "init":
+                self.identify(packet["session_id"])
+                self.model = packet.get("model")
+            elif kind == "assistant":
+                self.model = packet["message"].get("model") or self.model
+            elif kind == "control_request":
+                await self.claude_request(packet)
+            elif kind == "stream_event":
+                text = packet["event"].get("delta", {}).get("text")
+                if text and self.emit:
+                    await self.emit("text", text)
+            elif kind == "result":
+                if packet.get("is_error") or packet.get("subtype") != "success":
+                    raise ProjectError(
+                        "Claude Code 未完成本轮，请检查原生会话和登录状态"
+                    )
+                self.identify(packet["session_id"])
+                self.final = packet.get("result") or ""
+                return
+
+    async def run(self):
+        with ExitStack() as stack:
+            if self.project:
+                stack.enter_context(self.project)
+                await self.project.lock()
+            elif self.request.get("native_rsi"):
+                self.scratch = os.path.realpath(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(
+                            prefix="lumine-rsi-", dir=self.request.get("directory")
+                        )
+                    )
+                )
+            else:
+                raise ProjectError("缺少项目目录")
+            engine = self.request["engine"]
+            args = command(engine, self.request["path"], self.request.get("thread"))
+            self.proc = await project_codex.spawn(args, self.cwd)
+            try:
+                run = {"codex": self.codex, "agy": self.agy, "claude": self.claude}
+                await run[engine]()
+                # Allow hooks and transcript/index writes to finish before reaping.
+                self.proc.stdin.close()
+                async with asyncio.timeout(10):
+                    await self.proc.stdout.read()
+                    if await self.proc.wait():
+                        raise OSError
+            finally:
+                await terminate(self.proc)
+
+
+async def execute(request, emit, stop):
+    turn = NativeTurn(request, emit)
+    await project_codex.run_turn(turn, stop)
+    if request.get("native_rsi"):
+        if not turn.model or not turn.final.strip():
+            raise ProjectError("原生 Agent 未返回模型或最终回答，请检查会话记录")
+        answer = turn.final.strip()
+        if (
+            request.get("schema")
+            and answer.startswith(("```json\n", "```\n"))
+            and answer.endswith("```")
+        ):
+            answer = answer.split("\n", 1)[1][:-3].strip()
+        return [turn.model, turn.provider or request["engine"], answer]

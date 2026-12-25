@@ -116,6 +116,39 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
         dest.write_text(json.dumps(transcript))
         latest = post("native/read", **chosen, revision=two["session"]["revision"])
         assert latest["messages"][-1]["content"] == "external terminal reply"
+        # An approval is scoped to the current user, binding, call and one question.
+        message = dict(chosen, client_id=str(uuid4()), content="LAB_APPROVE")
+        with c.stream("POST", "/api/native/send", json=message, timeout=20) as stream:
+            lines = (json.loads(line) for line in stream.iter_lines() if line.strip())
+            prompt = next(r["prompt"] for r in lines if "prompt" in r)
+            control = dict(
+                target,
+                client_id=message["client_id"],
+                token=prompt["token"],
+                choice="deny",
+            )
+            for wrong in (
+                dict(control, client_id=str(uuid4())),
+                dict(control, **other),
+            ):
+                assert c.post("/api/native/answer", json=wrong).status_code == 403
+            assert post("native/answer", **control)["accepted"]
+            second_prompt = next(r["prompt"] for r in lines if "prompt" in r)
+            assert c.post("/api/native/answer", json=control).status_code == 409
+            assert post(
+                "native/answer",
+                **dict(
+                    control,
+                    token=second_prompt["token"],
+                    choice="answer",
+                    text="readme",
+                ),
+            )["accepted"]
+            assert list(lines)[-1] == first
+        assert post("native/read", **chosen)["messages"][-1]["content"].endswith(
+            "decline readme"
+        )
+        assert c.post("/api/native/answer", json=control).status_code == 403
         # Verify the runtime retains the directory lock after a lost write.
         failed = str(uuid4())
         assert "error" in post(

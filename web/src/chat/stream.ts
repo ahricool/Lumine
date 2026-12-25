@@ -34,7 +34,8 @@ export async function sendNative(chat: Chat, pending: NonNullable<View['pending'
       const item = JSON.parse(line)
       if (item.error) throw new Error(item.error)
       if (item.thread) return item.thread as string
-      if (item.kind === 'text') pending.preview += item.delta
+      if (item.prompt) pending.prompt = item.prompt
+      else if (item.kind === 'text') pending.preview += item.delta
       else pending.tools.push(item.delta)
     }
   }

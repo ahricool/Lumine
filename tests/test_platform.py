@@ -285,6 +285,11 @@ def test_cross_host_recovery_requires_compatible_snapshot(dsn, monkeypatch):
                 VALUES(%s,'{"online":true,"version":"1.0"}',now()) RETURNING id""",
                 (Jsonb(cfg.model_dump()),),
             ).fetchone()[0]
+            db.execute(
+                """INSERT INTO worker_links(host_id,session,heartbeat,protocol,version)
+                VALUES(%s,%s,now(),2,'2.5.0')""",
+                (key, f"worker-{key}"),
+            )
             spec = AgentSpec(
                 host_id=key, name="unit", revision="v1" if i == 0 else "v2"
             )
@@ -295,6 +300,10 @@ def test_cross_host_recovery_requires_compatible_snapshot(dsn, monkeypatch):
     params = dict(PARAMS, strategy="round", mode="rsi", tags=["gpu"])
     task = first.create(params, uid=1)
     first.queue.enqueue(task["id"], 1, 1)
+    assert first.queue.claim() is None
+    assert "2.6.0" in first.store.get(task["id"])["stage"]
+    with first.store.connect() as db:
+        db.execute("UPDATE worker_links SET version='2.6.0'")
     lease = first.queue.claim().row
     assert lease["host_id"] == 2
     with first.store.connect() as db:

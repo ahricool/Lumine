@@ -1,10 +1,9 @@
-"""Worker-controlled Codex app-server turns. This module ships with Worker."""
+"""Isolated legacy project jobs and shared app-server transport."""
 
 import asyncio
 import json
 import os
 import re
-import secrets
 import tempfile
 from contextlib import suppress
 
@@ -51,7 +50,7 @@ async def spawn(args, work):
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
         cwd=work,
-        env=clean_environment(),
+        env=dict(clean_environment(), PWD=str(work)),
         limit=4 * 1024 * 1024,
     )
 
@@ -103,14 +102,13 @@ async def arguments(path, work):
     return args
 
 
-class Turn:
+class Transport:
     def __init__(self, request, emit):
         self.request = request
         self.emit = emit
-        self.project = Project(request["project"])
+        self.project = Project(request["project"]) if request.get("project") else None
         self.sent = False
         self.modified = False
-        self.calls = set()
 
     async def send(self, **packet):
         self.proc.stdin.write((json.dumps(packet, ensure_ascii=False) + "\n").encode())
@@ -136,6 +134,12 @@ class Turn:
                         "Codex 拒绝项目请求，请检查 CLI 版本、模型和登录状态"
                     )
                 return packet["result"]
+
+
+class Turn(Transport):
+    def __init__(self, request, emit):
+        super().__init__(request, emit)
+        self.calls = set()
 
     async def tool_call(self, key, params):
         tool, args = params["tool"], params["arguments"]
@@ -213,7 +217,7 @@ class Turn:
         await self.send(method="initialized")
         options = {
             "cwd": self.project.root,
-            "ephemeral": not self.request.get("native"),
+            "ephemeral": True,
             "environments": [],
             "approvalPolicy": "never",
             "sandbox": "read-only",
@@ -233,56 +237,17 @@ class Turn:
         }
         if self.request.get("model"):
             options["model"] = self.request["model"]
-        resume = self.request.get("thread")
-        if self.request.get("native"):
-            options.pop("isolatedDynamicTools")
-            options.pop("environments")
-        if resume:
-            for field in ("ephemeral", "dynamicTools"):
-                options.pop(field)
-            options.update(
-                threadId=resume,
-                excludeTurns=True,
-                config={
-                    "features.multi_agent": False,
-                    "features.multi_agent_v2": False,
-                    "features.shell_tool": False,
-                    "features.unified_exec": False,
-                    "features.hooks": False,
-                    "features.goals": False,
-                },
-            )
-            # A terminal-created thread may lack our dynamic tool catalogue.
-            # Resume cannot add one, so use the same validated JSON exchange
-            # as the stream CLIs when a requested tool isn't present.
-            self.marker = "LUMINE_" + secrets.token_hex(8) + " "
-        thread = await self.request_rpc(
-            2, "thread/resume" if resume else "thread/start", options
-        )
-        if self.request.get("native") and (
-            (resume and thread["thread"]["id"] != resume)
-            or thread.get("sandbox", {}).get("type") != "readOnly"
-        ):
-            raise ProjectError("Codex 未确认原生会话或隔离权限")
+        thread = await self.request_rpc(2, "thread/start", options)
         if (
-            not self.request.get("native")
-            and thread.get("isolatedDynamicTools") is not True
-        ) or thread.get("cwd") != self.project.root:
+            thread.get("isolatedDynamicTools") is not True
+            or thread.get("cwd") != self.project.root
+        ):
             raise ProjectError("Codex 不支持项目工具隔离或执行目录不符，请升级 CLI")
         model, provider = thread["model"], thread["modelProvider"]
         if options.get("model", model) != model or not model or not provider:
             raise ProjectError("实际模型与指定模型不符")
         thread_id = thread["thread"]["id"]
-        self.request["native_id"] = thread_id
-        prompt = self.request["prompt"]
-        if resume:
-            prompt = self.tool_instructions() + prompt
-        for _ in range(32):
-            answer = await self.complete(thread_id, prompt)
-            if not resume or not answer.lstrip().startswith(self.marker):
-                return [model, provider, answer]
-            prompt = await self.structured_result(answer)
-        raise ProjectError("已达到单次会话的工具交互上限")
+        return [model, provider, await self.complete(thread_id, self.request["prompt"])]
 
     async def complete(self, thread_id, prompt):
         self.project.check()
@@ -297,8 +262,6 @@ class Turn:
         )
         turn = start["turn"]["id"]
         final = ""
-        preview = ""
-        visible = False
         while True:
             packet = await self.receive()
             method = packet.get("method")
@@ -326,13 +289,6 @@ class Turn:
             elif method == "item/agentMessage/delta":
                 if p["delta"]:
                     delta = p["delta"].replace("\0", "�")
-                    if self.request.get("thread") and not visible:
-                        preview += delta
-                        if self.marker.startswith(
-                            preview.lstrip()
-                        ) or preview.lstrip().startswith(self.marker):
-                            continue
-                        visible, delta = True, preview
                     await self.emit("text", delta)
             elif method == "item/completed":
                 item = p["item"]

@@ -15,10 +15,11 @@ from pathlib import Path
 from uuid import UUID
 
 if __package__:
-    from . import cli_turn, project_codex
+    from . import cli_turn, native_turn, project_codex
     from .project_tools import Project, ProjectError, terminate
 else:
     import cli_turn
+    import native_turn
     import project_codex
     from project_tools import Project, ProjectError, terminate
 
@@ -209,7 +210,7 @@ def agy_index(root):
 
 async def agy_load(cli, root, key, work):
     proc = await project_codex.spawn(
-        [cli, "acp", "--disable-telemetry", "--include-default-customizations=false"],
+        native_turn.command("agy", cli, None),
         work,
     )
     messages = []
@@ -316,6 +317,27 @@ def codex_states(keys):
     return states
 
 
+def legacy_codex_thread(thread):
+    """Only migrate threads created with Lumine's old fixed instructions and tools."""
+    path = Path(thread.get("path") or "")
+    try:
+        if not rollout_revision(thread):
+            return False
+        with path.open("rb") as source:
+            record = json.loads(source.readline(262144))
+        meta = record["payload"]
+        return (
+            record["type"] == "session_meta"
+            and meta["id"] == thread["id"]
+            and meta["originator"] == "lumine"
+            and meta["base_instructions"]["text"]
+            == "You are a coding assistant. Answer in the user's language."
+            and any(tool["name"] == "list_files" for tool in meta["dynamic_tools"])
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def rollout_revision(thread):
     # Avoid asking for every turn on every poll. updatedAt alone has second precision.
     path = Path(thread.get("path") or "")
@@ -334,13 +356,13 @@ def rollout_revision(thread):
 
 
 async def codex(request, key, work):
-    turn = project_codex.Turn(request, None)
+    turn = project_codex.Transport(request, None)
     turn.proc = await project_codex.spawn(
-        await project_codex.arguments(request["path"], work), work
+        native_turn.command("codex", request["path"], None), work
     )
     try:
         await turn.request_rpc(
-            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.4.2"}}
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.6.0"}}
         )
         await turn.send(method="initialized")
         cursor = None
@@ -375,6 +397,8 @@ async def codex(request, key, work):
                 }.get(t.get("status", {}).get("type"), "unknown")
                 if key:
                     row["revision"] = rollout_revision(t)
+                    if request["op"] == "send":
+                        request["legacy_codex"] = legacy_codex_thread(t)
                 result.append(row)
             cursor = page.get("nextCursor")
             if not cursor or (key and result):
@@ -529,14 +553,12 @@ async def perform(msg, path, stop, emit, executing):
                 return result
     if stop.is_set():
         raise project_codex.Stopped
-    request["prompt"] = msg["content"]
-    adapter = project_codex if engine == "codex" else cli_turn
     # The directory permit serializes sends. Keep the live request only while
     # executing, so a new session becomes identifiable as soon as the CLI sets native_id.
     target = (msg["directory_id"], msg["agent_id"])
     executing[target] = request
     try:
-        await adapter.execute(request, emit, stop)
+        await native_turn.execute(request, emit, stop)
     finally:
         executing.pop(target, None)
     key = request.get("native_id")
