@@ -37,7 +37,7 @@ export interface ChatMessage {
   content: string
   created_at: string
   task_id: string
-  state: string
+  state?: string
   reason: string
   run_id: number | null
   epoch: number | null
@@ -67,11 +67,12 @@ export type View = {
   issue?: string
   scroll?: { id: number; offset: number }
 }
-export const active = (state: string) =>
+export const active = (state = '') =>
   ['queued', 'assigned', 'starting', 'running', 'pausing', 'cancelling'].includes(state)
-export const uncertain = (state: string) => ['waiting', 'interrupted'].includes(state)
-export const retryable = (state: string) => ['failed', 'cancelled', 'timeout'].includes(state)
+export const uncertain = (state = '') => ['waiting', 'interrupted'].includes(state)
+export const retryable = (state = '') => ['failed', 'cancelled', 'timeout'].includes(state)
 export function label(state: string, states: Record<string, string>) {
+  if (state === 'unknown') return '状态未知'
   if (state === 'queued') return '待处理'
   if (state === 'waiting') return '等待核对'
   return states[state] || '新会话'

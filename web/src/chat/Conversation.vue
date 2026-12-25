@@ -6,9 +6,16 @@ import type { Overview } from '../platform'
 
 import Message from './Message.vue'
 import { binding, sendNative, useConversation } from './stream'
-import { type Chat, type View, clientId, label } from './types'
+import { type Chat, type View, clientId, label, retryable, uncertain } from './types'
 
-const p = defineProps<{ id: number | string; target?: Chat; data: Overview; view: View; filtered: boolean }>()
+const p = defineProps<{
+  id: number | string
+  target?: Chat
+  listedRunning: boolean
+  data: Overview
+  view: View
+  filtered: boolean
+}>()
 const emit = defineEmits<{ sent: [string]; open: [string]; new: [Chat]; changed: [Chat]; reset: [] }>()
 const { chat, messages, error, more, paging, busy, sync, older } = useConversation(p.id, p.target, (c) =>
   emit('changed', c),
@@ -16,14 +23,16 @@ const { chat, messages, error, more, paging, busy, sync, older } = useConversati
 const composer = ref<HTMLTextAreaElement>()
 const timeline = ref<HTMLElement>()
 const following = ref(true)
+const state = computed(() =>
+  p.view.pending || p.listedRunning ? 'running' : chat.value?.state || 'unknown',
+)
 const disabled = computed(
   () =>
     !!error.value ||
     !p.target ||
     !!p.target.reason ||
     busy.value ||
-    chat.value?.state === 'running' ||
-    !!p.view.pending,
+    state.value === 'running',
 )
 function promptReadme() {
   p.view.draft = '阅读当前项目的 README，总结启动步骤'
@@ -170,9 +179,17 @@ defineExpose({ sync })
       <div class="current">
         <div class="identity">
           <b>{{ chat.host_name }} · {{ chat.agent_name }}</b>
-          <span class="badge" :class="{ ok: chat.state === 'completed', warn: !!chat.reason }">{{
-            chat.archived ? '已归档' : label(chat.state, data.states)
-          }}</span>
+          <span
+            role="status"
+            class="badge"
+            :class="{
+              ok: state === 'completed',
+              warn: !!chat.reason || uncertain(state) || retryable(state),
+              running: state === 'running',
+            }"
+          >
+            {{ chat.archived ? '已归档' : label(state, data.states) }}
+          </span>
           <div class="location" tabindex="0" :title="chat.path">{{ chat.path }}</div>
         </div>
         <div class="inline">
@@ -293,6 +310,10 @@ defineExpose({ sync })
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 100%;
+}
+.badge.running {
+  color: var(--brand);
+  background: var(--brand-soft);
 }
 .location {
   font-size: 12px;

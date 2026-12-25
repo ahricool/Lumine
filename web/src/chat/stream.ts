@@ -72,10 +72,7 @@ export function useConversation(id: string | number, target: Chat | undefined, c
       busy.value = !!page.busy
       const current: Chat = target ? { ...target, ...page.session } : page.session
       if (!page.unchanged) {
-        const rows: ChatMessage[] = page.messages.map((m: ChatMessage) => ({
-          ...m,
-          state: m.state || 'completed',
-        }))
+        const rows: ChatMessage[] = page.messages
         if (previous) messages.value = [...rows, ...messages.value]
         else if (
           target &&
@@ -93,10 +90,12 @@ export function useConversation(id: string | number, target: Chat | undefined, c
         changed(current)
       }
     } catch (e) {
+      if (disposed) return
       error.value = (e as Error).message
       if (target) {
         messages.value = []
         chat.value = { ...target }
+        changed(chat.value)
       }
     } finally {
       reading = false

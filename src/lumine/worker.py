@@ -25,7 +25,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.4.1"
+VERSION = "2.4.2"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -170,6 +170,7 @@ async def serve(ws, path, dirs):
                 pass
 
     readers = asyncio.Semaphore(4)
+    executing = {}
 
     async def native(msg, stop):
         async def reply(data):
@@ -186,10 +187,10 @@ async def serve(ws, path, dirs):
         try:
             async with asyncio.timeout(msg["timeout"] + 5):
                 if msg["op"] == "send":
-                    data = await native_cli.perform(msg, path, stop, emit)
+                    data = await native_cli.perform(msg, path, stop, emit, executing)
                 else:
                     async with readers:
-                        data = await native_cli.perform(msg, path, stop, emit)
+                        data = await native_cli.perform(msg, path, stop, emit, executing)
             if len(json.dumps(data, ensure_ascii=False).encode()) > 2500000:
                 data = {"error": "会话列表过大，请在主机上整理历史"}
         except project_tools.ProjectError as exc:

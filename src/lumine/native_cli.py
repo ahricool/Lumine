@@ -1,6 +1,7 @@
 """Read Agent-owned histories on the Worker. Never accept a client path or CLI flags."""
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -254,10 +256,70 @@ async def agy_load(cli, root, key, work):
         await terminate(proc)
 
 
+CODEX_TURN_STATES = {
+    "inProgress": "running",
+    "completed": "completed",
+    "failed": "failed",
+    "interrupted": "interrupted",
+}
+
+
+def codex_home():
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def codex_writer_alive(key):
+    # A killed CLI can leave both an inProgress row and an unlocked file.
+    locks = codex_home() / "thread-writer-locks"
+    if not locks.is_dir():
+        return None
+    try:
+        with (locks / f"{key}.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def codex_states(keys):
+    # A fresh app-server reports other processes' threads as notLoaded and
+    # synthesizes interrupted for their unfinished turns. Only query IDs
+    # already returned by the cwd-scoped thread/list, never load their items.
+    index = (
+        Path(os.environ.get("CODEX_SQLITE_HOME") or codex_home())
+        / "thread_history_1.sqlite"
+    )
+    if not keys or not index.is_absolute() or not index.is_file():
+        return {}
+    states = {}
+    try:
+        with closing(
+            sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=0.2)
+        ) as db:
+            for key in keys:
+                latest = db.execute(
+                    "SELECT status FROM thread_turns WHERE thread_id=? "
+                    "ORDER BY rollout_ordinal DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+                if latest and (state := CODEX_TURN_STATES.get(latest[0])):
+                    if state == "running" and codex_writer_alive(key) is False:
+                        state = "interrupted"
+                    states[key] = state
+    except sqlite3.Error:
+        # Older CLIs and incompatible or busy indexes still support RPC reads.
+        return {}
+    return states
+
+
 def rollout_revision(thread):
     # Avoid asking for every turn on every poll. updatedAt alone has second precision.
     path = Path(thread.get("path") or "")
-    root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    root = codex_home() / "sessions"
     try:
         if (
             path.is_absolute()
@@ -278,7 +340,7 @@ async def codex(request, key, work):
     )
     try:
         await turn.request_rpc(
-            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.4.1"}}
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.4.2"}}
         )
         await turn.send(method="initialized")
         cursor = None
@@ -305,22 +367,31 @@ async def codex(request, key, work):
                     t["id"],
                     t.get("name") or t.get("preview"),
                     stamp(t["updatedAt"]),
-                    t.get("status", {}).get("type") == "active",
                 )
+                row["state"] = {
+                    "active": "running",
+                    "idle": "completed",
+                    "systemError": "failed",
+                }.get(t.get("status", {}).get("type"), "unknown")
                 if key:
                     row["revision"] = rollout_revision(t)
                 result.append(row)
             cursor = page.get("nextCursor")
             if not cursor or (key and result):
                 break
+        states = await asyncio.to_thread(codex_states, [r["thread"] for r in result])
+        for row in result:
+            if row["state"] != "running" and row["thread"] in states:
+                row["state"] = states[row["thread"]]
         if key and result:
             row = result[0]
-            if (
+            # Even if the rollout file is unchanged, RPC can report a newly
+            # started turn before the read-only history index has caught up.
+            status_only = request["op"] == "send" or (
                 not request.get("before")
                 and row["revision"]
                 and row["revision"] == request.get("revision")
-            ):
-                return result
+            )
             messages = []
             cursor = None
             while True:
@@ -330,20 +401,25 @@ async def codex(request, key, work):
                     {
                         "threadId": key,
                         "cursor": cursor,
-                        "limit": 15,
-                        "itemsView": "full",
+                        "limit": 1 if status_only else 15,
+                        "itemsView": "notLoaded" if status_only else "full",
                         "sortDirection": "desc",
                     },
                 )
-                if (
-                    not cursor
-                    and page["data"]
-                    and page["data"][0].get("status") == "inProgress"
-                ):
-                    row["state"] = "running"
-                    row["revision"] = ""
-                if request["op"] == "send":
-                    break
+                if not cursor and page["data"]:
+                    first = page["data"][0]
+                    latest = CODEX_TURN_STATES.get(first.get("status"))
+                    if latest == "running":
+                        row["state"] = "running"
+                    elif latest and key not in states and row["state"] != "running":
+                        # Without the index an unfinished external turn can be
+                        # indistinguishable from an interruption in this RPC.
+                        if latest == "interrupted" and first.get("completedAt") is None:
+                            row["state"] = "unknown"
+                        else:
+                            row["state"] = latest
+                if status_only:
+                    return result
                 chunk = []
                 for t in reversed(page["data"]):
                     for item in t["items"]:
@@ -370,7 +446,7 @@ async def codex(request, key, work):
         await terminate(turn.proc)
 
 
-async def history(request, work):
+async def history(request, work, executing=None):
     engine = request["engine"]
     key = request.get("thread")
     if key and str(UUID(key)) != key:
@@ -384,6 +460,13 @@ async def history(request, work):
         rows = await codex(request, key, work)
     else:
         raise ProjectError("未知 CLI")
+    if executing and request["op"] != "send":
+        active = executing.get((request["directory_id"], request["agent_id"]))
+        if active:
+            thread = active.get("thread") or active.get("native_id")
+            for row in rows:
+                if row["thread"] == thread:
+                    row["state"] = "running"
     if not key:
         return {"sessions": sorted(rows, key=lambda r: r["updated_at"], reverse=True)}
     found = [r for r in rows if r["thread"] == key]
@@ -394,11 +477,15 @@ async def history(request, work):
         if request["op"] == "send":
             raise ProjectError("原生会话正在执行，请稍后重试")
         if engine == "agy":
+            # ACP history was not loaded. The CLI may already have persisted
+            # its final idle revision while the Worker is awaiting process exit.
+            row["revision"] = ""
             return {"session": row, "unchanged": True}
     if request["op"] == "send":
         return {}
     before = request.get("before")
     if not before and row["revision"] and row["revision"] == request.get("revision"):
+        row.pop("messages", None)
         return {"session": row, "unchanged": True}
     if engine == "agy":
         row["messages"] = await agy_load(request["path"], root, key, work)
@@ -426,7 +513,7 @@ async def history(request, work):
     }
 
 
-async def perform(msg, path, stop, emit):
+async def perform(msg, path, stop, emit, executing):
     engine = msg["engine"]
     if engine not in ("agy", "claude", "codex"):
         raise ProjectError("未知 CLI")
@@ -436,7 +523,7 @@ async def perform(msg, path, stop, emit):
             Project(request["project"]) as project,
             tempfile.TemporaryDirectory() as work,
         ):
-            result = await history(request, work)
+            result = await history(request, work, executing)
             project.check()
             if request["op"] != "send":
                 return result
@@ -444,7 +531,14 @@ async def perform(msg, path, stop, emit):
         raise project_codex.Stopped
     request["prompt"] = msg["content"]
     adapter = project_codex if engine == "codex" else cli_turn
-    await adapter.execute(request, emit, stop)
+    # The directory permit serializes sends. Keep the live request only while
+    # executing, so a new session becomes identifiable as soon as the CLI sets native_id.
+    target = (msg["directory_id"], msg["agent_id"])
+    executing[target] = request
+    try:
+        await adapter.execute(request, emit, stop)
+    finally:
+        executing.pop(target, None)
     key = request.get("native_id")
     if (
         not key
