@@ -328,10 +328,14 @@ def save_directory(store, user, body, key, result):
                 archived=%s,error=CASE WHEN %s THEN '' ELSE error END WHERE id=%s""",
             (scrub(body.alias.strip()), body.archived, result is not None, key),
         )
-        db.execute("DELETE FROM directory_agents WHERE directory_id=%s", (key,))
+        # Preserve the cache for bindings retained during an alias edit.
+        db.execute(
+            "DELETE FROM directory_agents WHERE directory_id=%s AND NOT (agent_id=ANY(%s::int[]))",
+            (key, body.agent_ids),
+        )
         db.execute(
             """INSERT INTO directory_agents(directory_id,host_id,agent_id)
-             SELECT %s,%s,unnest(%s::int[])""",
+             SELECT %s,%s,unnest(%s::int[]) ON CONFLICT DO NOTHING""",
             (key, body.host_id, body.agent_ids),
         )
         audit(

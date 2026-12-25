@@ -18,10 +18,14 @@ def test_old_session_writes_removed(dsn):
 def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
     import json
     from pathlib import Path
+    from urllib.parse import urlencode
     from uuid import uuid4
 
     import psycopg
+    import pytest
     from lab import lab, port
+    from websockets.exceptions import ConnectionClosed, InvalidStatus
+    from websockets.sync.client import connect
 
     root = tmp_path.resolve()
     monkeypatch.setenv("HOME", str(root))
@@ -50,6 +54,19 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
                 )["id"],
                 "agent_id": 2,
             }
+
+        origin = str(c.base_url).rstrip("/")
+        uid = c.get("/api/v1/auth/status").json()["user"]["uid"]
+
+        def watch(params, source=origin, account=uid):
+            return connect(
+                origin.replace("http", "ws")
+                + "/api/native/watch?"
+                + urlencode(dict(params, uid=account)),
+                origin=source,
+                additional_headers={"Cookie": "session=" + c.cookies["session"]},
+                proxy=None,
+            )
 
         target = register(repo)
         assert not post("native/list", **target)["sessions"]
@@ -107,6 +124,14 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
                 "SELECT FROM audit_logs WHERE details::text LIKE '%UNIQUE_NATIVE_TEXT%'"
             ).fetchall()
 
+        # The most recent native page and list are disposable DB snapshots.
+        with psycopg.connect(dsn) as db:
+            cached = db.execute(
+                "SELECT thread FROM native_cache WHERE directory_id=%s AND agent_id=2",
+                (target["directory_id"],),
+            ).fetchall()
+            assert {r[0] for r in cached} == {"", first["thread"]}
+
         # Another process appends directly to the Agent's store, without a timestamp change.
         dest = root / ".fixture-history" / (first["thread"] + ".json")
         transcript = json.loads(dest.read_text())
@@ -114,8 +139,49 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
             {"items": [{"type": "agentMessage", "text": "external terminal reply"}]}
         )
         dest.write_text(json.dumps(transcript))
+        with (
+            pytest.raises(InvalidStatus),
+            watch(chosen, source="https://unrelated.invalid"),
+        ):
+            raise AssertionError("cross-origin subscription accepted")
+        with watch(chosen, account=uid + 1) as wrong, pytest.raises(ConnectionClosed):
+            wrong.recv(timeout=5)
+        with watch(chosen) as stream:
+            # The first frame is from PostgreSQL, even when already stale.
+            assert (
+                json.loads(stream.recv(timeout=5))["messages"][-2]["content"]
+                == long_text
+            )
+            updated = json.loads(stream.recv(timeout=8))
+            assert updated["messages"][-1]["content"] == "external terminal reply"
+        with watch(dict(chosen, known=updated["version"])) as stream:
+            with pytest.raises(TimeoutError):
+                stream.recv(timeout=0.3)
+            # Reconnecting with the current version suppresses a duplicate
+            # frame, but the same connection still receives the next change.
+            transcript["turns"].append(
+                {"items": [{"type": "agentMessage", "text": "second update"}]}
+            )
+            dest.write_text(json.dumps(transcript))
+            assert (
+                post("native/read?prefer_cache=true", **chosen)["messages"][-1][
+                    "content"
+                ]
+                == "external terminal reply"
+            )
+            stream.send("refresh")
+            assert (
+                json.loads(stream.recv(timeout=5))["messages"][-1]["content"]
+                == "second update"
+            )
+            # Manual recovery must answer even without a new transcript version.
+            stream.send("refresh")
+            assert (
+                json.loads(stream.recv(timeout=3))["messages"][-1]["content"]
+                == "second update"
+            )
         latest = post("native/read", **chosen, revision=two["session"]["revision"])
-        assert latest["messages"][-1]["content"] == "external terminal reply"
+        assert latest["messages"][-1]["content"] == "second update"
         # An approval is scoped to the current user, binding, call and one question.
         message = dict(chosen, client_id=str(uuid4()), content="LAB_APPROVE")
         with c.stream("POST", "/api/native/send", json=message, timeout=20) as stream:
@@ -196,14 +262,33 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
         )
         assert post("native/confirm", **target, client_id=failed)["confirmed"]
         assert not c.get("/api/native/permits").json()
-        # Revoking the binding must invalidate even a known UUID.
-        post(
-            "directories/" + str(target["directory_id"]),
-            host_id=2,
-            path=str(repo),
-            agent_ids=[],
-        )
+        # When a CLI removes a session, remove its cached detail together with the index entry.
+        dest.unlink()
+        assert post("native/list", **target)["sessions"] == []
+        with psycopg.connect(dsn) as db:
+            assert db.execute(
+                "SELECT thread FROM native_cache WHERE directory_id=%s",
+                (target["directory_id"],),
+            ).fetchall() == [("",)]
+        # An open subscription must lose access too, not just new requests.
+        with watch(target) as stream:
+            assert json.loads(stream.recv(timeout=5))["sessions"] == []
+            post(
+                "directories/" + str(target["directory_id"]),
+                host_id=2,
+                path=str(repo),
+                agent_ids=[],
+            )
+            stream.send("refresh")
+            assert "解除" in json.loads(stream.recv(timeout=5))["error"]
+            with pytest.raises(ConnectionClosed):
+                stream.recv(timeout=5)
         assert c.post("/api/native/read", json=chosen).status_code == 409
+        with psycopg.connect(dsn) as db:
+            assert not db.execute(
+                "SELECT FROM native_cache WHERE directory_id=%s",
+                (target["directory_id"],),
+            ).fetchall()
 
 
 def test_claude_rechecks_cwd_and_appends_without_timestamp(tmp_path, monkeypatch):

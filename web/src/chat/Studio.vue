@@ -25,6 +25,7 @@ import { account, request } from '../account'
 import DirectoryEditor from './DirectoryEditor.vue'
 import Conversation from './Conversation.vue'
 import { active, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
+import { subscribe, type NativeIndex } from './nativeSync'
 import './studio.css'
 
 const p = defineProps<{
@@ -157,7 +158,13 @@ async function loadDirs() {
   const n = ++dirsTicket
   try {
     const result = await request('/directories?archived=' + archivedDirs.value)
-    if (n === dirsTicket) directories.value = result.directories
+    if (n === dirsTicket) {
+      directories.value = result.directories
+      const visible = new Set(directories.value.flatMap((d) =>
+        d.reason || d.archived ? [] : d.agent_ids.map((id) => d.id + '.' + id),
+      ))
+      for (const key of indexes.keys()) if (!visible.has(key)) indexes.delete(key)
+    }
   } catch (e) {
     if (n === dirsTicket) error.value = (e as Error).message
   } finally {
@@ -195,7 +202,6 @@ async function release(call: Permit) {
 }
 const listError = ref('')
 const reading = ref(false)
-let pendingList = false
 function nativeChat(d: Directory, id: number, row?: Partial<Chat>): Chat {
   return {
     id: d.id + '.' + id + '.' + (row?.thread || 'new'),
@@ -220,9 +226,81 @@ const nativeTarget = computed(() => {
   const [, id, thread] = p.chatId.split('.')
   return nativeChat(directory.value, Number(id), { thread: thread === 'new' ? undefined : thread })
 })
+const indexes = new Map<string, NativeIndex>()
+const subscriptions = new Map<number, ReturnType<typeof subscribe>>()
+const issues = new Map<number, string>()
+
+function present(items: Chat[]) {
+  items.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+  if (offset.value >= items.length) offset.value = 0
+  sessions.value = items.slice(offset.value, offset.value + limit)
+  more.value = items.length > offset.value + limit
+}
+
+function presentNative() {
+  const d = selected.value
+  if (!d || d.reason || d.archived) {
+    listError.value = ''
+    reading.value = false
+    present([])
+    return
+  }
+  const ids = d.agent_ids.filter((id) => !agent.value || agent.value === id)
+  const search = query.value.trim().toLowerCase()
+  listError.value = ids.map((id) => issues.get(id)).filter(Boolean).join(' · ')
+  reading.value = ids.some((id) => !indexes.has(d.id + '.' + id) && !issues.has(id))
+  present(
+    ids.flatMap((id) =>
+      (indexes.get(d.id + '.' + id)?.sessions || [])
+        .filter((row) => row.title.toLowerCase().includes(search))
+        .map((row) => nativeChat(d, id, row)),
+    ),
+  )
+}
+
+function closeIndexes() {
+  for (const sub of subscriptions.values()) sub.close()
+  subscriptions.clear()
+  issues.clear()
+}
+
+function watchDirectory() {
+  closeIndexes()
+  ++listTicket
+  clearTimeout(timer)
+  offset.value = 0
+  listError.value = ''
+  const d = selected.value
+  if (legacy.value) {
+    present([])
+    loadChats()
+    return
+  }
+  presentNative()
+  if (!d || d.reason || d.archived) return
+  for (const id of d.agent_ids) {
+    const key = d.id + '.' + id
+    const sub = subscribe<NativeIndex>(
+      { directory_id: d.id, agent_id: id },
+      (page) => {
+        issues.delete(id)
+        indexes.set(key, page)
+        presentNative()
+      },
+      (error) => {
+        indexes.delete(key)
+        issues.set(id, findAgent(id) + ' · ' + error)
+        presentNative()
+      },
+      indexes.get(key)?.version,
+    )
+    subscriptions.set(id, sub)
+  }
+}
+
 async function loadChats() {
-  if (reading.value) {
-    pendingList = true
+  if (!legacy.value) {
+    presentNative()
     return
   }
   const n = ++listTicket
@@ -230,66 +308,44 @@ async function loadChats() {
   if (!d) return
   reading.value = true
   try {
-    const issues: string[] = []
-    let items: Chat[] = []
-    if (legacy.value) {
-      const pages = await Promise.all(
-        [true, false].map(async (archived) => {
-          const items: Chat[] = []
-          while (true) {
-            const result = await request(
-              '/sessions?' +
-                new URLSearchParams({
-                  offset: String(items.length),
-                  directory_id: String(d.id),
-                  archived: String(archived),
-                  limit: '100',
-                  q: query.value.trim(),
-                  ...(agent.value ? { agent_id: String(agent.value) } : {}),
-                }),
-            )
-            items.push(...result.sessions)
-            if (!result.more || n !== listTicket) return items
-          }
-        }),
-      )
-      items = pages.flat()
-    } else if (!d.reason && !d.archived) {
-      const groups = await Promise.all(
-        d.agent_ids
-          .filter((id) => !agent.value || agent.value === id)
-          .map(async (id) => {
-            try {
-              const result = await request('/native/list', { directory_id: d.id, agent_id: id })
-              return result.sessions.map((row: Chat) => nativeChat(d, id, row)) as Chat[]
-            } catch (e) {
-              issues.push(findAgent(id) + ' · ' + (e as Error).message)
-              return []
-            }
-          }),
-      )
-      items = groups.flat().filter((c) => c.title.toLowerCase().includes(query.value.trim().toLowerCase()))
+    const pages = await Promise.all(
+      [true, false].map(async (archived) => {
+        const items: Chat[] = []
+        while (true) {
+          const result = await request(
+            '/sessions?' +
+              new URLSearchParams({
+                offset: String(items.length),
+                directory_id: String(d.id),
+                archived: String(archived),
+                limit: '100',
+                q: query.value.trim(),
+                ...(agent.value ? { agent_id: String(agent.value) } : {}),
+              }),
+          )
+          items.push(...result.sessions)
+          if (!result.more || n !== listTicket) return items
+        }
+      }),
+    )
+    if (n === listTicket) {
+      listError.value = ''
+      present(pages.flat())
     }
-    if (n !== listTicket) return
-    listError.value = issues.join(' · ')
-    items.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
-    if (offset.value >= items.length) offset.value = 0
-    sessions.value = items.slice(offset.value, offset.value + limit)
-    more.value = items.length > offset.value + limit
   } catch (e) {
     if (n === listTicket) listError.value = (e as Error).message
   } finally {
-    reading.value = false
-    if (pendingList) {
-      pendingList = false
-      loadChats()
-    }
+    if (n === listTicket) reading.value = false
   }
+}
+function refreshIndexes() {
+  if (legacy.value) loadChats()
+  else for (const sub of subscriptions.values()) sub.refresh()
 }
 function refresh() {
   error.value = ''
   loadDirs()
-  loadChats()
+  refreshIndexes()
   chatPanel.value?.sync()
   loadPermits()
 }
@@ -297,12 +353,15 @@ watch(archivedDirs, () => {
   directories.value = []
   loadDirs()
 })
-watch([() => selected.value?.id, agent, legacy, query], () => {
-  ++listTicket
+watch(
+  [() => selected.value?.id, () => selected.value?.agent_ids.join(','), () => selected.value?.reason,
+    () => selected.value?.archived, legacy],
+  watchDirectory,
+)
+watch([agent, query], () => {
   offset.value = 0
-  more.value = false
-  sessions.value = []
-  listError.value = ''
+  if (!legacy.value) return presentNative()
+  ++listTicket
   clearTimeout(timer)
   timer = window.setTimeout(loadChats, 100)
 })
@@ -421,7 +480,6 @@ function create() {
   directoryQuery.value = ''
   openChat(nativeChat(newDir.value, targetAgent.value))
 }
-let listPoll: number
 onMounted(() => {
   loadDirs()
   media.addEventListener('change', resize)
@@ -432,13 +490,10 @@ onMounted(() => {
       loadPermits()
     }
   }, 5000)
-  listPoll = window.setInterval(() => {
-    if (!document.hidden && !reading.value && !legacy.value) loadChats()
-  }, 2000)
 })
 onUnmounted(() => {
   clearInterval(poll)
-  clearInterval(listPoll)
+  closeIndexes()
   ++listTicket
   clearTimeout(timer)
   media.removeEventListener('change', resize)
@@ -632,7 +687,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         :target="nativeTarget"
         :listed-running="listedRunning"
         :thread-created="threadCreated"
-        @sent="loadChats"
+        @sent="refreshIndexes"
         :data="data"
         :view="chatViews"
         :filtered="outOfScope"

@@ -1,5 +1,6 @@
 import { account, request } from '../account'
 import { onMounted, onBeforeUnmount, ref } from 'vue'
+import { subscribe, type NativePage } from './nativeSync'
 import type { Chat, ChatMessage, Pending } from './types'
 
 export function binding(chat: Chat) {
@@ -76,58 +77,62 @@ export function useConversation(id: string | number, target: Chat | undefined, c
     more = ref(false),
     paging = ref(false),
     busy = ref(false)
-  let timer: number,
-    disposed = false,
-    reading = false
+  let live: ReturnType<typeof subscribe> | undefined
+  let disposed = false
+  function failed(message: string) {
+    if (disposed) return
+    error.value = message
+    if (target) {
+      messages.value = []
+      more.value = false
+      chat.value = { ...target }
+      changed(chat.value)
+    }
+  }
+  function apply(page: NativePage, previous = false) {
+    if (disposed) return
+    error.value = ''
+    const current: Chat = target ? { ...target, ...page.session } : page.session
+    if (!page.unchanged) {
+      const rows = page.messages
+      if (previous) messages.value = [...rows, ...messages.value]
+      else if (
+        target &&
+        rows.length &&
+        messages.value.length &&
+        rows[0].id <= messages.value.at(-1)!.id + 1
+      ) {
+        messages.value = [...messages.value.filter((m) => m.id < rows[0].id), ...rows]
+      } else messages.value = rows
+      more.value = !!page.more && (!target || messages.value[0]?.id > 1)
+    }
+    if (!previous) {
+      busy.value = !!page.busy
+      chat.value = current
+      changed(current)
+    }
+  }
   async function load(previous = false) {
-    if (reading || disposed) return
+    if (disposed) return
     if (target && !target.thread) {
       changed(target)
       return
     }
-    reading = true
+    if (target && !previous) {
+      if (live) live.refresh()
+      else live = subscribe<NativePage>({ ...binding(target), thread: target.thread }, apply, failed)
+      return
+    }
     const before = previous ? messages.value[0]?.id : undefined
     try {
       const page = target
-        ? await request('/native/read', {
-            ...binding(target),
-            thread: target.thread,
-            before,
-            revision: chat.value?.revision,
-          })
+        ? await request('/native/read', { ...binding(target), thread: target.thread, before })
         : await request('/sessions/' + id + (before ? '?before=' + before : ''))
-      if (disposed) return
-      error.value = ''
-      busy.value = !!page.busy
-      const current: Chat = target ? { ...target, ...page.session } : page.session
-      if (!page.unchanged) {
-        const rows: ChatMessage[] = page.messages
-        if (previous) messages.value = [...rows, ...messages.value]
-        else if (
-          target &&
-          rows.length &&
-          messages.value.length &&
-          rows[0].id <= messages.value.at(-1)!.id + 1
-        ) {
-          messages.value = [...messages.value.filter((m) => m.id < rows[0].id), ...rows]
-        } else messages.value = rows
-        more.value = !!page.more && messages.value[0]?.id > 1
-        if (!target) more.value = page.more
-      }
-      if (!previous) {
-        chat.value = current
-        changed(current)
-      }
+      if (previous && before !== messages.value[0]?.id) return
+      apply(page, previous)
     } catch (e) {
-      if (disposed) return
-      error.value = (e as Error).message
-      if (target) {
-        messages.value = []
-        chat.value = { ...target }
-        changed(chat.value)
-      }
-    } finally {
-      reading = false
+      if (previous) error.value = (e as Error).message
+      else failed((e as Error).message)
     }
   }
   async function older() {
@@ -138,16 +143,10 @@ export function useConversation(id: string | number, target: Chat | undefined, c
       paging.value = false
     }
   }
-  onMounted(() => {
-    load()
-    if (target?.thread)
-      timer = window.setInterval(() => {
-        if (!document.hidden) load()
-      }, 1800)
-  })
+  onMounted(() => load())
   onBeforeUnmount(() => {
     disposed = true
-    clearInterval(timer)
+    live?.close()
   })
   return { chat, messages, error, more, paging, busy, sync: () => load(), older }
 }
