@@ -37,7 +37,7 @@ const tabs = [
   { page: 3, title: '任务中心', icon: Layers },
   { page: 4, title: '设置', icon: Settings },
 ]
-const initial = /^#sessions(?:\/(\d+|\d+\.\d+\.(?:[a-f0-9-]{36}|new)))?$/.exec(location.hash)
+const initial = /^#sessions(?:\/(\d+|\d+\.\d+\.(?:[a-f0-9-]{36}|new(?:-[a-f0-9-]{36})?)))?$/.exec(location.hash)
 const initialTask = /^#tasks\/([a-f0-9]{32})$/.exec(location.hash)?.[1] || ''
 const route = initial?.[1] || ''
 const chatId = ref<string | number>(route.includes('.') ? route : Number(route))
@@ -76,7 +76,7 @@ const filters = ref({ kind: '', state: '', q: '', host: '', agent: '', since: ''
 const offset = ref(0),
   more = ref(false)
 const space = ref({ project: '', name: '' })
-const prefs = ref({ strategy: 'load', quota: 1, capacity: 1 })
+const prefs = ref({ strategy: 'load' })
 const hosts = computed(() => data.value?.hosts.filter((h) => !h.config.archived) ?? [])
 const agents = computed(() => data.value?.agents.filter((a) => !a.config.archived) ?? [])
 const stats = computed(() => {
@@ -355,12 +355,8 @@ onUnmounted(() => {
                   ><span class="badge" :class="{ ok: h.online }">{{ h.online ? '在线' : '离线' }}</span
                   ><small>{{ h.config.transport.toUpperCase() }}</small
                   ><span class="push"
-                    >{{ h.used }} / {{ h.config.capacity }} Run · {{ h.active }} /
-                    {{ h.call_limit }} 调用</span
+                    >当前运行 {{ h.used }} · 在途调用 {{ h.active }}</span
                   >
-                </div>
-                <div class="track">
-                  <i :style="{ width: Math.min(100, (h.used * 100) / h.config.capacity) + '%' }" />
                 </div>
                 <small v-if="h.health.os"
                   >{{ h.health.os }} · {{ h.health.arch }}　CPU {{ fmt(h.health.cpu) }}%　内存
@@ -384,7 +380,7 @@ onUnmounted(() => {
                 <summary>Agent 负载 · {{ agents.length }}</summary>
                 <button class="link resource" v-for="a in agents" @click="filter(a.id, true, '')">
                   {{ a.config.name }} · {{ data.hosts.find((h) => h.id === a.host_id)?.config.name }} ·
-                  {{ a.used }} / {{ a.config.capacity }} Run · {{ a.active }} 次在途调用
+                  当前运行 {{ a.used }} · 在途调用 {{ a.active }}
                 </button>
               </details>
             </article>
@@ -600,19 +596,6 @@ onUnmounted(() => {
                   label="默认执行策略"
                   :options="Object.entries(strategies).map(([value, label]) => ({ value, label }))"
               /></label>
-              <div class="row">
-                <label
-                  >全局 Run 上限<input
-                    required
-                    type="number"
-                    min="1"
-                    max="500"
-                    v-model.number="prefs.capacity" /></label
-                ><label
-                  >我的 Run 上限<input required type="number" min="1" max="500" v-model.number="prefs.quota"
-                /></label>
-              </div>
-              <p>Run 并发和调用名额分别计算。每台主机单独计算调用并发，RSI 分支也占用主机调用名额。</p>
               <p><button type="button" class="link" @click="go(5)">用户与权限</button></p>
               <button class="btn primary" :disabled="busy">保存调度设置</button>
               <p class="row">

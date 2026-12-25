@@ -2,7 +2,6 @@ import type { Task } from './model'
 export interface Config {
   name: string
   description: string
-  capacity: number
   tags: string[]
   enabled: boolean
   archived: boolean
@@ -10,7 +9,6 @@ export interface Config {
   users: number[]
 }
 export interface HostConfig extends Config {
-  call_capacity?: number | null
   runtime: 'codex' | 'api'
   transport: 'worker' | 'ssh' | 'http'
   address: string
@@ -40,7 +38,6 @@ export const engineNames: Record<string, string> = {
 }
 export type Host = {
   id: number
-  call_limit: number
   active: number
   held: number
   deploying: boolean
@@ -111,7 +108,7 @@ export type Activity = {
 export type Overview = {
   hosts: Host[]
   agents: Agent[]
-  settings: { quota: number; capacity: number; strategy: string }
+  settings: { strategy: string }
   stats: Record<string, number>
   states: Record<string, string>
   events: Activity[]
@@ -183,7 +180,6 @@ export const fmt = (v?: number | null) =>
   v == null ? '—' : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 7 })
 export const kind: Record<string, string> = {
   question: '等待回答',
-  capacity: '等待名额',
   call_end: '调用结束',
   abandon: '放弃',
   created: '创建',
@@ -220,7 +216,6 @@ export interface Member {
   username: string
   email: string
   role: 'user' | 'admin'
-  quota: number
   running: number
   calls: number
   active: number

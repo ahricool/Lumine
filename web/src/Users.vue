@@ -11,14 +11,14 @@ const members = ref<Member[]>([]),
   audit = ref<Audit[]>([]),
   more = ref(false)
 const user = computed(() => members.value.find((u) => u.id === selected.value))
-const edit = ref({ role: 'user', enabled: true, quota: 1 })
+const edit = ref({ role: 'user', enabled: true })
 const busy = ref(false),
   error = ref(''),
   note = ref('')
 function pick() {
   if (user.value) {
-    const { role, enabled, quota } = user.value
-    edit.value = { role, enabled, quota }
+    const { role, enabled } = user.value
+    edit.value = { role, enabled }
   }
   note.value = ''
 }
@@ -32,9 +32,7 @@ function scope(config?: Partial<Config & Member>) {
     return (
       (config.role === 'admin' ? '管理员' : '普通用户') +
       ' · ' +
-      (config.enabled ? '启用' : '停用') +
-      ' · 配额 ' +
-      config.quota
+      (config.enabled ? '启用' : '停用')
     )
   if (config.shared != null)
     return (
@@ -98,7 +96,7 @@ onMounted(() => perform())
       /></label>
       <div class="facts section">
         <span
-          >运行中 Run<b>{{ user.running }} / {{ user.quota }}</b></span
+          >运行中 Run<b>{{ user.running }}</b></span
         >
         <span
           >在途调用<b>{{ user.active }}</b></span
@@ -128,10 +126,7 @@ onMounted(() => perform())
               { value: false, label: '停用' },
             ]"
         /></label>
-        <label
-          >并发 Run 配额<input type="number" v-model.number="edit.quota" required min="0" max="500"
-        /></label>
-        <p>配额为零时保留队列。停用或变更角色后，原会话失效。管理员仅能查看自己的任务内容。</p>
+        <p>停用或变更角色后，原会话失效。管理员仅能查看自己的任务内容。</p>
         <button class="btn primary" :disabled="busy">保存账号</button>
       </form>
     </div>

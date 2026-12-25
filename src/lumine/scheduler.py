@@ -38,7 +38,7 @@ def release(db, row, state, reason):
     )
     event(db, row, state, reason)
     if row.get("worker"):
-        event(db, row, "release", "释放执行权和并发名额")
+        event(db, row, "release", "释放执行权")
 
 
 def finish_saved_direct(db, row):
@@ -324,7 +324,7 @@ class Scheduler:
                 release(db, row, "timeout", "任务执行超时")
             else:
                 event(db, row, "interrupted", "租约过期，保留检查点")
-                event(db, row, "release", "已回收过期名额")
+                event(db, row, "release", "已回收过期执行权")
                 db.execute(
                     """UPDATE task_runs SET state='queued',reason='',worker=NULL,
                     expires=NULL WHERE id=%s""",
@@ -379,9 +379,6 @@ class Scheduler:
             if not set(req["tags"] or []).issubset(cfg["tags"] + spec["tags"]):
                 reasons.append("标签不匹配")
                 continue
-            if a["used"] >= spec["capacity"] or h["used"] >= cfg["capacity"]:
-                reasons.append("主机或 Agent 并发已满")
-                continue
             native_rsi = req.get("mode") == "rsi" and cfg["transport"] == "worker"
             if native_rsi and spec["model"]:
                 # The CLI resolves its own model. A legacy override was never sent.
@@ -430,10 +427,8 @@ class Scheduler:
                 continue
             key = (
                 strategy == "workspace" and preferred != h["id"],
-                a["id"] <= settings["cursor_id"]
-                if strategy == "round"
-                else h["used"] / cfg["capacity"],
-                0 if strategy == "round" else a["used"] / spec["capacity"],
+                a["id"] <= settings["cursor_id"] if strategy == "round" else h["used"],
+                0 if strategy == "round" else a["used"],
                 a["id"],
             )
             options.append((key, h, a, runtime, task, signature))
@@ -446,7 +441,7 @@ class Scheduler:
             why = "指定资源 · " + why
         return (
             choice,
-            f"{why} · {h['config']['name']} {h['used']}/{h['config']['capacity']} · {a['config']['name']} {a['used']}/{a['config']['capacity']}",
+            f"{why} · {h['config']['name']} 运行中 {h['used']} · {a['config']['name']} 运行中 {a['used']}",
         )
 
     def claim(self):
@@ -474,26 +469,22 @@ class Scheduler:
                         (self.retention,),
                     )
             settings = db.execute("SELECT * FROM scheduler_settings").fetchone()
-            busy = db.execute(
-                "SELECT count(*)+(SELECT count(*) FROM native_permits) n FROM task_runs WHERE worker IS NOT NULL"
-            ).fetchone()["n"]
             pending = db.execute("""WITH candidates AS MATERIALIZED (
-                SELECT candidate.id,u.role,u.enabled,u.quota,u.dispatched,candidate.priority
+                SELECT candidate.id,u.role,u.enabled,u.dispatched,candidate.priority
                 FROM users u CROSS JOIN LATERAL (
                     SELECT id,priority,row_number() OVER (ORDER BY priority DESC,id) pos FROM task_runs
                     WHERE owner_id=u.id AND state='queued' AND next_check<=now()
                     ORDER BY priority DESC,id LIMIT 32
                 ) candidate ORDER BY candidate.pos,u.dispatched NULLS FIRST,candidate.priority DESC,candidate.id LIMIT 32
             )
-            SELECT r.*,c.role,c.enabled,c.quota,t.binding,
-                EXISTS(SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown') unresolved,
-                (SELECT count(*) FROM task_runs b WHERE b.owner_id=r.owner_id AND worker IS NOT NULL) + (SELECT count(*) FROM native_permits WHERE owner_id=r.owner_id) used
+            SELECT r.*,c.role,c.enabled,t.binding,
+                EXISTS(SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown') unresolved
                 FROM candidates c JOIN task_runs r ON r.id=c.id JOIN tasks t ON t.id=r.task_id
                 WHERE r.state='queued' ORDER BY c.dispatched NULLS FIRST,c.priority DESC,r.id
                 FOR UPDATE OF r SKIP LOCKED""").fetchall()
             if not pending:
                 return
-            hosts, agents = resources(db) if busy < settings["capacity"] else ({}, [])
+            hosts, agents = resources(db)
             for row in pending:
                 # Older queues may already contain an attempt with unverified delivery.
                 if (row["unresolved"] or row["inflight"]) and reconcile(db, row):
@@ -515,15 +506,11 @@ class Scheduler:
                 choice = None
                 if not row["enabled"]:
                     reason = "账号已停用"
-                elif busy >= settings["capacity"]:
-                    reason = "系统并发已满"
-                elif row["used"] >= row["quota"]:
-                    reason = "用户并发配额已满"
                 else:
                     choice, reason = self.choose(db, row, hosts, agents, settings)
                 if not choice:
                     # Defer an obstructed full page so lower compatible work cannot starve.
-                    defer = len(pending) == 32 and busy < settings["capacity"]
+                    defer = len(pending) == 32
                     if reason != row["reason"] or defer:
                         db.execute(
                             """UPDATE task_runs SET reason=%s,
@@ -613,7 +600,7 @@ class Scheduler:
                     runtime.client.ssh.store = self.store
                     runtime.client.ssh.lease = row
                 return Assignment(row, task, runtime, float(row["remaining_time"]))
-            self.more = len(pending) == 32 and busy < settings["capacity"]
+            self.more = len(pending) == 32
 
     @contextmanager
     def fenced(self, lease):

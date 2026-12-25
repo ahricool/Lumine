@@ -70,6 +70,7 @@ export type AgentPrompt = {
 }
 export type Pending = {
   client_id: string
+  nativeId?: string
   content: string
   preview: string
   tools: string[]
@@ -91,6 +92,7 @@ export const active = (state = '') =>
 export const uncertain = (state = '') => ['waiting', 'interrupted'].includes(state)
 export const retryable = (state = '') => ['failed', 'cancelled', 'timeout'].includes(state)
 export function label(state: string, states: Record<string, string>) {
+  if (state === 'draft') return '草稿'
   if (state === 'unknown') return '状态未知'
   if (state === 'queued') return '待处理'
   if (state === 'waiting') return '等待核对'

@@ -89,6 +89,7 @@ else:
     msg = {
         "engine": engine,
         "op": "send",
+        "client_id": str(uuid4()),
         "directory_id": 1,
         "agent_id": 1,
         "project": dict(validate(str(root), True), write=True),
@@ -219,21 +220,20 @@ def test_queued_prompts_share_process_and_wait_for_last_reply(
 ):
     root = tmp_path.resolve()
     cli = root / engine
-    key = str(uuid4())
-    monkeypatch.setenv("EXPECTED_KEY", key)
     monkeypatch.setenv("LLM_CLI_" + engine.upper() + "_PATH", str(cli))
     cli.write_text("""#!/usr/bin/env python3
-import json, os, sys
+import json, sys, uuid
 def read():
     return json.loads(input())
 def send(**data):
     print(json.dumps(data), flush=True)
-key = os.environ["EXPECTED_KEY"]
+key = str(uuid.uuid4())
 if sys.argv[1] == "acp":
     send(id=read()["id"], result={"protocolVersion":1})
     send(id=read()["id"], result={"sessionId":key})
     prompts = [read() for _ in range(3)]
-    assert [p["params"]["prompt"][0]["text"] for p in prompts] == ["a","b","c"]
+    a,b,c = [p["params"]["prompt"][0]["text"] for p in prompts]
+    assert [b,c] == ["b"+a, "c"+a]
     assert all(p["params"]["sessionId"] == key for p in prompts)
     for p in prompts[:2]:
         send(id=p["id"], result={"stopReason":"end_turn"})
@@ -242,10 +242,10 @@ if sys.argv[1] == "acp":
     send(id=prompts[-1]["id"], result={"stopReason":"end_turn"})
 else:
     assert "--replay-user-messages" in sys.argv
-    assert read()["message"]["content"] == "a"
+    a = read()["message"]["content"]
     send(type="system",subtype="init",session_id=key)
     b,c = read(),read()
-    assert [p["message"]["content"] for p in [b,c]] == ["b","c"]
+    assert [p["message"]["content"] for p in [b,c]] == ["b"+a,"c"+a]
     send(type="result",subtype="success",session_id=key)
     send(type="user",uuid=b["uuid"],isReplay=True)
     send(type="system",subtype="init",session_id=key)
@@ -255,24 +255,37 @@ else:
 """)
     cli.chmod(0o700)
     active = {}
-    events = []
+    ready = asyncio.Barrier(2)
 
-    async def emit(kind, text):
-        events.append((kind, text))
-        if kind == "ready":
-            for message in ("b", "c"):
-                await active[(1, 1)]["steer"](str(uuid4()), message)
+    async def conversation(content):
+        events = []
+        call = str(uuid4())
 
-    msg = {
-        "engine": engine,
-        "op": "send",
-        "directory_id": 1,
-        "agent_id": 1,
-        "project": dict(validate(str(root), True), write=True),
-        "content": "a",
-        "timeout": 5,
-    }
-    result = asyncio.run(native_cli.perform(msg, None, asyncio.Event(), emit, active))
-    assert result == {"thread": key}
-    assert events == [("ready", ""), ("text", "last")]
-    assert not active
+        async def emit(kind, text):
+            events.append((kind, text))
+            if kind == "ready":
+                await ready.wait()
+                for message in ("b", "c"):
+                    await active[call]["steer"](str(uuid4()), message + content)
+
+        msg = {
+            "engine": engine,
+            "op": "send",
+            "client_id": call,
+            "directory_id": 1,
+            "agent_id": 1,
+            "project": dict(validate(str(root), True), write=True),
+            "content": content,
+            "timeout": 5,
+        }
+        result = await native_cli.perform(msg, None, asyncio.Event(), emit, active)
+        assert events == [("ready", result["thread"]), ("text", "last")]
+        return result["thread"]
+
+    async def run():
+        async with asyncio.timeout(8):
+            first, second = await asyncio.gather(conversation("A"), conversation("B"))
+        assert first != second
+        assert not active
+
+    asyncio.run(run())

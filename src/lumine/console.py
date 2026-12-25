@@ -8,11 +8,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from . import provision
 from .auth import User, current_user
-from .calls import call_capacity
 from .inventory import readiness, resources
 from .resources import (
     Name,
@@ -20,7 +19,7 @@ from .resources import (
     ensure_engines,
     scrub,
     visible,
-    without_legacy_pool,
+    without_limits,
 )
 from .runtime import build
 from .signals import notify
@@ -56,14 +55,13 @@ def guard_admin(db, user):
 
 class AccountSettings(BaseModel):
     enabled: bool
-    quota: int = Field(ge=0, le=500)
     role: Literal["admin", "user"]
 
 
 @router.get("/users")
 def accounts(request: Request, user: Admin, before: int | None = None):
     with request.app.state.store.session() as db:
-        users = db.execute("""SELECT u.id,u.username,u.email,u.enabled,u.role,u.quota,
+        users = db.execute("""SELECT u.id,u.username,u.email,u.enabled,u.role,
             count(r.id) FILTER(WHERE r.worker IS NOT NULL) running,coalesce(sum(r.calls),0) calls,
             (SELECT count(*) FROM usage_records c JOIN task_runs t ON t.id=c.run_id
                 WHERE t.owner_id=u.id AND c.state IN ('sent','running')) active
@@ -81,7 +79,7 @@ def configure_user(key: int, request: Request, user: Admin, body: AccountSetting
     with request.app.state.store.session() as db:
         guard_admin(db, user)
         old = db.execute(
-            "SELECT enabled,quota,role FROM users WHERE id=%s FOR UPDATE", (key,)
+            "SELECT enabled,role FROM users WHERE id=%s FOR UPDATE", (key,)
         ).fetchone()
         if not old:
             raise HTTPException(404, "用户不存在")
@@ -89,8 +87,8 @@ def configure_user(key: int, request: Request, user: Admin, body: AccountSetting
             raise ValueError("不可停用或降级当前管理员")
         invalidate = old["enabled"] != body.enabled or old["role"] != body.role
         db.execute(
-            "UPDATE users SET enabled=%s,quota=%s,role=%s,session_version=session_version+%s WHERE id=%s",
-            (body.enabled, body.quota, body.role, int(invalidate), key),
+            "UPDATE users SET enabled=%s,role=%s,session_version=session_version+%s WHERE id=%s",
+            (body.enabled, body.role, int(invalidate), key),
         )
         audit(
             db, user, "users.update", key, {"before": old, "after": body.model_dump()}
@@ -107,9 +105,7 @@ def grants(cfg):
             "shared",
             "enabled",
             "archived",
-            "capacity",
             "host_id",
-            "call_capacity",
             "maintenance",
             "accepting",
         )
@@ -238,13 +234,7 @@ def configure(request, user, table, body, key):
                 "INSERT INTO hosts(config) VALUES(%s) RETURNING id", (Jsonb(cfg),)
             ).fetchone()["id"]
         provision.configure(db, key, body, old)
-        if body.reference == "ENV":
-            db.execute(
-                """UPDATE agents SET config=jsonb_set(config,'{capacity}',to_jsonb(%s::int))
-                WHERE host_id=%s AND id=(SELECT default_agent FROM scheduler_settings)""",
-                (body.capacity, key),
-            )
-        elif body.transport != "worker":
+        if body.reference != "ENV" and body.transport != "worker":
             ensure_engines(db, key, [body.runtime])
         audit(
             db,
@@ -310,19 +300,13 @@ async def probe(request: Request, user: Admin, key: int):
 
 class Settings(BaseModel):
     strategy: Strategy
-    capacity: int = Field(ge=1, le=500)
-    quota: int = Field(ge=1, le=500)
 
 
 @router.post("/settings")
 def settings(request: Request, user: Admin, body: Settings):
     with request.app.state.store.session() as db:
         guard_admin(db, user)
-        db.execute(
-            "UPDATE scheduler_settings SET strategy=%s,capacity=%s",
-            (body.strategy, body.capacity),
-        )
-        db.execute("UPDATE users SET quota=%s WHERE id=%s", (body.quota, user["uid"]))
+        db.execute("UPDATE scheduler_settings SET strategy=%s", (body.strategy,))
         audit(db, user, "settings.update", details=body.model_dump())
     return {"ok": True}
 
@@ -363,7 +347,6 @@ def overview(request: Request, user: User):
         for h in hosts.values():
             h["deployment"] = deployments.get(h["id"])
             h["link"] = links.get(h["id"])
-            h["call_limit"] = call_capacity(h["config"])
             h["active"] = h["held"] = 0
         by_agent = {a["id"]: a for a in agents}
         for a in agents:
@@ -381,10 +364,7 @@ def overview(request: Request, user: User):
                 hosts[row["host_id"]]["held"] += row["held"]
             if row["agent_id"] in by_agent:
                 by_agent[row["agent_id"]]["active"] += row["active"]
-        prefs = db.execute(
-            "SELECT strategy,capacity,quota FROM scheduler_settings,users WHERE users.id=%s",
-            (uid,),
-        ).fetchone()
+        prefs = db.execute("SELECT strategy FROM scheduler_settings").fetchone()
         spaces = db.execute(
             """SELECT w.*,p.name project FROM workspaces w JOIN projects p ON p.id=w.project_id
             WHERE p.owner_id=%s ORDER BY w.id DESC""",
@@ -461,11 +441,7 @@ def overview(request: Request, user: User):
         a["reason"] = reason
         a["stats"] = stats.get(a["id"], {})
         a["model"] = runtime.client.name
-        a["available"] = (
-            not reason
-            and a["used"] < cfg["capacity"]
-            and h["used"] < h["config"]["capacity"]
-        )
+        a["available"] = not reason
         if not cfg["enabled"] or cfg["archived"]:
             status = "已停用"
         elif a["used"]:
@@ -490,7 +466,6 @@ def overview(request: Request, user: User):
                     "role",
                     "icon",
                     "tags",
-                    "capacity",
                     "enabled",
                     "archived",
                     "description",
@@ -512,7 +487,6 @@ def overview(request: Request, user: User):
                 for k in (
                     "name",
                     "tags",
-                    "capacity",
                     "runtime",
                     "enabled",
                     "archived",
@@ -574,7 +548,8 @@ def runs(
             raise HTTPException(404, "任务不存在")
         for r in rows:
             if snap := r["snapshot"]:
-                snap["host"] = without_legacy_pool(snap["host"])
+                snap["host"] = without_limits(snap["host"])
+                snap["agent"] = without_limits(snap["agent"])
                 for obj in (snap["host"], snap["agent"]):
                     for k in ("users", "reference", "address", "prompt", "directory"):
                         obj.pop(k, None)

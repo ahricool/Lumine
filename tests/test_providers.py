@@ -113,9 +113,9 @@ def test_mounted_credentials_are_literal(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("config", "limit"), [("", 1), ("LUMINE_CODEX_CONCURRENCY=2", 2)]
+    "config", ["", "LUMINE_CODEX_CONCURRENCY=1", "LUMINE_CODEX_CONCURRENCY=bad"]
 )
-def test_codex_concurrency_from_env(tmp_path, monkeypatch, config, limit):
+def test_codex_ignores_legacy_concurrency(tmp_path, monkeypatch, config):
     from unittest.mock import AsyncMock, MagicMock
 
     import asyncssh
@@ -147,23 +147,14 @@ def test_codex_concurrency_from_env(tmp_path, monkeypatch, config, limit):
         async with asyncio.timeout(3):
             jobs = [asyncio.create_task(agent.chat("sys", str(i))) for i in range(4)]
             await asyncio.sleep(0)
-            assert connect.call_count == process.wait.await_count == limit
-            jobs[-1].cancel()  # Waiting for a slot
-            jobs[0].cancel()  # Holding a slot
+            assert connect.call_count == process.wait.await_count == 4
+            jobs[-1].cancel()
+            jobs[0].cancel()
             release.set()
             results = await asyncio.gather(*jobs, return_exceptions=True)
-            assert connect.call_count == process.wait.await_count == 3
+            assert connect.call_count == process.wait.await_count == 4
             assert isinstance(results[0], asyncio.CancelledError)
             assert isinstance(results[-1], asyncio.CancelledError)
             assert all(isinstance(exc, ModelError) for exc in results[1:-1])
 
     asyncio.run(check())
-
-
-@pytest.mark.parametrize("value", ["0", "-1", "1.5", "bad"])
-def test_invalid_codex_concurrency_only_affects_codex(monkeypatch, value):
-    monkeypatch.setenv("LUMINE_CODEX_CONCURRENCY", value)
-    monkeypatch.setenv("LUMINE_API_KEY", "test")
-    assert Agent().config_error is None
-    monkeypatch.setenv("LUMINE_PROVIDER", "codex")
-    assert "LUMINE_CODEX_CONCURRENCY" in Agent().config_error

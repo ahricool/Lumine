@@ -61,7 +61,7 @@ class NativeTurn(project_codex.Transport):
     async def ready(self):
         if self.request.get("native") and self.emit and "steer" not in self.request:
             self.request["steer"] = self.steer
-            await self.emit("ready", "")
+            await self.emit("ready", self.request["native_id"])
 
     async def steer(self, message_id, content):
         # Only the original receive loop reads stdout, including RPC responses.
@@ -252,7 +252,7 @@ class NativeTurn(project_codex.Transport):
             1,
             "initialize",
             {
-                "clientInfo": {"name": "lumine", "title": "Lumine", "version": "2.7.1"},
+                "clientInfo": {"name": "lumine", "title": "Lumine", "version": "2.8.0"},
                 "capabilities": {"experimentalApi": True},
             },
         )
@@ -453,7 +453,6 @@ class NativeTurn(project_codex.Transport):
         with ExitStack() as stack:
             if self.project:
                 stack.enter_context(self.project)
-                await self.project.lock()
             elif self.request.get("native_rsi"):
                 self.scratch = os.path.realpath(
                     stack.enter_context(

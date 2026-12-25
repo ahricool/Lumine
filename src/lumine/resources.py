@@ -21,17 +21,25 @@ class Resource(BaseModel):
     tags: Tags = []
     enabled: bool = True
     archived: bool = False
-    capacity: int = Field(1, ge=1, le=100)
     shared: bool = False
     users: list[int] = Field([], max_length=1000)
 
+    @model_validator(mode="before")
+    @classmethod
+    def accept_legacy_config(cls, data):
+        # Older consoles may still submit the retired fields.
+        return without_limits(data) if isinstance(data, dict) else data
 
-def without_legacy_pool(config):
-    return {k: v for k, v in config.items() if k not in ("pool", "pool_capacity")}
+
+def without_limits(config):
+    return {
+        k: v
+        for k, v in config.items()
+        if k not in ("pool", "pool_capacity", "capacity", "call_capacity")
+    }
 
 
 class Host(Resource):
-    call_capacity: int | None = Field(None, ge=1, le=500)
     transport: Literal["ssh", "worker", "http"] = "ssh"
     runtime: Literal["api", "codex"]
     address: str = Field("", max_length=255, pattern=r"^[a-zA-Z0-9:._-]*$")
@@ -39,12 +47,6 @@ class Host(Resource):
     reference: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,31}$")
     maintenance: bool = False
     accepting: bool = True
-
-    @model_validator(mode="before")
-    @classmethod
-    def accept_legacy_config(cls, data):
-        # Older consoles may still submit the retired fields.
-        return without_legacy_pool(data) if isinstance(data, dict) else data
 
 
 class AgentSpec(Resource):
@@ -81,7 +83,7 @@ def ensure_engines(db, host, engines):
     }
     for engine, label in ENGINES.items():
         if engine in engines and engine not in present:
-            spec = AgentSpec(host_id=host, name=label, shared=True, capacity=100)
+            spec = AgentSpec(host_id=host, name=label, shared=True)
             db.execute(
                 "INSERT INTO agents(host_id,config) VALUES(%s,%s)",
                 (host, Jsonb(dict(spec.model_dump(), engine=engine))),
@@ -142,29 +144,12 @@ def digest(values):
 def defaults(agent):
     ssh = getattr(agent, "ssh", None)
     runtime = "codex" if agent.provider == "codex" else "api"
-    limit = 2
-    if ssh:
-        try:
-            limit = min(
-                100,
-                max(
-                    1,
-                    int(
-                        os.getenv("LUMINE_DEFAULT_RUN_CAPACITY")
-                        or os.getenv("LUMINE_CODEX_CONCURRENCY")
-                        or 1
-                    ),
-                ),
-            )
-        except ValueError:
-            limit = 1
     host = Host(
         name="默认主机",
         transport="ssh" if runtime == "codex" else "http",
         runtime=runtime,
         reference="ENV",
         shared=True,
-        capacity=limit,
         address=ssh.host if ssh and re.fullmatch(r"[a-zA-Z0-9:._-]+", ssh.host) else "",
         port=int(ssh.port)
         if ssh
@@ -176,7 +161,6 @@ def defaults(agent):
     spec = AgentSpec(
         name="Lumine",
         host_id=1,
-        capacity=limit,
         shared=True,
         seconds=86400,
         calls=10000,

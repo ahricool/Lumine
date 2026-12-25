@@ -238,7 +238,7 @@ defineExpose({ sync })
       </div>
       <div class="advice" v-if="!target">旧版记录仅供查阅。新对话由主机上的 Agent 保存。</div>
 
-      <div class="advice" v-else-if="busy && !view.pending">该目录正在执行调用。</div>
+      <div class="advice" v-else-if="busy && !view.pending">该会话正在执行或等待核对。</div>
       <div v-if="target && workerMinor !== undefined && workerMinor < 5" class="advice">
         当前 Worker 仍使用旧版工具限制。请管理员更新至 2.5.0 或更高版本，以使用主机上的 Agent 配置。
       </div>

@@ -27,7 +27,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.7.1"
+VERSION = "2.8.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -222,10 +222,11 @@ async def serve(ws, path, dirs):
         try:
             async with asyncio.timeout(msg["timeout"] + 5):
                 if msg["op"] == "steer":
-                    active = executing.get((msg["directory_id"], msg["agent_id"]))
+                    active = executing.get(msg["client_id"])
                     if (
                         not active
-                        or active["client_id"] != msg["client_id"]
+                        or active["directory_id"] != msg["directory_id"]
+                        or active["agent_id"] != msg["agent_id"]
                         or active["engine"] != msg["engine"]
                         or any(
                             active["project"][k] != msg["project"][k]

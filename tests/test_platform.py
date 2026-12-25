@@ -229,12 +229,13 @@ def test_two_hosts_three_agents_ten_tasks_and_disconnect(
                 while sum(active) < 3:
                     await asyncio.sleep(0.05)
             overview = await c.get("/api/overview")
-            assert overview.json()["stats"]["queued"] > 0
+            assert all("capacity" not in h["config"] for h in overview.json()["hosts"])
             assert "test-password" not in overview.text
             results = await asyncio.gather(
                 *(until(c, key, ["completed"], 60) for key in keys)
             )
-            assert peak == [2, 1] and all("hidden-value" not in str(t) for t in results)
+            assert peak[0] > 2 and peak[1] > 1
+            assert all("hidden-value" not in str(t) for t in results)
             with Store(dsn).connect() as db:
                 assert {
                     a for (a,) in db.execute("SELECT DISTINCT agent_id FROM task_runs")

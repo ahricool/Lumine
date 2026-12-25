@@ -247,7 +247,7 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
     with psycopg.connect(dsn) as db:
         password = secrets.token_hex(16)
         uid = db.execute(
-            "UPDATE users SET password_hash=%s, quota=0 WHERE role='user' RETURNING id",
+            "UPDATE users SET password_hash=%s WHERE role='user' RETURNING id",
             (hash_password(password),),
         ).fetchone()[0]
     with httpx.Client(
@@ -260,11 +260,18 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
         post(c, f"users/{uid}/access", resource="hosts", key=2, allowed=True)
         path = chat(guest, directory)
         assert c.get("/api/" + path).status_code in (403, 404)
+        with psycopg.connect(dsn) as db:
+            db.execute(
+                """UPDATE hosts SET config=config||'{"maintenance":true}' WHERE id=2"""
+            )
         key = talk(guest, path, "LAB_READ")
         assert get(guest, f"tasks/{key}")["state"] == "queued"
         post(c, f"users/{uid}/access", resource="hosts", key=2, allowed=False)
         assert guest.post("/api/sessions", json=params).status_code in (403, 404)
-        post(c, f"users/{uid}", role="user", enabled=True, quota=2)
+        with psycopg.connect(dsn) as db:
+            db.execute(
+                """UPDATE hosts SET config=config||'{"maintenance":false}' WHERE id=2"""
+            )
         result = wait(
             lambda: get(guest, f"tasks/{key}"),
             lambda t: (
@@ -612,7 +619,12 @@ def test_rsi_native_directory_and_approval(project, dsn):
     )
     prompt = state["prompts"][0]
     assert "echo hello" in prompt["detail"]
-    assert post(c, "native/read", **target, thread=thread)["busy"]
+    assert not post(c, "native/read", **target, thread=thread)["busy"]
+    during = c.post(
+        "/api/native/send",
+        json=dict(target, thread=thread, client_id=str(uuid4()), content="during RSI"),
+    )
+    assert json.loads(during.text.strip().splitlines()[-1]) == {"thread": thread}
     answer = {
         "request_id": prompt["request_id"],
         "token": prompt["token"],
@@ -661,3 +673,83 @@ def test_rsi_without_project_uses_native_cli_in_scratch(project, dsn):
     assert result["calls"] == 8 and result["actual_model"] == "lab-model"
     assert "scratch" in str(result["history"][0]["best"])
     assert not (repo / "rsi.txt").exists()
+
+
+def test_native_parallel_sessions_same_agent(project):
+    c, directory, *_ = project
+    target = {"directory_id": directory, "agent_id": 2}
+
+    def send(text, **params):
+        response = c.post(
+            "/api/native/send",
+            json=dict(target, content=text, client_id=str(uuid4()), **params),
+        )
+        return json.loads(response.text.strip().splitlines()[-1])
+
+    def steer(call, content):
+        assert post(
+            c,
+            "native/steer",
+            **target,
+            client_id=call,
+            message_id=str(uuid4()),
+            content=content,
+        )["accepted"]
+
+    a = send("session A")["thread"]
+    b = send("session B")["thread"]
+    first, second = str(uuid4()), str(uuid4())
+    with c.stream(
+        "POST",
+        "/api/native/send",
+        json=dict(target, thread=a, client_id=first, content="LAB_STEER"),
+    ) as stream:
+        lines = (json.loads(s) for s in stream.iter_lines() if s.strip())
+        assert next(lines).get("ready")
+        assert post(c, "native/read", **target, thread=a)["busy"]
+        assert not post(c, "native/read", **target, thread=b)["busy"]
+        assert "会话" in send("duplicate", thread=a)["error"]
+        # The legacy Codex profile uses the same CLI account and native history.
+        alias = dict(target, agent_id=3, thread=a)
+        duplicate = c.post(
+            "/api/native/send",
+            json=dict(alias, client_id=str(uuid4()), content="alias"),
+        )
+        assert "会话" in json.loads(duplicate.text.strip().splitlines()[-1]).get(
+            "error", ""
+        )
+        assert post(c, "native/read", **alias)["busy"]
+        with c.stream(
+            "POST",
+            "/api/native/send",
+            json=dict(target, thread=b, client_id=second, content="LAB_STEER"),
+        ) as other:
+            more = (json.loads(s) for s in other.iter_lines() if s.strip())
+            assert next(more).get("ready")
+            rows = post(c, "native/list", **target)["sessions"]
+            assert {r["thread"] for r in rows if r["state"] == "running"} == {a, b}
+            assert "thread" in send("third parallel session")
+            steer(first, "a1")
+            steer(second, "b1")
+            steer(second, "b2")
+            assert list(more)[-1] == {"thread": b}
+        with c.stream(
+            "POST",
+            "/api/native/send",
+            json=dict(target, client_id=str(uuid4()), content="LAB_STEER"),
+        ) as fresh:
+            fresh_lines = (json.loads(s) for s in fresh.iter_lines() if s.strip())
+            created = next(fresh_lines)["native_id"]
+            assert created not in (a, b)
+            calls = {row["thread"]: row["id"] for row in get(c, "native/permits")}
+            assert calls[a] == first
+            assert "会话" in send("duplicate new", thread=created)["error"]
+            post(c, "native/stop", **target, client_id=calls[created])
+            assert "已停止" in list(fresh_lines)[-1]["error"]
+        steer(first, "a2")
+        assert list(lines)[-1] == {"thread": a}
+    for thread, expected in ((a, "a1 + a2"), (b, "b1 + b2")):
+        page = post(c, "native/read", **target, thread=thread)
+        assert not page["busy"]
+        assert page["messages"][-1]["content"].endswith(expected)
+    assert not get(c, "native/permits")

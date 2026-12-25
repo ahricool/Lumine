@@ -24,7 +24,7 @@ import { nativeSessions, when } from '../platform'
 import { account, request } from '../account'
 import DirectoryEditor from './DirectoryEditor.vue'
 import Conversation from './Conversation.vue'
-import { active, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
+import { active, clientId, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
 import { subscribe, transcriptKey, type NativeIndex } from './nativeSync'
 import './studio.css'
 
@@ -114,8 +114,28 @@ const currentChat = ref<Chat>()
 const listedRunning = computed(() =>
   sessions.value.some((chat) => chat.thread && chat.id === p.chatId && chat.state === 'running'),
 )
-const visibleSessions = computed(() =>
-  sessions.value.map((chat) => {
+function localTitle(view?: View) {
+  return view?.pending?.content || view?.draft.trim() || view?.recovery?.[0]
+}
+// Keep local drafts reachable after a stopped or failed first turn.
+const visibleSessions = computed(() => {
+  const d = selected.value
+  const starting: Chat[] = []
+  const pendingThreads = new Set<string>()
+  if (d && !legacy.value && !d.reason && !d.archived) {
+    for (const [key, view] of p.views) {
+      if (typeof key !== 'string') continue
+      const [dir, id, suffix] = key.split('.')
+      if (Number(dir) !== d.id || !suffix.startsWith('new') || !d.agent_ids.includes(Number(id))) continue
+      if (agent.value && Number(id) !== agent.value) continue
+      const title = localTitle(view)?.slice(0, 80)
+      if (!title || !title.toLowerCase().includes(query.value.trim().toLowerCase())) continue
+      starting.push({ ...nativeChat(d, Number(id)), id: key, title, state: view.pending ? 'running' : 'draft' })
+      if (view.pending?.nativeId) pendingThreads.add(dir + '.' + id + '.' + view.pending.nativeId)
+    }
+  }
+  const existing = sessions.value.filter((chat) => !pendingThreads.has(String(chat.id)))
+  return [...starting, ...existing].map((chat) => {
     if (p.views.get(chat.id)?.pending) return { ...chat, state: 'running' }
     const current = currentChat.value
     if (
@@ -126,8 +146,8 @@ const visibleSessions = computed(() =>
     )
       return { ...chat, state: current.state }
     return chat
-  }),
-)
+  })
+})
 const outOfScope = computed(() => {
   const chat = currentChat.value
   if (!chat || chat.id !== p.chatId || loading.value) return false
@@ -179,6 +199,7 @@ interface Permit {
   id: string
   agent_id: number
   directory_id: number
+  thread?: string
   review: boolean
 }
 const permits = ref<Permit[]>([])
@@ -189,11 +210,14 @@ async function loadPermits() {
     permits.value = []
   }
 }
+function callLabel(call: Permit) {
+  return call.thread ? '会话 ' + call.thread.slice(-8) : '请求 ' + call.id.slice(-8)
+}
 async function release(call: Permit) {
   const action = call.review
-    ? '确认已在主机核对进程已终止、文件及费用无误？释放名额不会自动重试。'
-    : '停止此目录正在运行的调用？'
-  if (!(await confirmation.value?.ask(call.review ? '释放名额' : '停止调用', action))) return
+    ? `已核实${callLabel(call)} 的进程已终止、文件及费用无误？确认后不会自动重试。`
+    : `停止${callLabel(call)} 的这次调用？`
+  if (!(await confirmation.value?.ask(call.review ? '确认已终止' : '停止调用', action))) return
   await work(async () => {
     await request(call.review ? '/native/confirm' : '/native/stop', {
       client_id: call.id,
@@ -228,7 +252,8 @@ function nativeChat(d: Directory, id: number, row?: Partial<Chat>): Chat {
 const nativeTarget = computed(() => {
   if (typeof p.chatId !== 'string' || !directory.value) return
   const [, id, thread] = p.chatId.split('.')
-  return nativeChat(directory.value, Number(id), { thread: thread === 'new' ? undefined : thread })
+  if (thread.startsWith('new')) return { ...nativeChat(directory.value, Number(id)), id: p.chatId }
+  return nativeChat(directory.value, Number(id), { thread })
 })
 const indexes = new Map<string, NativeIndex>()
 const transcripts = inject(transcriptKey)!
@@ -492,7 +517,9 @@ function create() {
   legacy.value = false
   host.value = agent.value = ''
   directoryQuery.value = ''
-  openChat(nativeChat(newDir.value, targetAgent.value))
+  const chat = nativeChat(newDir.value, targetAgent.value)
+  if (localTitle(p.views.get(chat.id))) chat.id += '-' + clientId()
+  openChat(chat)
 }
 onMounted(() => {
   loadDirs()
@@ -565,6 +592,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
     >
       {{ findAgent(call.agent_id) }} ·
       {{ directories.find((d) => d.id === call.directory_id)?.path || '目录 #' + call.directory_id }} ·
+      {{ callLabel(call) }} ·
       {{ call.review ? '上次调用结果待核对' : '执行中' }}
       <button class="link" @click="release(call)">{{ call.review ? '确认已终止' : '停止该调用' }}</button>
     </div>
@@ -662,12 +690,12 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
                   :class="{ positive: active(c.state), negative: uncertain(c.state) || retryable(c.state) }"
                   >{{ label(c.state, data.states) }}</span
                 >
-                · {{ when(c.updated_at).slice(0, -3) }}</small
+                <template v-if="c.updated_at"> · {{ when(c.updated_at).slice(0, -3) }}</template></small
               >
             </button>
           </article>
           <p v-if="listError" class="side-info negative">{{ listError }}</p>
-          <p v-if="!sessions.length && !listError" class="side-info">
+          <p v-if="!visibleSessions.length && !listError" class="side-info">
             {{
               !selected
                 ? '请从左侧选择匹配的工作目录。'

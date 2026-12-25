@@ -8,7 +8,7 @@ import httpx
 import psycopg
 from psycopg.types.json import Jsonb
 
-from .resources import AgentSpec, available_engines, scrub, without_legacy_pool
+from .resources import AgentSpec, available_engines, scrub, without_limits
 from .runtime import build
 
 
@@ -22,14 +22,13 @@ def resources(db):
         FROM hosts h order by id""")
     }
     for host in hosts.values():
-        host["config"] = without_legacy_pool(host["config"])
+        host["config"] = without_limits(host["config"])
     agents = list(
         db.execute("""SELECT *, (select count(*) from task_runs where worker is not null and agent_id=a.id) + (SELECT count(*) FROM native_permits WHERE agent_id=a.id) used
         FROM agents a order by id""")
     )
     for agent in agents:
-        if agent["config"].get("engine"):
-            agent["config"]["capacity"] = hosts[agent["host_id"]]["config"]["capacity"]
+        agent["config"] = without_limits(agent["config"])
     return hosts, agents
 
 

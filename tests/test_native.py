@@ -233,7 +233,7 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
             )
             assert post("native/steer", **extra)["accepted"]
             assert c.get("/api/native/permits").json() == [
-                dict(target, id=message["client_id"], review=False)
+                dict(chosen, id=message["client_id"], review=False)
             ]
             assert c.post("/api/native/steer", json=extra).status_code == 409
             extra.update(message_id=str(uuid4()), content="two")
@@ -244,15 +244,25 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
         history = post("native/read", **chosen)["messages"]
         assert [m["content"] for m in history[-4:-1]] == ["LAB_STEER", "one", "two"]
         assert history[-1]["content"].endswith("one + two")
-        # Verify the runtime retains the directory lock after a lost write.
+        # Verify the runtime retains only the session permit after a lost write.
         failed = str(uuid4())
         assert "error" in post(
             "native/send", **chosen, client_id=failed, content="LAB_LOST"
         )
         held = c.get("/api/native/permits").json()
-        assert held == [dict(target, id=failed, review=True)]
-        assert "error" in post(
-            "native/send", **target, client_id=str(uuid4()), content="no replay"
+        assert held == [dict(chosen, id=failed, review=True)]
+        independent = post(
+            "native/send", **target, client_id=str(uuid4()), content="independent"
+        )
+        assert independent["thread"] != chosen["thread"]
+        assert not post("native/read", **target, **independent)["busy"]
+        (dest.parent / (independent["thread"] + ".json")).unlink()
+        assert c.get("/api/native/permits").json() == held
+        assert (
+            "待核对"
+            in post(
+                "native/send", **chosen, client_id=str(uuid4()), content="no replay"
+            )["error"]
         )
         assert (
             c.post(
@@ -620,7 +630,7 @@ def test_agy_finished_while_worker_is_still_reaping(tmp_path, monkeypatch):
 
     monkeypatch.setattr(native_cli, "agy_index", index)
     monkeypatch.setattr(native_cli, "agy_load", load)
-    executing = {(1, 2): {"native_id": key}}
+    executing = {str(uuid4()): dict(request, thread=None, native_id=key)}
     first = asyncio.run(native_cli.history(request, tmp_path, executing))
     assert first["unchanged"] and first["session"]["state"] == "running"
     request["revision"] = first["session"]["revision"]

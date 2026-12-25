@@ -86,23 +86,18 @@ def test_host_identity_is_not_evaluator(dsn):
     assert runner.compatible(task)
 
 
-def test_waiting_user_gets_next_free_slot(dsn):
-    async def check():
-        agent = Gate()
-        runner = Runner(Store(dsn), agent)
-        with psycopg.connect(dsn) as db:
-            db.execute(
-                "insert into users(email,username,role) values('b@x','B','user')"
-            )
-        for _ in range(4):
-            runner.launch(runner.create(PARAMS, uid=1), 1)
-        await settle(agent, 2)
-        before = len(agent.order)
-        assert before in (1, 2)
-        second = runner.create(PARAMS, uid=2)
-        runner.launch(second, 1)
-        agent.release.set()
-        await asyncio.gather(*list(runner.jobs.values()))
-        assert agent.order[before] == second["id"]
-
-    asyncio.run(check())
+def test_fair_dispatch_without_global_or_account_limits(dsn):
+    runner = Runner(Store(dsn), Fake())
+    with psycopg.connect(dsn) as db:
+        db.execute("insert into users(email,username,role) values('b@x','B','user')")
+    queue = runner.queue
+    tasks = [runner.create(PARAMS, uid=1)["id"] for _ in range(20)]
+    for key in tasks:
+        queue.enqueue(key, 1, 1)
+    assert queue.claim().row["task_id"] == tasks[0]
+    second = runner.create(PARAMS, uid=2)["id"]
+    queue.enqueue(second, 2, 1)
+    assert queue.claim().row["task_id"] == second
+    # Keep all leases active, including more than the former system maximum of 16.
+    assert [queue.claim().row["task_id"] for _ in tasks[1:]] == tasks[1:]
+    assert not queue.claim()

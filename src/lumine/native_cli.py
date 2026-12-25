@@ -389,7 +389,7 @@ async def codex(request, key, work):
     )
     try:
         await turn.request_rpc(
-            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.7.1"}}
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.8.0"}}
         )
         await turn.send(method="initialized")
         cursor = None
@@ -514,13 +514,16 @@ async def history(request, work, executing=None):
         rows = await codex(request, key, work)
     else:
         raise ProjectError("未知 CLI")
-    if executing and request["op"] != "send":
-        active = executing.get((request["directory_id"], request["agent_id"]))
-        if active:
-            thread = active.get("thread") or active.get("native_id")
-            for row in rows:
-                if row["thread"] == thread:
-                    row["state"] = "running"
+    if executing:
+        running = {
+            active.get("thread") or active.get("native_id")
+            for active in executing.values()
+            if active["directory_id"] == request["directory_id"]
+            and active["engine"] == engine
+        }
+        for row in rows:
+            if row["thread"] in running:
+                row["state"] = "running"
     if not key:
         return {"sessions": sorted(rows, key=lambda r: r["updated_at"], reverse=True)}
     found = [r for r in rows if r["thread"] == key]
@@ -583,9 +586,8 @@ async def perform(msg, path, stop, emit, executing):
                 return result
     if stop.is_set():
         raise project_codex.Stopped
-    # The directory permit serializes sends. Keep the live request only while
-    # executing, so a new session becomes identifiable as soon as the CLI sets native_id.
-    target = (msg["directory_id"], msg["agent_id"])
+    # The CLI assigns a new thread after launch. The request ID is stable throughout.
+    target = msg["client_id"]
     executing[target] = request
     try:
         await native_turn.execute(request, emit, stop)
