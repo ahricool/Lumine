@@ -83,6 +83,7 @@ def app_server():
                     else {
                         "id": THREAD,
                         "updatedAt": int(time.time()),
+                        "status": {"type": "idle"},
                         "cwd": req["params"]["cwd"],
                         "turns": [],
                     }

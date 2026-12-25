@@ -109,6 +109,23 @@ const matched = computed(() =>
 const selected = computed(() => matched.value.find((d) => d.id === p.directoryId))
 const name = (d: Directory) => d.alias || d.path.split('/').at(-1) || d.path
 const currentChat = ref<Chat>()
+const listedRunning = computed(() =>
+  sessions.value.some((chat) => chat.thread && chat.id === p.chatId && chat.state === 'running'),
+)
+const visibleSessions = computed(() =>
+  sessions.value.map((chat) => {
+    if (p.views.get(chat.id)?.pending) return { ...chat, state: 'running' }
+    const current = currentChat.value
+    if (
+      chat.thread &&
+      current?.id === chat.id &&
+      p.chatId === chat.id &&
+      (chat.state === 'unknown' || current.state === 'running')
+    )
+      return { ...chat, state: current.state }
+    return chat
+  }),
+)
 const outOfScope = computed(() => {
   const chat = currentChat.value
   if (!chat || chat.id !== p.chatId || loading.value) return false
@@ -190,7 +207,7 @@ function nativeChat(d: Directory, id: number, row?: Partial<Chat>): Chat {
     path: d.path,
     title: row?.title || '新会话',
     updated_at: row?.updated_at || '',
-    state: row?.state || 'pending',
+    state: row?.state || (row?.thread ? 'unknown' : 'pending'),
     reason: d.reason,
     pinned: false,
     archived: false,
@@ -572,7 +589,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
           <Search :size="15" /><input type="search" maxlength="200" placeholder="搜索会话" v-model="query" />
         </div>
         <div class="side-list">
-          <article v-for="c in sessions" :key="c.id" :class="{ chosen: p.chatId === c.id }">
+          <article v-for="c in visibleSessions" :key="c.id" :class="{ chosen: p.chatId === c.id }">
             <button class="session-open" :data-session-id="c.id" @click="openChat(c)">
               <b>{{ c.title }}</b>
               <small>{{ c.agent_name }}{{ legacy ? ' · 旧记录' : '' }}</small>
@@ -618,6 +635,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         ref="chatPanel"
         :id="p.chatId"
         :target="nativeTarget"
+        :listed-running="listedRunning"
         @sent="sent"
         :data="data"
         :view="chatViews"

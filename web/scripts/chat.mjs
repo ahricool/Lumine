@@ -94,6 +94,10 @@ async function send(page, content) {
   await composer(page).fill(content)
   const response = page.waitForResponse((r) => r.url().endsWith('/api/native/send'))
   await composer(page).press('Enter')
+  if (content.includes('LAB_DELAY')) {
+    await expectText(page.locator('.current .badge'), '运行中')
+    await expectText(page.locator('.live'), '读取项目文件中')
+  }
   const packets = (await (await response).text())
     .trim()
     .split('\n')
@@ -167,8 +171,22 @@ try {
   await composer(p).fill('LAB_SLOW')
   await composer(p).press('Enter')
   await expectText(p.locator('.live'), '读取项目文件中')
+  await expectText(p.locator('.current .badge'), '运行中')
+  await expectText(sessionButton(p, first), '运行中')
+  await expectText(sessionButton(p, other), '已完成')
+  const observer = await enter(390, '#sessions/' + first)
+  await expectText(observer.locator('.current .badge'), '运行中')
+  assert.ok(await composer(observer).isDisabled())
+  await capture(observer, 390, '-running')
+  await btn(observer, '展开会话').click()
+  await expectText(sessionButton(observer, first), '运行中')
+  await expectText(sessionButton(observer, other), '已完成')
   await btn(p, '停止生成').click()
   await expectText(p.locator('.input-area'), '已停止')
+  // The test CLI discarded the cancelled turn. The prior completed turn remains.
+  await expectText(sessionButton(observer, first), '已完成')
+  await expectText(observer.locator('.current .badge'), '已完成')
+  await observer.close()
   assert.equal((await get(p, 'sessions')).sessions.length, 0)
   assert.equal((await get(p, 'tasks')).tasks.length, 0)
   await create(p, westId, b[0])
@@ -178,7 +196,19 @@ try {
   const mobile = await enter(390, '#sessions/' + first)
   await expectText(answer(mobile), 'EAST · app')
   await capture(mobile, 390)
+  // Simulate a new turn reported by detail RPC before the list index catches up.
+  const readUrl = '**/api/native/read'
+  await mobile.route(readUrl, async (route) => {
+    const response = await route.fetch()
+    const page = await response.json()
+    page.session.state = 'running'
+    await route.fulfill({ response, json: page })
+  })
+  await expectText(mobile.locator('.current .badge'), '运行中')
   await btn(mobile, '展开会话').click()
+  await expectText(sessionButton(mobile, first), '运行中')
+  await mobile.unroute(readUrl)
+  await expectText(sessionButton(mobile, first), '已完成')
   await sessionButton(mobile, other).click()
   await expectText(answer(mobile), 'EAST · app')
   await send(mobile, 'LAB_HTML')

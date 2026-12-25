@@ -33,7 +33,7 @@ async function copy() {
       <b>{{ m.role === 'user' ? '我' : m.role === 'rsi' ? 'RSI 探索' : author }}</b>
       <time v-if="m.created_at">{{ when(m.created_at) }}</time>
       <span
-        v-if="m.role !== 'user'"
+        v-if="m.role !== 'user' && m.state"
         class="badge"
         :class="{ ok: m.state === 'completed', warn: uncertain(m.state) || retryable(m.state) }"
         >{{ label(m.state, states) }}</span

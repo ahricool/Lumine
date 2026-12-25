@@ -195,7 +195,22 @@ def test_claude_rechecks_cwd_and_appends_without_timestamp(tmp_path, monkeypatch
     os.utime(path, (1, 1))
     first = read()
     assert first["session"]["updated_at"] == "1970-01-01T00:00:01+00:00"
-    assert read(revision=first["session"]["revision"])["unchanged"]
+    unchanged = read(revision=first["session"]["revision"])
+    assert unchanged["unchanged"] and "messages" not in unchanged["session"]
+    # Claude's process can change status without appending to the transcript.
+    processes = tmp_path / "sessions"
+    processes.mkdir()
+    info = processes / "current.json"
+    info.write_text(
+        json.dumps(
+            {"sessionId": key, "cwd": root, "pid": os.getpid(), "status": "busy"}
+        )
+    )
+    assert read(revision=first["session"]["revision"])["session"]["state"] == "running"
+    info.unlink()
+    assert (
+        read(revision=first["session"]["revision"])["session"]["state"] == "completed"
+    )
     append(
         "assistant",
         [{"type": "text", "text": "two"}, {"type": "thinking", "thinking": "private"}],
@@ -307,3 +322,139 @@ def test_claude_orders_by_visible_activity_not_file_writes(tmp_path, monkeypatch
     assert first["thread"] == old
     assert first["updated_at"] == "2026-12-24T07:33:15+00:00"
     assert first["revision"] != rows[1]["revision"]
+
+
+def test_codex_external_turn_state(tmp_path, monkeypatch):
+    """A separate app-server sees an active terminal as notLoaded/interrupted."""
+    import asyncio
+    import fcntl
+    import json
+    import sqlite3
+    from pathlib import Path
+    from uuid import uuid4
+
+    import pytest
+
+    from lumine.native_cli import history
+    from lumine.project_tools import ProjectError
+
+    home = tmp_path / ".codex"
+    store = tmp_path / ".fixture-history"
+    store.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.delenv("CODEX_SQLITE_HOME", raising=False)
+    root = str(tmp_path.resolve())
+    key, other = str(uuid4()), str(uuid4())
+    locks = home / "thread-writer-locks"
+    locks.mkdir(parents=True)
+    sessions = home / "sessions"
+    sessions.mkdir()
+    for thread in (key, other):
+        path = sessions / f"rollout-{thread}.jsonl"
+        path.touch()
+        row = {
+            "id": thread,
+            "cwd": root,
+            "updatedAt": 1,
+            "path": str(path),
+            "status": {"type": "notLoaded"},
+            "turns": [{"status": "interrupted", "items": []}],
+        }
+        (store / f"{thread}.json").write_text(json.dumps(row))
+    index = home / "thread_history_1.sqlite"
+    with sqlite3.connect(index) as db:
+        db.execute("CREATE TABLE thread_turns(thread_id,rollout_ordinal,status)")
+        db.executemany(
+            "INSERT INTO thread_turns VALUES(?,?,?)",
+            [(key, 10, "inProgress"), (key, 1, "completed"), (other, 1, "completed")],
+        )
+
+    def fetch(op="read", **kw):
+        request = dict(
+            engine="codex",
+            op=op,
+            path=str(Path(__file__).with_name("chat_cli.py")),
+            project={"path": root, "write": False, "identity": "fixture"},
+            **kw,
+        )
+        if op != "list":
+            request["thread"] = key
+        return asyncio.run(history(request, root))
+
+    def states():
+        return {r["thread"]: r["state"] for r in fetch("list")["sessions"]}
+
+    with (locks / f"{key}.lock").open("w") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        assert states() == {key: "running", other: "completed"}
+        current = fetch()["session"]
+        assert current["state"] == "running"
+        assert fetch(revision=current["revision"])["session"]["state"] == "running"
+        with pytest.raises(ProjectError, match="正在执行"):
+            fetch("send")
+    assert states()[key] == "interrupted"
+    for status in ("failed", "completed"):
+        with sqlite3.connect(index) as db:
+            db.execute(
+                "UPDATE thread_turns SET status=? WHERE rollout_ordinal=10", (status,)
+            )
+        assert states()[key] == status
+        assert fetch(revision=current["revision"])["session"]["state"] == status
+    assert fetch("send") == {}
+
+    # The CLI can report a new turn before the index and rollout revision advance.
+    path = store / f"{key}.json"
+    saved = path.read_text()
+    active = json.loads(saved)
+    active["turns"] = [{"status": "inProgress", "items": []}]
+    path.write_text(json.dumps(active))
+    running = fetch()["session"]
+    assert running["state"] == "running"
+    refreshed = fetch(revision=running["revision"])
+    assert refreshed["unchanged"] and refreshed["session"]["state"] == "running"
+    with pytest.raises(ProjectError, match="正在执行"):
+        fetch("send")
+    path.write_text(saved)
+
+    # The SQLite directory may be separate from the CLI home. If it becomes
+    # inaccessible, an unloaded thread is not evidence the turn completed.
+    index.rename(tmp_path / index.name)
+    assert states()[key] == "unknown"
+    assert fetch(revision=current["revision"])["session"]["state"] == "unknown"
+    monkeypatch.setenv("CODEX_SQLITE_HOME", str(tmp_path))
+    assert states()[key] == "completed"
+
+
+def test_agy_finished_while_worker_is_still_reaping(tmp_path, monkeypatch):
+    import asyncio
+    from uuid import uuid4
+
+    from lumine import native_cli
+
+    key = str(uuid4())
+    request = {
+        "engine": "agy",
+        "op": "read",
+        "thread": key,
+        "path": "agy",
+        "directory_id": 1,
+        "agent_id": 2,
+        "project": {"path": str(tmp_path)},
+    }
+
+    def index(root):
+        return [native_cli.session(key, "chat", "", revision="final-idle")]
+
+    async def load(*args):
+        return [native_cli.message("assistant", "final reply")]
+
+    monkeypatch.setattr(native_cli, "agy_index", index)
+    monkeypatch.setattr(native_cli, "agy_load", load)
+    executing = {(1, 2): {"native_id": key}}
+    first = asyncio.run(native_cli.history(request, tmp_path, executing))
+    assert first["unchanged"] and first["session"]["state"] == "running"
+    request["revision"] = first["session"]["revision"]
+    final = asyncio.run(native_cli.history(request, tmp_path, {}))
+    assert final["session"]["state"] == "completed"
+    assert final["messages"][-1]["content"] == "final reply"
