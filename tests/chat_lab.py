@@ -232,7 +232,7 @@ uv run uvicorn src.main:app
             else:
                 raise AssertionError("offline Worker was not detected")
             assert client.post(route, json=target(west)).json()["sessions"]
-            print("EAST offline, no stored history or fallback, WEST still available")
+            print("EAST offline, no unauthorized cache access or fallback, WEST still available")
 
         yield {"url": url, "auth": auth, "hosts": fixtures}, check_offline
 

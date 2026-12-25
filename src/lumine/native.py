@@ -1,15 +1,16 @@
-"""Stateless native history proxy. Persist permits only, never chat data."""
+"""Worker-backed native sessions and authorized cache subscriptions."""
 
 import asyncio
 import json
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
-from .auth import User
+from . import native_cache
+from .auth import User, current_user
 from .calls import call_capacity
 from .chat_stream import StreamFilter
 from .console import audit
@@ -210,6 +211,7 @@ def prepare(store, uid, body, op):
 def finish(store, uid, body, link, outcome):
     if isinstance(body, Send):
         with store.session() as db:
+            native_cache.invalidate(db, body, outcome.get("thread") or body.thread)
             db.execute(
                 (
                     "UPDATE native_permits SET uncertain=true"
@@ -295,14 +297,150 @@ async def exchange(store, uid, body, op, preview=None):
     return outcome
 
 
+def begin_refresh(store, uid, body, force):
+    with store.session() as db:
+        _, link = target(db, uid, body)
+        claimed = native_cache.claim(db, body, force)
+        if claimed:
+            return link, *claimed
+
+
+def complete_refresh(store, uid, body, link, token, data):
+    with store.session() as db:
+        _, current = target(db, uid, body)
+        if current != link:
+            raise ValueError("Worker 连接已变化，请刷新核对")
+        native_cache.publish(db, body, token, data)
+
+
+async def refresh(store, uid, body, *, force=False):
+    reading = isinstance(body, Read)
+    if reading and body.before:
+        return await exchange(store, uid, body, "read")
+    claimed = await asyncio.to_thread(begin_refresh, store, uid, body, force)
+    if not claimed:
+        return
+    link, token, revision = claimed
+    if reading:
+        # Never let a client-supplied revision certify unrelated cached text.
+        if force and body.revision != revision:
+            revision = ""
+        body = body.model_copy(update={"revision": revision or ""})
+    try:
+        result = await exchange(store, uid, body, "read" if reading else "list")
+        await asyncio.to_thread(complete_refresh, store, uid, body, link, token, result)
+        return result
+    except (Exception, asyncio.CancelledError) as exc:
+        missing = str(exc) == "原生会话不存在或不属于当前目录"
+        await asyncio.to_thread(release_refresh, store, body, token, missing)
+        raise
+
+
+def release_refresh(store, body, token, missing):
+    with store.session() as db:
+        native_cache.release(db, body, token, missing)
+
+
+def cached_page(store, uid, body, known=None):
+    with store.session() as db:
+        target(db, uid, body)
+        return native_cache.snapshot(db, body, known)
+
+
+def authorized_page(socket, uid, body, known):
+    user = current_user(socket)
+    if not user or user["uid"] != uid:
+        raise PermissionError
+    return cached_page(socket.app.state.store, uid, body, known)
+
+
+@router.websocket("/watch")
+async def watch(
+    socket: WebSocket,
+    uid: int,
+    directory_id: int,
+    agent_id: int,
+    thread: UUID | None = None,
+    known: UUID | None = None,
+):
+    origin = socket.headers.get("origin", "")
+    if origin not in (
+        "https://" + socket.headers["host"],
+        "http://" + socket.headers["host"],
+    ):
+        await socket.close(code=4403)
+        return
+    await socket.accept()
+    store = socket.app.state.store
+    force = False
+    try:
+        body = Target(directory_id=directory_id, agent_id=agent_id)
+        if thread:
+            body = Read(**body.model_dump(), thread=thread)
+        while True:
+            row = await asyncio.to_thread(authorized_page, socket, uid, body, known)
+            if row and row["payload"] is not None:
+                known = row["version"]
+                await socket.send_json({**row["payload"], "version": str(known)})
+            if force or not row or row["due"]:
+                updated = await refresh(store, uid, body, force=force)
+                if force:
+                    # The browser may be recovering from a failed history page.
+                    # Acknowledge a manual refresh even for unchanged text.
+                    known = None
+                    force = False
+                if updated is not None:
+                    # Another replica may have superseded this response. Only
+                    # publish the committed version and recheck the login first.
+                    continue
+            try:
+                event = await asyncio.wait_for(
+                    socket.receive(), 2 if row and row["version"] else 0.25
+                )
+            except TimeoutError:
+                continue
+            if event["type"] == "websocket.disconnect":
+                return
+            if event.get("text") != "refresh":
+                await socket.close(code=4400)
+                return
+            force = True
+    except WebSocketDisconnect:
+        return
+    except PermissionError:
+        await socket.close(code=4403)
+    except ValueError as exc:
+        await socket.send_json({"error": scrub(str(exc))})
+        await socket.close(code=4409)
+
+
+async def http_page(store, uid, body, prefer_cache):
+    if not prefer_cache or getattr(body, "before", None):
+        return await refresh(store, uid, body, force=True)
+    # HTTP fallback uses the same claim as WebSocket subscribers. Wait only
+    # on a cold miss, then read the winning snapshot, not a late RPC result.
+    deadline = asyncio.get_running_loop().time() + 40
+    while True:
+        row = await asyncio.to_thread(cached_page, store, uid, body)
+        if row and row["payload"] is not None and not row["due"]:
+            return row["payload"]
+        if asyncio.get_running_loop().time() >= deadline:
+            raise ValueError("会话同步超时，请重试")
+        if (not row or row["due"]) and await refresh(store, uid, body) is not None:
+            continue
+        await asyncio.sleep(0.25)
+
+
 @router.post("/list")
-async def listing(request: Request, user: User, body: Target):
-    return await exchange(request.app.state.store, user["uid"], body, "list")
+async def listing(
+    request: Request, user: User, body: Target, prefer_cache: bool = False
+):
+    return await http_page(request.app.state.store, user["uid"], body, prefer_cache)
 
 
 @router.post("/read")
-async def read(request: Request, user: User, body: Read):
-    return await exchange(request.app.state.store, user["uid"], body, "read")
+async def read(request: Request, user: User, body: Read, prefer_cache: bool = False):
+    return await http_page(request.app.state.store, user["uid"], body, prefer_cache)
 
 
 @router.post("/send")

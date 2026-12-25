@@ -78,3 +78,121 @@ def test_stream_does_not_publish_split_secrets(monkeypatch):
         assert sensitive not in preview and "[已隐藏]" in preview
     stream = StreamFilter()
     assert stream.text("早上好 li") + stream.text("st!") == "早上好 list!"
+
+
+def test_cache_claims_and_migration(empty_dsn, migration):
+    from psycopg.rows import dict_row
+
+    from lumine import native_cache
+    from lumine.native import Target
+
+    command.upgrade(migration, "0008_native")
+    with psycopg.connect(empty_dsn) as db:
+        db.execute("INSERT INTO hosts(config) VALUES ('{}')")
+        db.execute("INSERT INTO agents(host_id,config) VALUES(1,'{}')")
+        db.execute(
+            "INSERT INTO work_directories(host_id,path,identity) VALUES (1,'/root/project','1:2')"
+        )
+        db.execute(
+            "INSERT INTO directory_agents(directory_id,host_id,agent_id) VALUES(1,1,1)"
+        )
+    command.upgrade(migration, "head")
+    body = Target(directory_id=1, agent_id=1)
+    data = {"sessions": [{"thread": "a"}]}
+    with psycopg.connect(empty_dsn, row_factory=dict_row) as db:
+        first, _ = native_cache.claim(db, body, False)
+        assert not native_cache.claim(db, body, False)
+        second, _ = native_cache.claim(db, body, True)
+        native_cache.publish(db, body, second, data)
+        native_cache.publish(db, body, first, {"sessions": []})
+        snapshot = native_cache.snapshot(db, body, None)
+        assert snapshot["payload"] == data
+        assert not native_cache.claim(db, body, False)
+        token, _ = native_cache.claim(db, body, True)
+        native_cache.publish(db, body, token, data)
+        assert native_cache.snapshot(db, body, snapshot["version"])["payload"] is None
+    command.downgrade(migration, "0008_native")
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute("SELECT to_regclass('native_cache')").fetchone() == (None,)
+        assert db.execute("SELECT count(*) FROM directory_agents").fetchone() == (1,)
+
+
+@pytest.fixture
+def cache_store(dsn):
+    from lumine.store import Store
+
+    store = Store(dsn)
+    with store.session() as db:
+        db.execute("INSERT INTO hosts(config) VALUES ('{}')")
+        db.execute("INSERT INTO agents(host_id,config) VALUES(1,'{}')")
+        db.execute(
+            "INSERT INTO work_directories(host_id,path,identity) VALUES (1,'/root/project','1:2')"
+        )
+        db.execute(
+            "INSERT INTO directory_agents(directory_id,host_id,agent_id) VALUES(1,1,1)"
+        )
+    return store
+
+
+def test_cache_prune_obeys_order_even_if_index_is_unchanged(cache_store):
+    from uuid import uuid4
+
+    from lumine import native_cache
+    from lumine.native import Read, Target
+
+    index = Target(directory_id=1, agent_id=1)
+    page = Read(**index.model_dump(), thread=uuid4())
+    with cache_store.session() as db:
+        # The list started first, but an open by direct URL completed first.
+        listing, _ = native_cache.claim(db, index, True)
+        detail, _ = native_cache.claim(db, page, True)
+        native_cache.publish(db, page, detail, {"messages": []})
+        native_cache.publish(db, index, listing, {"sessions": []})
+        assert native_cache.snapshot(db, page, None)
+        # The next successful list confirms removal, even if the list is identical.
+        listing, _ = native_cache.claim(db, index, True)
+        native_cache.publish(db, index, listing, {"sessions": []})
+        assert not native_cache.snapshot(db, page, None)
+
+
+def test_cache_http_misses_share_worker_read(cache_store, monkeypatch):
+    import asyncio
+
+    from lumine import native
+
+    body = native.Target(directory_id=1, agent_id=1)
+    monkeypatch.setattr(native, "target", lambda *args: ({}, "test-link"))
+    calls = []
+
+    async def exchange(*args):
+        calls.append(1)
+        await asyncio.sleep(0.15)
+        return {"sessions": []}
+
+    monkeypatch.setattr(native, "exchange", exchange)
+
+    async def run():
+        return await asyncio.gather(
+            *(native.http_page(cache_store, 1, body, True) for _ in range(3))
+        )
+
+    assert asyncio.run(run()) == [{"sessions": []}] * 3
+    assert len(calls) == 1
+
+
+def test_cancelled_cache_read_allows_immediate_retry(cache_store, monkeypatch):
+    import asyncio
+
+    from lumine import native, native_cache
+
+    body = native.Target(directory_id=1, agent_id=1)
+    monkeypatch.setattr(native, "target", lambda *args: ({}, "test-link"))
+
+    async def interrupted(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(native, "exchange", interrupted)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(native.refresh(cache_store, 1, body))
+    with cache_store.session() as db:
+        assert native_cache.claim(db, body, False)

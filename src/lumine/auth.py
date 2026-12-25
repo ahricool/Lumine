@@ -11,6 +11,7 @@ from uuid import uuid4
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import HTTPConnection
 
 from .avatar import MAX_AVATAR_BYTES, InvalidAvatar, normalize_avatar
 from .users import hash_password, matches
@@ -86,7 +87,7 @@ class Sessions:
         )
 
 
-def current_user(request: Request):
+def current_user(request: HTTPConnection):
     try:
         claims = jwt.decode(
             request.cookies.get("session", ""),

@@ -151,6 +151,10 @@ async function capture(page, width, name = '') {
 }
 try {
   const p = await enter(1366)
+  let nativeReads = 0
+  p.on('request', (r) => {
+    if (/\/api\/native\/(list|read)$/.test(new URL(r.url()).pathname)) nativeReads++
+  })
   const eastId = await add(p, east, 'app', '应用服务')
   const westId = await add(p, west, 'app', '应用服务', true)
   const docs = await add(p, east, 'docs', '部署手册')
@@ -175,6 +179,22 @@ try {
   const first = await send(p, '阅读 README ' + marker + ' LAB_DELAY')
   await expectText(answer(p), 'EAST · app')
   await capture(p, 1366)
+  await sessionButton(p, first).waitFor()
+  // Check both selections before the network can supply any new responses.
+  const visible = await p.evaluate(async ([from, to, key]) => {
+    async function select(id) {
+      document.querySelector('[data-directory-id="' + id + '"] .directory-open').click()
+      await Promise.resolve()
+      await Promise.resolve()
+      return !!document.querySelector('[data-session-id="' + key + '"]')
+    }
+    return [await select(to), await select(from)]
+  }, [eastId, docs, first])
+  assert.deepEqual(visible, [false, true])
+  await sessionButton(p, first).click()
+  await expectText(answer(p), 'EAST · app')
+  assert.equal(nativeReads, 0)
+  console.log('checked immediate directory restoration and WebSocket sync')
   assert.equal(await send(p, 'LAB_APPROVE'), first)
   await expectText(answer(p), 'accept README.md')
   await composer(p).fill('LAB_STEER')
@@ -293,22 +313,37 @@ try {
   assert.equal(result.state, 'completed')
   assert.equal(result.calls, 8)
   console.log('checked workbench RSI and approval')
+  // A reverse proxy may close the connection before any snapshot arrives.
+  await p.setViewportSize({ width: 1366, height: 860 })
+  await p.routeWebSocket(/\/api\/native\/watch\?/, (ws) => ws.close({ code: 1011 }))
+  await p.goto(url + '/#sessions/' + first)
+  const fallback = p.waitForResponse((r) => r.url().endsWith('/api/native/read?prefer_cache=true'))
+  await p.reload()
+  assert.ok((await fallback).ok())
+  await expectText(answer(p), 'EAST · app')
+  await sessionButton(p, first).waitFor()
+  console.log('checked HTTP fallback after WebSocket failure')
   await p.close()
   const mobile = await enter(390, '#sessions/' + first)
   await expectText(answer(mobile), 'EAST · app')
   await capture(mobile, 390)
-  // Simulate a new turn reported by detail RPC before the list index catches up.
-  const readUrl = '**/api/native/read'
-  await mobile.route(readUrl, async (route) => {
-    const response = await route.fetch()
-    const page = await response.json()
-    page.session.state = 'running'
-    await route.fulfill({ response, json: page })
+  // Simulate an earlier status change on the detail subscription.
+  let reportState
+  await mobile.routeWebSocket(/\/api\/native\/watch\?.*thread=/, (ws) => {
+    const server = ws.connectToServer()
+    server.onMessage((raw) => {
+      const page = JSON.parse(raw.toString())
+      reportState = (state) => ws.send(JSON.stringify({ ...page, session: { ...page.session, state } }))
+      ws.send(raw)
+    })
   })
+  await mobile.reload()
+  await expectText(answer(mobile), 'EAST · app')
+  reportState('running')
   await expectText(mobile.locator('.current .badge'), '运行中')
   await btn(mobile, '展开会话').click()
   await expectText(sessionButton(mobile, first), '运行中')
-  await mobile.unroute(readUrl)
+  reportState('completed')
   await expectText(sessionButton(mobile, first), '已完成')
   await sessionButton(mobile, other).click()
   await expectText(answer(mobile), 'EAST · app')
