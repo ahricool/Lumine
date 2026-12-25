@@ -1,12 +1,37 @@
 """Native sends must use the host CLI's project, settings, tools and raw prompt."""
 
 import asyncio
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 
-from lumine import native_cli
-from lumine.project_tools import validate
+from lumine import native_cli, project_codex
+from lumine.project_tools import ProjectError, validate
+
+
+@pytest.mark.parametrize("occupied", [True, False])
+def test_codex_resume_error_label(occupied):
+    thread = str(uuid4())
+    message = (
+        f"thread {thread} already has an active writer"
+        if occupied
+        else "invalid parameter: /private/project"
+    )
+    transport = project_codex.Transport({}, None)
+    transport.send = AsyncMock()
+    transport.receive = AsyncMock(
+        return_value={"id": 2, "error": {"code": -32600, "message": message}}
+    )
+    with pytest.raises(ProjectError) as exc:
+        asyncio.run(transport.request_rpc(2, "thread/resume", {"threadId": thread}))
+    if occupied:
+        assert str(exc.value) == (
+            "该会话正被其他 Codex 客户端占用。请在原客户端关闭该会话后重试。"
+        )
+    else:
+        assert str(exc.value) == "Codex 未能恢复该会话，请刷新会话列表后重试。"
+    transport.send.assert_awaited_once()
 
 
 @pytest.mark.parametrize("engine", ["codex", "agy", "claude"])
