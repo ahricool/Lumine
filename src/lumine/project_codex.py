@@ -130,6 +130,21 @@ class Transport:
                 continue
             if packet.get("id") == key:
                 if "error" in packet:
+                    if method == "thread/resume":
+                        # -32600 also covers unrelated invalid requests. Keep CLI details local.
+                        error = packet["error"]
+                        if (
+                            isinstance(error, dict)
+                            and error.get("code") == -32600
+                            and error.get("message")
+                            == f"thread {params['threadId']} already has an active writer"
+                        ):
+                            raise ProjectError(
+                                "该会话正被其他 Codex 客户端占用。请在原客户端关闭该会话后重试。"
+                            )
+                        raise ProjectError(
+                            "Codex 未能恢复该会话，请刷新会话列表后重试。"
+                        )
                     raise ProjectError(
                         "Codex 拒绝项目请求，请检查 CLI 版本、模型和登录状态"
                     )
