@@ -41,13 +41,18 @@ class Control(Target):
     client_id: UUID
 
 
+class Steer(Control):
+    message_id: UUID
+    content: str = Field(min_length=1, max_length=16000)
+
+
 class Answer(Control):
     token: str = Field(pattern="^[0-9a-f]{32}$")
     choice: Literal["allow", "deny", "answer"]
     text: str = Field("", max_length=16000)
 
 
-def can_answer(db, uid, body, link):
+def can_control(db, uid, body, link):
     return bool(
         db.execute(
             """SELECT 1 FROM native_permits WHERE id=%s AND owner_id=%s
@@ -68,6 +73,8 @@ def target(db, uid, body):
         raise ValueError("Worker 已断线")
     if int(link["version"].split(".")[1]) < 4:
         raise ValueError("原生会话需要管理员手动更新 Worker 至 2.4 或更高版本")
+    if isinstance(body, Steer) and int(link["version"].split(".")[1]) < 7:
+        raise ValueError("连续发送需要管理员手动更新 Worker 至 2.7.0 或更高版本")
     return d, link["session"]
 
 
@@ -87,8 +94,8 @@ def dispatchable(store, link, msg):
                 != (msg["project"]["path"], msg["project"]["identity"])
             ):
                 return False
-            if msg["op"] == "answer":
-                return can_answer(
+            if msg["op"] in ("answer", "steer"):
+                return can_control(
                     db,
                     uid,
                     Control(**body.model_dump(), client_id=msg["client_id"]),
@@ -175,15 +182,16 @@ def prepare(store, uid, body, op):
         if op == "send":
             db.execute("SELECT pg_advisory_xact_lock(70701)")
         d, link = target(db, uid, body)
-        if op == "answer" and not can_answer(db, uid, body, link):
+        if op in ("answer", "steer") and not can_control(db, uid, body, link):
             raise PermissionError
-        if op == "send":
+        if op in ("send", "steer"):
             if not body.content.strip():
                 raise ValueError("请输入消息")
-            permit(db, uid, d, body, link)
             body.content = scrub(body.content)
+        if op == "send":
+            permit(db, uid, d, body, link)
         packet = dict(
-            type="native_answer" if op == "answer" else "native",
+            type=f"native_{op}" if op in ("answer", "steer") else "native",
             uid=uid,
             op=op,
             id=uuid4().hex,
@@ -260,6 +268,9 @@ async def exchange(store, uid, body, op, preview=None):
                     if not await asyncio.to_thread(alive, store, link):
                         break
                     continue
+                if item.get("kind") == "ready" and op == "send":
+                    await preview.put({"ready": True})
+                    continue
                 if "prompt" in item and op == "send":
                     await preview.put({"prompt": scrub(item["prompt"])})
                     continue
@@ -325,6 +336,14 @@ async def send(request: Request, user: User, body: Send):
     return StreamingResponse(
         stream(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"}
     )
+
+
+@router.post("/steer")
+async def steer(request: Request, user: User, body: Steer):
+    result = await exchange(request.app.state.store, user["uid"], body, "steer")
+    if not result.get("accepted"):
+        raise ValueError("追加消息未确认，请核对原生会话")
+    return {"accepted": True}
 
 
 @router.post("/answer")

@@ -68,9 +68,21 @@ export type AgentPrompt = {
   options: string[]
   token: string
 }
+export type Pending = {
+  client_id: string
+  content: string
+  preview: string
+  tools: string[]
+  prompt?: AgentPrompt
+  ready?: boolean
+  followups: { id: string; content: string; sent?: boolean }[]
+  delivery?: Promise<void>
+  failure?: string
+}
 export type View = {
   draft: string
-  pending?: { client_id: string; content: string; preview: string; tools: string[]; prompt?: AgentPrompt }
+  pending?: Pending
+  recovery?: string[]
   issue?: string
   scroll?: { id: number; offset: number }
 }

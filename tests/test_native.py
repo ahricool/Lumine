@@ -149,6 +149,35 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
             "decline readme"
         )
         assert c.post("/api/native/answer", json=control).status_code == 403
+        message = dict(chosen, client_id=str(uuid4()), content="LAB_STEER")
+        with c.stream("POST", "/api/native/send", json=message, timeout=20) as stream:
+            lines = (json.loads(line) for line in stream.iter_lines() if line.strip())
+            assert next(lines).get("ready")
+            extra = dict(
+                target,
+                client_id=message["client_id"],
+                message_id=str(uuid4()),
+                content="one",
+            )
+            for wrong in (dict(extra, client_id=str(uuid4())), dict(extra, **other)):
+                assert c.post("/api/native/steer", json=wrong).status_code == 403
+            assert (
+                c.post("/api/native/steer", json=dict(extra, content=" ")).status_code
+                == 409
+            )
+            assert post("native/steer", **extra)["accepted"]
+            assert c.get("/api/native/permits").json() == [
+                dict(target, id=message["client_id"], review=False)
+            ]
+            assert c.post("/api/native/steer", json=extra).status_code == 409
+            extra.update(message_id=str(uuid4()), content="two")
+            assert post("native/steer", **extra)["accepted"]
+            assert list(lines)[-1] == first
+        assert not c.get("/api/native/permits").json()
+        assert c.post("/api/native/steer", json=extra).status_code == 403
+        history = post("native/read", **chosen)["messages"]
+        assert [m["content"] for m in history[-4:-1]] == ["LAB_STEER", "one", "two"]
+        assert history[-1]["content"].endswith("one + two")
         # Verify the runtime retains the directory lock after a lost write.
         failed = str(uuid4())
         assert "error" in post(

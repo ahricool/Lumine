@@ -27,7 +27,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.6.0"
+VERSION = "2.7.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -221,7 +221,22 @@ async def serve(ws, path, dirs):
 
         try:
             async with asyncio.timeout(msg["timeout"] + 5):
-                if msg["op"] == "send":
+                if msg["op"] == "steer":
+                    active = executing.get((msg["directory_id"], msg["agent_id"]))
+                    if (
+                        not active
+                        or active["client_id"] != msg["client_id"]
+                        or active["engine"] != msg["engine"]
+                        or any(
+                            active["project"][k] != msg["project"][k]
+                            for k in ("path", "identity")
+                        )
+                        or "steer" not in active
+                    ):
+                        raise project_tools.ProjectError("本轮已结束或会话已变化")
+                    await active["steer"](msg["message_id"], msg["content"])
+                    data = {"accepted": True}
+                elif msg["op"] == "send":
                     msg["ask"] = ask
                     data = await native_cli.perform(msg, path, stop, emit, executing)
                 else:
@@ -238,7 +253,7 @@ async def serve(ws, path, dirs):
         except Exception:  # noqa: BLE001 -- no host exception text may cross the link
             data = (
                 {"unknown": True, "error": "请核对主机上的执行结果"}
-                if msg["op"] == "send"
+                if msg["op"] in ("send", "steer")
                 else {"error": "无法读取原生历史，请检查 CLI 版本和 Worker 账号权限"}
             )
         await reply(data)
@@ -289,8 +304,9 @@ async def serve(ws, path, dirs):
                 if key in jobs:
                     jobs[key][1].set()
                 continue
-            if msg["type"] == "native":
-                key = msg.get("client_id", key)
+            if msg["type"] in ("native", "native_steer"):
+                if msg["op"] == "send":
+                    key = msg["client_id"]
                 if key not in jobs:
                     stop = asyncio.Event()
                     track(

@@ -68,7 +68,7 @@ elif engine == 'agy':
     assert read()['result']['outcome']['optionId'] == 'yes'
     result(r,stopReason='end_turn')
 else:
-    assert args == ['-p','--verbose','--input-format','stream-json','--output-format','stream-json','--include-partial-messages','--permission-prompt-tool','stdio'] + (['--resume',key] if resume else [])
+    assert args == ['-p','--verbose','--input-format','stream-json','--output-format','stream-json','--include-partial-messages','--permission-prompt-tool','stdio','--replay-user-messages'] + (['--resume',key] if resume else [])
     assert read()['message']['content'] == '/skill fix'
     send(type='system',subtype='init',session_id=key,tools=['Bash'],mcp_servers=[{'name':'local'}])
     send(type='assistant',message={'content':[{'type':'tool_use','name':'Bash'}]})
@@ -211,3 +211,68 @@ def test_agy_review_after_tool_uses_only_final_message():
     turn.receive = receive
     asyncio.run(turn.agy_rpc(3, "session/prompt"))
     assert turn.final == '{"score":88,"feedback":"ok"}'
+
+
+@pytest.mark.parametrize("engine", ["agy", "claude"])
+def test_queued_prompts_share_process_and_wait_for_last_reply(
+    engine, tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    cli = root / engine
+    key = str(uuid4())
+    monkeypatch.setenv("EXPECTED_KEY", key)
+    monkeypatch.setenv("LLM_CLI_" + engine.upper() + "_PATH", str(cli))
+    cli.write_text("""#!/usr/bin/env python3
+import json, os, sys
+def read():
+    return json.loads(input())
+def send(**data):
+    print(json.dumps(data), flush=True)
+key = os.environ["EXPECTED_KEY"]
+if sys.argv[1] == "acp":
+    send(id=read()["id"], result={"protocolVersion":1})
+    send(id=read()["id"], result={"sessionId":key})
+    prompts = [read() for _ in range(3)]
+    assert [p["params"]["prompt"][0]["text"] for p in prompts] == ["a","b","c"]
+    assert all(p["params"]["sessionId"] == key for p in prompts)
+    for p in prompts[:2]:
+        send(id=p["id"], result={"stopReason":"end_turn"})
+    send(method="session/update", params=dict(sessionId=key,update=dict(
+        sessionUpdate="agent_message_chunk", content=dict(type="text", text="last"))))
+    send(id=prompts[-1]["id"], result={"stopReason":"end_turn"})
+else:
+    assert "--replay-user-messages" in sys.argv
+    assert read()["message"]["content"] == "a"
+    send(type="system",subtype="init",session_id=key)
+    b,c = read(),read()
+    assert [p["message"]["content"] for p in [b,c]] == ["b","c"]
+    send(type="result",subtype="success",session_id=key)
+    send(type="user",uuid=b["uuid"],isReplay=True)
+    send(type="system",subtype="init",session_id=key)
+    send(type="user",uuid=c["uuid"],isReplay=True)
+    send(type="stream_event",event={"delta":{"text":"last"}})
+    send(type="result",subtype="success",session_id=key)
+""")
+    cli.chmod(0o700)
+    active = {}
+    events = []
+
+    async def emit(kind, text):
+        events.append((kind, text))
+        if kind == "ready":
+            for message in ("b", "c"):
+                await active[(1, 1)]["steer"](str(uuid4()), message)
+
+    msg = {
+        "engine": engine,
+        "op": "send",
+        "directory_id": 1,
+        "agent_id": 1,
+        "project": dict(validate(str(root), True), write=True),
+        "content": "a",
+        "timeout": 5,
+    }
+    result = asyncio.run(native_cli.perform(msg, None, asyncio.Event(), emit, active))
+    assert result == {"thread": key}
+    assert events == [("ready", ""), ("text", "last")]
+    assert not active
