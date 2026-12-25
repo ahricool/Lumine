@@ -61,7 +61,7 @@ def finish_saved_direct(db, row):
 def authorize(db, user, task):
     if not user or not user["enabled"]:
         raise PermissionError
-    if task.get("session_id"):
+    if task.get("directory_id"):
         projects.verify(db, user["id"], task)
     # Legacy create/run implicitly selects the default Agent. Enforce both grants.
     if not task.get("strategy") and not task.get("agent_id"):
@@ -192,6 +192,8 @@ class Scheduler:
             user = db.execute(
                 "SELECT id,role,enabled FROM users WHERE id=%s", (uid,)
             ).fetchone()
+            if task.get("mode") == "rsi" and task.get("directory_id"):
+                task["project_write"] = True
             authorize(db, user, task)
             attempt = db.execute(
                 "SELECT coalesce(max(attempt),0)+1 n FROM task_runs WHERE task_id=%s",
@@ -212,10 +214,10 @@ class Scheduler:
                     "mode",
                 )
             }
-            if task.get("session_id"):
+            if task.get("directory_id"):
                 req.update(
                     {
-                        k: task[k]
+                        k: task.get(k)
                         for k in (
                             "session_id",
                             "directory_id",
@@ -332,7 +334,7 @@ class Scheduler:
 
     def choose(self, db, row, hosts, agents, settings):
         req = row["requirements"]
-        if req.get("session_id"):
+        if req.get("directory_id"):
             try:
                 projects.verify(db, row["owner_id"], req, admission=True)
             except PermissionError:
@@ -380,13 +382,34 @@ class Scheduler:
             if a["used"] >= spec["capacity"] or h["used"] >= cfg["capacity"]:
                 reasons.append("主机或 Agent 并发已满")
                 continue
+            native_rsi = req.get("mode") == "rsi" and cfg["transport"] == "worker"
+            if native_rsi and spec["model"]:
+                # The CLI resolves its own model. A legacy override was never sent.
+                # Use the effective config for matching, signatures and snapshots.
+                spec = dict(spec, model="")
+                a = dict(a, config=spec)
             runtime = build(self.runner.agent, cfg, spec)
             if req["model_filter"] and req["model_filter"] != runtime.client.name:
                 reasons.append("模型不匹配")
                 continue
-            reason = readiness(h, spec, runtime, project=bool(req.get("session_id")))
+            reason = readiness(
+                h,
+                spec,
+                runtime,
+                project=bool(req.get("directory_id")),
+                mode=req.get("mode"),
+            )
             if reason:
                 reasons.append(reason)
+                continue
+            if (
+                native_rsi
+                and not db.execute(
+                    """SELECT 1 FROM worker_links WHERE host_id=%s AND split_part(version,'.',2)::int>=6""",
+                    (h["id"],),
+                ).fetchone()
+            ):
+                reasons.append("原生 RSI 需要管理员更新 Worker 至 2.6.0 或更高版本")
                 continue
             if task is None:
                 task = fetch(db, row["task_id"])

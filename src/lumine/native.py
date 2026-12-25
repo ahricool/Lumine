@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
@@ -12,7 +13,7 @@ from .auth import User
 from .calls import call_capacity
 from .chat_stream import StreamFilter
 from .console import audit
-from .projects import allowed
+from .projects import allowed, directory_busy
 from .resources import scrub
 
 router = APIRouter(prefix="/api/native")
@@ -38,6 +39,23 @@ class Send(Target):
 
 class Control(Target):
     client_id: UUID
+
+
+class Answer(Control):
+    token: str = Field(pattern="^[0-9a-f]{32}$")
+    choice: Literal["allow", "deny", "answer"]
+    text: str = Field("", max_length=16000)
+
+
+def can_answer(db, uid, body, link):
+    return bool(
+        db.execute(
+            """SELECT 1 FROM native_permits WHERE id=%s AND owner_id=%s
+        AND directory_id=%s AND agent_id=%s AND link=%s
+        AND sent AND NOT uncertain AND expires>now()""",
+            (body.client_id, uid, body.directory_id, body.agent_id, link),
+        ).fetchone()
+    )
 
 
 def target(db, uid, body):
@@ -69,6 +87,13 @@ def dispatchable(store, link, msg):
                 != (msg["project"]["path"], msg["project"]["identity"])
             ):
                 return False
+            if msg["op"] == "answer":
+                return can_answer(
+                    db,
+                    uid,
+                    Control(**body.model_dump(), client_id=msg["client_id"]),
+                    link,
+                )
             if msg["op"] == "send":
                 return bool(
                     db.execute(
@@ -97,13 +122,7 @@ def permit(db, uid, d, body, link):
     ):
         raise ValueError("主机正在维护或已停止接单")
     db.execute("SELECT pg_advisory_xact_lock(70704,hashtext(%s))", (f"h:{host}",))
-    if db.execute(
-        """SELECT 1 FROM native_permits WHERE directory_id=%s
-       UNION ALL SELECT 1 FROM task_runs r WHERE requirements->>'project_write'='true'
-       AND requirements->>'directory_id'=%s AND (worker IS NOT NULL OR EXISTS(
-       SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown'))""",
-        (d["id"], str(d["id"])),
-    ).fetchone():
+    if directory_busy(db, d["id"]):
         raise ValueError("目录有运行中或待核对的调用")
     usage = db.execute(
         """WITH busy AS (
@@ -156,13 +175,15 @@ def prepare(store, uid, body, op):
         if op == "send":
             db.execute("SELECT pg_advisory_xact_lock(70701)")
         d, link = target(db, uid, body)
+        if op == "answer" and not can_answer(db, uid, body, link):
+            raise PermissionError
         if op == "send":
             if not body.content.strip():
                 raise ValueError("请输入消息")
             permit(db, uid, d, body, link)
             body.content = scrub(body.content)
         packet = dict(
-            type="native",
+            type="native_answer" if op == "answer" else "native",
             uid=uid,
             op=op,
             id=uuid4().hex,
@@ -195,12 +216,7 @@ def finish(store, uid, body, link, outcome):
         if current != link:
             raise ValueError("Worker 连接已变化，请刷新核对")
         if isinstance(body, Read):
-            outcome["busy"] = bool(
-                db.execute(
-                    "SELECT 1 FROM native_permits WHERE directory_id=%s",
-                    (body.directory_id,),
-                ).fetchone()
-            )
+            outcome["busy"] = directory_busy(db, body.directory_id)
     return scrub(outcome)
 
 
@@ -243,6 +259,9 @@ async def exchange(store, uid, body, op, preview=None):
                 except TimeoutError:
                     if not await asyncio.to_thread(alive, store, link):
                         break
+                    continue
+                if "prompt" in item and op == "send":
+                    await preview.put({"prompt": scrub(item["prompt"])})
                     continue
                 if "delta" not in item:
                     outcome = item
@@ -306,6 +325,14 @@ async def send(request: Request, user: User, body: Send):
     return StreamingResponse(
         stream(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"}
     )
+
+
+@router.post("/answer")
+async def answer(request: Request, user: User, body: Answer):
+    result = await exchange(request.app.state.store, user["uid"], body, "answer")
+    if not result.get("accepted"):
+        raise ValueError("请求已失效，请核对当前会话")
+    return {"accepted": True}
 
 
 @router.post("/stop")

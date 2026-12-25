@@ -6,6 +6,7 @@ import { ChevronLeft, Play, Pause, Square, History, Radio } from 'lucide-vue-nex
 import { request } from './account'
 import { when, kind, fmt, type Activity, type Details, type Overview, type Run } from './platform'
 import Rsi from './Rsi.vue'
+import AgentRequest from './chat/AgentRequest.vue'
 
 const actions: Record<string, string> = {
   paused: 'resume',
@@ -252,6 +253,15 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         </button>
       </div>
     </div>
+    <AgentRequest
+      v-for="prompt in task.prompts"
+      style="margin-bottom: var(--field-gap)"
+      :key="prompt.token"
+      :prompt="prompt"
+      :binding="{ request_id: prompt.request_id }"
+      :endpoint="path + '/answer'"
+      @accepted="load"
+    />
     <p v-if="task.compatible === false" class="error">{{ task.incompatible_reason }}</p>
     <p v-if="uncertain" class="error">
       运行 #{{ task.run_id }} 的调用 #{{ task.unresolved?.join('、#') }}
@@ -262,18 +272,18 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
       <div class="row">
         <h2>任务目标</h2>
         <span class="badge">{{ task.mode === 'direct' ? '直接执行' : 'RSI 探索' }}</span
-        ><span class="muted push">{{
-          task.session_id
+        ><span class="muted push" style="overflow-wrap: anywhere">{{
+          task.directory_path || (task.session_id
             ? '项目会话 #' + task.session_id
             : space
               ? space.project + ' / ' + space.name
-              : '独立临时空间'
+              : '独立临时空间')
         }}</span>
       </div>
       <p class="bodytext">{{ task.goal }}</p>
       <p class="bodytext">验收标准　{{ task.criteria }}</p>
       <div class="row">
-        <span class="accent">{{ task.stage }}</span
+        <span class="accent">{{ task.prompts?.length ? '等待确认或回答' : task.stage }}</span
         ><span class="muted"
           >优先级 {{ task.priority ?? 0 }} · {{ task.seconds ?? '—' }} 秒 · 调用上限
           {{ task.call_limit ?? '—' }}</span

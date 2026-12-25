@@ -8,6 +8,7 @@ from uuid import uuid4
 import psycopg
 from psycopg.types.json import Json
 
+from . import projects
 from .execution import Execution
 from .inventory import Inventory
 from .model import Agent, ModelError, Truncated
@@ -121,6 +122,22 @@ class Runner:
             user = db.execute(
                 "SELECT id,role,enabled FROM users WHERE id=%s", (uid,)
             ).fetchone()
+            if task.get("directory_id") and task.get("mode") == "rsi":
+                if not task.get("agent_id"):
+                    raise ValueError("请选择该工作目录绑定的 Agent")
+                directory = projects.allowed(
+                    db, uid, task["directory_id"], task["agent_id"]
+                )
+                if task.get("host_id") not in (None, directory["host_id"]):
+                    raise ValueError("工作目录不属于所选主机")
+                task.update(
+                    host_id=directory["host_id"],
+                    directory_identity=directory["identity"],
+                    directory_path=directory["path"],
+                    project_write=True,
+                )
+            elif task.get("directory_id") and not task.get("session_id"):
+                raise ValueError("仅 RSI 任务支持指定工作目录")
             authorize(db, user, task)
             db.execute(
                 "INSERT INTO tasks(id,owner_id,body) VALUES(%s,%s,%s)",

@@ -517,6 +517,9 @@ def test_discovered_cli_sessions_and_default_writes(dsn, tmp_path):
             }
             key = post(c, path + "/rsi", **params)["task_id"]
             assert done(c, key)["calls"] == 8
+            marker = repo / "native-rsi.txt"
+            assert marker.read_text() == ("A" if engine == "agy" else "C") * 8
+            marker.unlink()
             assert not (repo / "result.txt").exists()
         # A stale form may still include a CLI that the Worker no longer sees.
         post(c, f"directories/{directory}", **dict(cfg, agent_ids=[ids["codex"]]))
@@ -567,3 +570,94 @@ def test_sole_cli_removed_and_reinstalled(dsn, tmp_path):
         assert done(c, key, "waiting")["unresolved"]
         assert (repo / "result.txt").read_text() == "fixture"
         assert c.post(f"/api/tasks/{key}/retry", json={}).status_code == 409
+
+
+def test_rsi_native_directory_and_approval(project, dsn):
+    c, directory, cfg, repo, _, _ = project
+    with psycopg.connect(dsn) as db:
+        db.execute(
+            """UPDATE agents SET config=config||'{"permission":"read","tools":["read_file"]}'
+            WHERE id=2"""
+        )
+    assert next(a for a in get(c, "overview")["agents"] if a["id"] == 2)["available"]
+    params = {
+        "title": "RSI",
+        "mode": "rsi",
+        "goal": "LAB_RSI",
+        "criteria": "test",
+        "budget": 3,
+        "agent_id": 2,
+        "directory_id": directory,
+    }
+    target = {"directory_id": directory, "agent_id": 2}
+    sent = c.post(
+        "/api/native/send",
+        json=dict(target, client_id=str(uuid4()), content="before RSI"),
+    )
+    thread = json.loads(sent.text.strip().splitlines()[-1])["thread"]
+    task = post(c, "tasks", **params)
+    assert task["host_id"] == cfg["host_id"] and task["project_write"]
+    for data in [
+        dict(params, mode="direct"),
+        dict(params, host_id=3),
+        dict(params, agent_id=4),
+    ]:
+        assert c.post("/api/tasks", json=data).status_code in (403, 409)
+    key = task["id"]
+    path = "tasks/" + key
+    post(c, path + "/run")
+    state = wait(
+        lambda: get(c, path),
+        lambda t: t.get("prompts") or t["state"] in ("failed", "waiting"),
+    )
+    prompt = state["prompts"][0]
+    assert "echo hello" in prompt["detail"]
+    assert post(c, "native/read", **target, thread=thread)["busy"]
+    answer = {
+        "request_id": prompt["request_id"],
+        "token": prompt["token"],
+        "choice": "allow",
+    }
+    assert (
+        c.post(
+            "/api/" + path + "/answer", json=dict(answer, token="a" * 32)
+        ).status_code
+        == 409
+    )
+    post(c, path + "/answer", **answer)
+    assert c.post("/api/" + path + "/answer", json=answer).status_code == 409
+    result = done(c, key)
+    assert result["actual_model"] == "lab-model"
+    assert result["calls"] == 8 and result["history"][0]["best"]["score"] == 85
+    assert not result["prompts"]
+    assert (repo / "rsi.txt").read_text() == "PEPEPERR"
+    sessions = post(c, "native/list", directory_id=directory, agent_id=2)["sessions"]
+    assert len(sessions) == 9
+    assert not post(c, "native/read", **target, thread=thread)["busy"]
+
+
+def test_rsi_without_project_uses_native_cli_in_scratch(project, dsn):
+    c, _, _, repo, _, _ = project
+    with psycopg.connect(dsn) as db:
+        db.execute(
+            """UPDATE agents SET config=config||'{"model":"old-model"}' WHERE id=2"""
+        )
+    task = post(
+        c,
+        "tasks",
+        title="scratch",
+        mode="rsi",
+        agent_id=2,
+        goal="scratch",
+        criteria="test",
+        budget=3,
+    )
+    post(c, f"tasks/{task['id']}/run")
+    result = wait(
+        lambda: get(c, "tasks/" + task["id"]),
+        lambda t: t["state"] in ("failed", "completed"),
+    )
+    assert result["state"] == "completed", result.get("error")
+    assert result["calls"] == 8 and result["actual_model"] == "lab-model"
+    assert "scratch" in str(result["history"][0]["best"])
+    assert not (repo / "rsi.txt").exists()

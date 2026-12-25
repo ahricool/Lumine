@@ -99,47 +99,51 @@ def allowed(db, uid, directory, agent):
     return row
 
 
+def directory_busy(db, directory_id):
+    """Unconfirmed writes keep the directory busy even after the lease ends."""
+    return (
+        db.execute(
+            """SELECT 1 FROM native_permits WHERE directory_id=%s
+        UNION ALL SELECT 1 FROM task_runs r WHERE requirements->>'project_write'='true'
+        AND requirements->>'directory_id'=%s AND (worker IS NOT NULL OR EXISTS(
+        SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown'))
+        LIMIT 1""",
+            (directory_id, str(directory_id)),
+        ).fetchone()
+        is not None
+    )
+
+
 def verify(db, uid, req, *, admission=False):
-    session = db.execute(
-        """SELECT * FROM chat_sessions WHERE id=%s AND owner_id=%s""",
-        (req["session_id"], uid),
-    ).fetchone()
-    if not session or any(
-        session[k] != req[k] for k in ("agent_id", "host_id", "directory_id")
-    ):
-        raise PermissionError
-    if session["archived"]:
-        raise ValueError("会话已归档")
     write = req["project_write"]
-    # A frozen read-only request from a pre-upgrade session stays read-only.
-    if (write and req["mode"] != "direct") or (
-        not write and session["writable"] and req["mode"] == "direct"
-    ):
+    if req.get("session_id"):
+        session = db.execute(
+            """SELECT * FROM chat_sessions WHERE id=%s AND owner_id=%s""",
+            (req["session_id"], uid),
+        ).fetchone()
+        if not session or any(
+            session[k] != req[k] for k in ("agent_id", "host_id", "directory_id")
+        ):
+            raise PermissionError
+        if session["archived"]:
+            raise ValueError("会话已归档")
+        if req["mode"] == "direct" and not write and session["writable"]:
+            raise PermissionError
+    elif req["mode"] != "rsi":
         raise PermissionError
-    directory = allowed(db, uid, session["directory_id"], session["agent_id"])
+    if req["mode"] == "rsi" and not write:
+        raise ValueError("旧版快照任务需要重新创建并选择工作目录")
+    directory = allowed(db, uid, req["directory_id"], req["agent_id"])
+    if directory["host_id"] != req["host_id"]:
+        raise PermissionError
     if directory["identity"] != req["directory_identity"]:
         raise ValueError("目录身份变化，请核对后新建会话")
-    if admission and write:
-        # Called under the shared claim lock. Unknown side effects outlive the lease.
-        busy = db.execute(
-            """SELECT FROM task_runs r WHERE requirements->>'project_write'='true'
-            AND requirements->>'directory_id'=%s AND (worker IS NOT NULL OR EXISTS(
-                SELECT FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown'))
-            LIMIT 1""",
-            (str(directory["id"]),),
-        ).fetchone()
-        if (
-            busy is not None
-            or db.execute(
-                "SELECT 1 FROM native_permits WHERE directory_id=%s", (directory["id"],)
-            ).fetchone()
-        ):
-            raise ValueError("目录写入中或存在待核对的写入，请等待或核对原运行")
+    if admission and write and directory_busy(db, directory["id"]):
+        raise ValueError("目录写入中或存在待核对的写入，请等待或核对原运行")
     return {
         "path": directory["path"],
         "write": write,
         "identity": directory["identity"],
-        "snapshot_only": req["mode"] == "rsi",
     }
 
 

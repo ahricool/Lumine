@@ -391,6 +391,9 @@ function installed(id: number) {
     h.health.engines?.[a.engine || 'codex']
   )
 }
+function startRsi() {
+  editor.value?.show(true, directory.value, nativeTarget.value?.agent_id || agent.value || undefined)
+}
 function begin(current?: Chat) {
   const d = current ? directory.value : selected.value
   if (!d) {
@@ -489,7 +492,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
       <button class="icon-action" title="刷新工作台" aria-label="刷新工作台" @click="refresh">
         <RefreshCw :size="15" />
       </button>
-      <button class="link standalone" @click="editor?.show(true)"><Workflow :size="16" />独立 RSI</button>
+      <button class="link standalone" @click="startRsi"><Workflow :size="16" />独立 RSI</button>
     </div>
     <div v-if="error" class="error">{{ error }}<button @click="refresh">刷新</button></div>
     <div
@@ -654,7 +657,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
           <button v-if="!selected.reason && !selected.archived" class="btn primary" @click="begin()">
             <Plus :size="16" />新会话
           </button>
-          <button class="link" @click="editor?.show(true)"><Workflow :size="16" />启动独立 RSI</button>
+          <button class="link" @click="startRsi"><Workflow :size="16" />启动独立 RSI</button>
         </template>
         <template v-else-if="!worker">
           <p>项目会话需要支持目录访问的 Worker。外部 API 和 SSH 仅支持纯文本。</p>

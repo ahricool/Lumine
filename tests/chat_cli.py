@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic app-server fixture. All project IO goes through Worker tools."""
+"""Deterministic app-server fixture. Native sessions use the CLI working directory."""
 
 import json
 import re
@@ -110,10 +110,69 @@ def app_server():
             )
             actions = re.findall(r"LAB_[A-Z]+", prompt)
             action = actions[-1] if actions else ""
+            if "冻结的对话背景" in prompt or "独立评分员" in prompt:
+                action = ""
             delay = {"LAB_SLOW": 12, "LAB_DELAY": 1.8}.get(action, 0.08)
             if select.select([sys.stdin], [], [], delay)[0]:
                 return
-            body = answer(prompt)
+            if native:
+                assert Path.cwd() == Path(row["cwd"])
+                assert not prompt.startswith("The project is remote.")
+                assert "不使用任何工具" not in prompt
+                body = (
+                    Path("README.md").read_text()
+                    if Path("README.md").exists()
+                    else "scratch"
+                )
+                marker = Path("rsi.txt")
+                if "独立评分员" in prompt:
+                    body = json.dumps({"score": 85, "feedback": "check"})
+                    phase = "E"
+                elif "探索策略设计者" in prompt:
+                    body = json.dumps({"mode": "depth", "first": 1, "width": 1})
+                    phase = "R"
+                else:
+                    phase = "P"
+                if action == "LAB_RSI" and not marker.exists():
+                    send(
+                        id=77,
+                        method="item/commandExecution/requestApproval",
+                        params=dict(IDS, command="echo hello"),
+                    )
+                    assert read()["result"]["decision"] == "accept"
+                if marker.exists() or action == "LAB_RSI":
+                    with marker.open("a") as f:
+                        f.write(phase)
+                if action == "LAB_LOST":
+                    Path("README.md").write_text(body + "!")
+                    sys.exit(1)
+                if action == "LAB_HTML":
+                    body = '<img src=x onerror="window.bad=1">[x](javascript:alert(1))'
+                if action == "LAB_APPROVE":
+                    send(
+                        id=77,
+                        method="item/commandExecution/requestApproval",
+                        params=dict(IDS, command="echo hello", cwd=row["cwd"]),
+                    )
+                    decision = read()["result"]["decision"]
+                    send(
+                        id=78,
+                        method="item/tool/requestUserInput",
+                        params=dict(
+                            IDS,
+                            questions=[
+                                {
+                                    "id": "q",
+                                    "question": "Which file?",
+                                    "options": [{"label": "README.md"}],
+                                }
+                            ],
+                        ),
+                    )
+                    choice = read()["result"]["answers"]["q"]["answers"][0]
+                    body = decision + " " + choice
+            else:
+                body = answer(prompt)
             send(
                 method="item/agentMessage/delta",
                 params=dict(IDS, itemId="msg", delta=body),
@@ -121,7 +180,7 @@ def app_server():
             item = {
                 "type": "agentMessage",
                 "id": "msg",
-                "text": text + body,
+                "text": body if native and phase in ("E", "R") else text + body,
                 "phase": "final_answer",
             }
             if native:

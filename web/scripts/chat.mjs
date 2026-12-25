@@ -94,6 +94,28 @@ async function send(page, content) {
   await composer(page).fill(content)
   const response = page.waitForResponse((r) => r.url().endsWith('/api/native/send'))
   await composer(page).press('Enter')
+  if (content.includes('LAB_APPROVE')) {
+    await expectText(page.locator('.agent-prompt'), 'echo hello')
+    const width = page.viewportSize().width
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme })
+      await page.waitForFunction(
+        (s) => getComputedStyle(document.documentElement).colorScheme === s,
+        colorScheme,
+      )
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0)
+      const box = await btn(page, '允许本次请求').boundingBox()
+      assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y + box.height <= 860)
+      if (process.env.CAPTURE)
+        await page.screenshot({
+          animations: 'disabled',
+          path: process.env.CAPTURE + '/approval-' + width + '-' + colorScheme + '.png',
+        })
+    }
+    await btn(page, content.includes('deny') ? '拒绝' : '允许本次请求').click()
+    await btn(page, 'README.md').click()
+    await btn(page, '提交回答').click()
+  }
   if (content.includes('LAB_DELAY')) {
     await expectText(page.locator('.current .badge'), '运行中')
     await expectText(page.locator('.live'), '读取项目文件中')
@@ -153,6 +175,8 @@ try {
   const first = await send(p, '阅读 README ' + marker + ' LAB_DELAY')
   await expectText(answer(p), 'EAST · app')
   await capture(p, 1366)
+  assert.equal(await send(p, 'LAB_APPROVE'), first)
+  await expectText(answer(p), 'accept README.md')
   await composer(p).fill('草稿 A')
   await create(p, eastId, a[0])
   const other = await send(p, '另一条会话')
@@ -192,6 +216,46 @@ try {
   await create(p, westId, b[0])
   await send(p, '异机同名目录')
   await expectText(answer(p), 'WEST · app')
+  await btn(p, '独立 RSI').click()
+  const dialog = p.getByRole('dialog')
+  assert.equal(await field(dialog, '工作目录').getAttribute('data-value'), String(westId))
+  assert.equal(await field(dialog, 'Agent').getAttribute('data-value'), String(b[0]))
+  await dialog.locator('input[maxlength="60"]').fill('Project RSI')
+  await dialog.locator('textarea[maxlength="4000"]').fill('LAB_RSI')
+  await dialog.locator('textarea[maxlength="1000"]').fill('check')
+  await choose(field(dialog, '每轮探索节点'), 3)
+  const created = p.waitForResponse((r) => r.url().endsWith('/api/tasks') && r.request().method() === 'POST')
+  await btn(dialog, '创建并运行').click()
+  const task = await (await created).json()
+  assert.equal(task.directory_id, westId)
+  await expectText(p.locator('.agent-prompt'), 'echo hello')
+  await p.reload()
+  await expectText(p.locator('.agent-prompt'), 'echo hello')
+  for (const width of [1366, 390]) {
+    await p.setViewportSize({ width, height: 860 })
+    for (const colorScheme of ['light', 'dark']) {
+      await p.emulateMedia({ colorScheme })
+      await p.waitForFunction((s) => getComputedStyle(document.documentElement).colorScheme === s, colorScheme)
+      await p.evaluate(() => document.fonts.ready)
+      assert.equal(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0)
+      const box = await btn(p, '允许本次请求').boundingBox()
+      assert.ok(box && box.x >= 0 && box.x + box.width <= width)
+      if (process.env.CAPTURE) await p.screenshot({
+        animations: 'disabled',
+        path: process.env.CAPTURE + '/rsi-' + width + '-' + colorScheme + '.png',
+      })
+    }
+  }
+  await btn(p, '允许本次请求').click()
+  let result
+  for (let i = 0; i < 100; i++) {
+    result = await get(p, 'tasks/' + task.id)
+    if (result.state === 'completed') break
+    await p.waitForTimeout(180)
+  }
+  assert.equal(result.state, 'completed')
+  assert.equal(result.calls, 8)
+  console.log('checked workbench RSI and approval')
   await p.close()
   const mobile = await enter(390, '#sessions/' + first)
   await expectText(answer(mobile), 'EAST · app')
@@ -211,10 +275,23 @@ try {
   await expectText(sessionButton(mobile, first), '已完成')
   await sessionButton(mobile, other).click()
   await expectText(answer(mobile), 'EAST · app')
+  await send(mobile, 'LAB_APPROVE deny')
+  await expectText(answer(mobile), 'decline README.md')
   await send(mobile, 'LAB_HTML')
   await expectText(answer(mobile), 'img')
   assert.equal(await answer(mobile).locator('img, a[href^="javascript:"]').count(), 0)
   assert.equal(await mobile.evaluate(() => Boolean(window.bad)), false)
+  await btn(mobile, '独立 RSI').click()
+  const mobileDialog = mobile.getByRole('dialog')
+  assert.equal(await field(mobileDialog, '工作目录').getAttribute('data-value'), String(eastId))
+  await choose(field(mobileDialog, '工作目录'), westId)
+  assert.equal(await field(mobileDialog, '主机').getAttribute('data-value'), String(west.id))
+  await choose(field(mobileDialog, 'Agent'), b[1])
+  assert.equal(await field(mobileDialog, 'Agent').getAttribute('data-value'), String(b[1]))
+  await btn(mobileDialog, '创建并运行').scrollIntoViewIfNeeded()
+  assert.ok(await mobileDialog.evaluate((d) => d.scrollWidth <= d.clientWidth))
+  await mobile.keyboard.press('Escape')
+  await mobileDialog.waitFor({ state: 'hidden' })
   await mobile.close()
   assert.deepEqual(errors, [])
 } catch (e) {

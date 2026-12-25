@@ -176,7 +176,11 @@ def fingerprint(client, spec, task, version, legacy=False):
         )
     if spec.get("engine") in ("agy", "claude"):
         values.append(spec["engine"])
-    if task.get("session_id"):
+    if task.get("mode") == "rsi" and getattr(
+        getattr(client, "ssh", None), "worker_channel", False
+    ):
+        values.extend(["native-rsi-v1", task.get("host_id"), task.get("agent_id")])
+    if task.get("directory_id"):
         values.extend(
             task.get(k)
             for k in (

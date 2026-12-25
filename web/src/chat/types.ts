@@ -61,9 +61,16 @@ export interface HistoryPage {
 
 // Only non-sensitive display preferences are persisted in browser storage.
 // The parent App owns these views so logging out also clears all drafts.
+export type AgentPrompt = {
+  title: string
+  detail: string
+  question: boolean
+  options: string[]
+  token: string
+}
 export type View = {
   draft: string
-  pending?: { client_id: string; content: string; preview: string; tools: string[] }
+  pending?: { client_id: string; content: string; preview: string; tools: string[]; prompt?: AgentPrompt }
   issue?: string
   scroll?: { id: number; offset: number }
 }

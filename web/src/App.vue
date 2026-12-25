@@ -37,18 +37,19 @@ const tabs = [
   { page: 4, title: '设置', icon: Settings },
 ]
 const initial = /^#sessions(?:\/(\d+|\d+\.\d+\.(?:[a-f0-9-]{36}|new)))?$/.exec(location.hash)
+const initialTask = /^#tasks\/([a-f0-9]{32})$/.exec(location.hash)?.[1] || ''
 const route = initial?.[1] || ''
 const chatId = ref<string | number>(route.includes('.') ? route : Number(route))
 const directoryId = ref(route.includes('.') ? Number(route.split('.')[0]) : 0)
 const views = reactive(new Map<string | number, View>())
-const page = ref(initial ? 6 : 0),
+const page = ref(initial ? 6 : initialTask ? 3 : 0),
   data = ref<Overview>(),
   error = ref(''),
   note = ref(''),
   online = ref(false),
   busy = ref(false),
   editor = ref<InstanceType<typeof NewTask>>()
-const id = ref(''),
+const id = ref(initialTask),
   signal = ref(0)
 const items = ref<
   {
@@ -155,7 +156,7 @@ function enterDirectory(d: Directory) {
   go(6)
 }
 function go(n: number) {
-  if (page.value === 6 && n !== 6) history.replaceState(null, '', location.pathname + location.search)
+  if ((page.value === 6 && n !== 6) || id.value) history.replaceState(null, '', location.pathname + location.search)
   page.value = n
   id.value = ''
   note.value = error.value = ''
@@ -171,6 +172,7 @@ function created(key: string, message?: string) {
 function open(key: string) {
   go(3)
   id.value = key
+  history.replaceState(null, '', '#tasks/' + key)
 }
 function filter(key: number, agent: boolean, state: string) {
   filters.value = {

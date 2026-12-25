@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import random
+import secrets
 import signal
 import sys
 from pathlib import Path
@@ -16,16 +17,17 @@ from urllib.parse import urlsplit
 import websockets
 
 if __package__:
-    from . import cli_turn, native_cli, project_codex, project_tools
+    from . import cli_turn, native_cli, native_turn, project_codex, project_tools
 else:
     # The managed launcher uses python -I. Import only from this release.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import cli_turn
     import native_cli
+    import native_turn
     import project_codex
     import project_tools
 
-VERSION = "2.4.2"
+VERSION = "2.6.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -83,6 +85,18 @@ async def serve(ws, path, dirs):
     jobs = {}
     refresh = asyncio.Event()
 
+    questions = {}
+
+    async def query(client, prompt, deliver):
+        token = secrets.token_hex(16)
+        key = (client, token)
+        future = questions[key] = asyncio.get_running_loop().create_future()
+        try:
+            await deliver({"prompt": dict(prompt, token=token)})
+            return await future
+        finally:
+            questions.pop(key, None)
+
     async def call(msg, ids, stop):
         result = {}
         await ws.send(json.dumps({"type": "started", **ids}))
@@ -105,11 +119,29 @@ async def serve(ws, path, dirs):
             engine = body.get("engine", "codex")
             if engine not in ("codex", "agy", "claude"):
                 raise project_tools.ProjectError("未知 CLI")
-            if engine == "codex" and target is None:
+            if body.get("native_rsi"):
+
+                async def question(data):
+                    await ws.send(
+                        json.dumps(
+                            {"type": "question", **ids, **data}, ensure_ascii=False
+                        )
+                    )
+
+                async def ask(prompt):
+                    return await query(ids["id"], prompt, question)
+
+                request.update(
+                    engine=engine,
+                    path=cli_turn.binary(engine, path),
+                    project=target,
+                    content=request["prompt"],
+                    native_rsi=True,
+                    ask=ask,
+                )
+                output = await native_turn.execute(request, None, stop)
+            elif engine == "codex" and target is None:
                 output = await invoke("codex_host.py", request, stop)
-            elif engine == "codex" and target.get("snapshot_only") is True:
-                with project_tools.Project(target):
-                    output = await invoke("codex_host.py", request, stop)
             else:
                 seq = 0
 
@@ -184,13 +216,19 @@ async def serve(ws, path, dirs):
         async def emit(kind, text):
             await reply({"delta": text, "kind": kind})
 
+        async def ask(prompt):
+            return await query(msg["client_id"], prompt, reply)
+
         try:
             async with asyncio.timeout(msg["timeout"] + 5):
                 if msg["op"] == "send":
+                    msg["ask"] = ask
                     data = await native_cli.perform(msg, path, stop, emit, executing)
                 else:
                     async with readers:
-                        data = await native_cli.perform(msg, path, stop, emit, executing)
+                        data = await native_cli.perform(
+                            msg, path, stop, emit, executing
+                        )
             if len(json.dumps(data, ensure_ascii=False).encode()) > 2500000:
                 data = {"error": "会话列表过大，请在主机上整理历史"}
         except project_tools.ProjectError as exc:
@@ -222,6 +260,31 @@ async def serve(ws, path, dirs):
                 refresh.set()
                 continue
             key = msg["id"]
+            if msg["type"] == "task_answer":
+                if key in jobs and jobs[key][0] == {
+                    k: msg[k] for k in ("id", "run_id", "epoch", "call_id")
+                }:
+                    future = questions.get((key, msg["token"]))
+                    if future and not future.done():
+                        future.set_result(
+                            {"choice": msg["choice"], "text": msg["text"]}
+                        )
+                continue
+            if msg["type"] == "native_answer":
+                future = questions.get((msg["client_id"], msg["token"]))
+                accepted = future is not None and not future.done()
+                if accepted:
+                    future.set_result({"choice": msg["choice"], "text": msg["text"]})
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "native_reply",
+                            "id": key,
+                            "data": {"accepted": accepted},
+                        }
+                    )
+                )
+                continue
             if msg["type"] == "native_stop":
                 if key in jobs:
                     jobs[key][1].set()

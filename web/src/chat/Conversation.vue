@@ -5,6 +5,7 @@ import { request } from '../account'
 import type { Overview } from '../platform'
 
 import Message from './Message.vue'
+import AgentRequest from './AgentRequest.vue'
 import { binding, sendNative, useConversation } from './stream'
 import { type Chat, type View, clientId, label, retryable, uncertain } from './types'
 
@@ -26,6 +27,10 @@ const following = ref(true)
 const state = computed(() =>
   p.view.pending || p.listedRunning ? 'running' : chat.value?.state || 'unknown',
 )
+const legacyWorker = computed(() => {
+  const link = p.data.hosts.find((h) => h.id === p.target?.host_id)?.link
+  return link && Number(link.version.split('.')[1]) < 5
+})
 const disabled = computed(
   () =>
     !!error.value ||
@@ -202,6 +207,9 @@ defineExpose({ sync })
       <div class="advice" v-if="!target">旧版记录仅供查阅。新对话由主机上的 Agent 保存。</div>
 
       <div class="advice" v-else-if="busy && !view.pending">该目录正在执行调用。</div>
+      <div v-if="target && legacyWorker" class="advice">
+        当前 Worker 仍使用旧版工具限制。请管理员更新至 2.5.0 或更高版本，以使用主机上的 Agent 配置。
+      </div>
       <div class="timeline-chat" ref="timeline" @scroll.passive="scroll">
         <div ref="contents" class="readable">
           <button v-if="more" class="link previous" :disabled="paging" @click="previous">
@@ -238,7 +246,17 @@ defineExpose({ sync })
         <div v-if="view.issue" class="error">
           {{ view.issue }}<button @click="view.issue = ''">关闭</button>
         </div>
-        <div class="composer">
+        <AgentRequest
+          v-if="view.pending?.prompt"
+          :key="view.pending.prompt.token"
+          :prompt="view.pending.prompt"
+          endpoint="/native/answer"
+          :binding="{ ...binding(target), client_id: view.pending.client_id }"
+          @accepted="(token) => { if (view.pending?.prompt?.token === token) view.pending.prompt = undefined }"
+        >
+          <button class="btn push" @click="manage">停止生成</button>
+        </AgentRequest>
+        <div v-else class="composer">
           <textarea
             ref="composer"
             aria-label="输入消息"

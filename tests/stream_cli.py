@@ -4,6 +4,7 @@
 import json
 import re
 import sys
+from pathlib import Path
 
 
 def output(**fields):
@@ -16,6 +17,60 @@ def stream():
         return
     if "/model" in sys.argv:
         output(command={"data": {"id": "agy-test"}})
+        return
+    if "acp" in sys.argv or "--permission-prompt-tool" in sys.argv:
+        import uuid
+
+        key = str(uuid.uuid4())
+        acp = "acp" in sys.argv
+        if acp:
+            init = json.loads(input())
+            output(id=init["id"], result={"protocolVersion": 1})
+            start = json.loads(input())
+            output(
+                id=start["id"],
+                result={"sessionId": key, "models": {"currentModelId": "agy-test"}},
+            )
+            call = json.loads(input())
+            prompt = call["params"]["prompt"][0]["text"]
+        else:
+            prompt = json.loads(input())["message"]["content"]
+            output(
+                type="system",
+                subtype="init",
+                session_id=key,
+                model="claude-test",
+                tools=["Bash"],
+            )
+        assert "不使用任何工具" not in prompt and "Use no tools" not in prompt
+        with Path("native-rsi.txt").open("a") as log:
+            log.write("A" if acp else "C")
+        if "独立评分员" in prompt:
+            answer = json.dumps({"score": 80, "feedback": "good"})
+        elif "探索策略设计者" in prompt:
+            answer = json.dumps({"mode": "depth", "first": 1, "width": 1})
+        else:
+            answer = "native answer"
+        if acp:
+            output(
+                method="session/update",
+                params={
+                    "sessionId": key,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": answer},
+                    },
+                },
+            )
+            output(id=call["id"], result={"stopReason": "end_turn"})
+        else:
+            output(
+                type="result",
+                subtype="success",
+                is_error=False,
+                result=answer,
+                session_id=key,
+            )
         return
     agy = "--no-server" in sys.argv
     assert "--disable-slash-commands" in sys.argv

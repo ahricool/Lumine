@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import AppSelect from './ui/AppSelect.vue'
+import type { Directory } from './chat/types'
 import { ref, computed } from 'vue'
 import { X, Play } from 'lucide-vue-next'
 import { request } from './account'
@@ -18,6 +19,7 @@ const defaults = () => ({
   host_id: null as number | null,
   agent_id: null as number | null,
   workspace_id: null as number | null,
+  directory_id: null as number | null,
   strategy: p.data.settings.strategy,
   model_filter: '',
   budget: 7,
@@ -30,22 +32,54 @@ const f = ref(defaults()),
   rounds = ref(1),
   busy = ref(false),
   error = ref('')
+const directories = ref<Directory[]>([])
+const project = computed(() => directories.value.find((d) => d.id === f.value.directory_id))
+const projectHost = computed(() => p.data.hosts.find((h) => h.id === project.value?.host_id))
 const candidates = computed(() =>
-  p.data.agents.filter((a) => !a.config.archived && (!f.value.host_id || a.host_id === f.value.host_id)),
+  p.data.agents.filter((a) =>
+    !a.config.archived &&
+    (!f.value.host_id || a.host_id === f.value.host_id) &&
+    (!project.value || project.value.agent_ids.includes(a.id)),
+  ),
 )
-function show(rsi = false) {
+function selectDirectory(agent?: number) {
+  const d = project.value
+  if (!d) return
+  f.value.host_id = d.host_id
+  f.value.runtime = null
+  f.value.agent_id = agent && d.agent_ids.includes(agent)
+    ? agent
+    : d.agent_ids.length === 1 ? d.agent_ids[0] : null
+}
+let generation = 0
+async function show(rsi = false, directory?: Directory, agent?: number) {
+  const ticket = ++generation
   error.value = ''
   f.value = defaults()
   labels.value = keywords.value = ''
   rounds.value = 1
   if (rsi) f.value.mode = 'rsi'
+  directories.value = directory ? [directory] : []
+  if (directory) {
+    f.value.directory_id = directory.id
+    selectDirectory(agent)
+  }
   modal.value?.showModal()
+  try {
+    const result = await request('/directories')
+    if (ticket === generation) directories.value = result.directories
+  } catch (e) {
+    if (ticket === generation) error.value = (e as Error).message
+  }
 }
 async function create(start: boolean) {
   if (busy.value) return
   busy.value = true
   error.value = ''
   try {
+    if (f.value.directory_id && (!project.value || !f.value.agent_id)) {
+      throw new Error('请选择可用的工作目录和对应的 Agent')
+    }
     const task = await request('/tasks', {
       ...f.value,
       max_chars: (f.value.mode === 'rsi' && Number(f.value.max_chars)) || null,
@@ -89,6 +123,7 @@ defineExpose({ show })
           >执行模式<AppSelect
             v-model="f.mode"
             label="执行模式"
+            @change="f.directory_id = null"
             :options="[
               { value: 'direct', label: '直接执行' },
               { value: 'rsi', label: 'RSI 探索与评估' },
@@ -114,12 +149,36 @@ defineExpose({ show })
         />
       </label>
 
+      <template v-if="f.mode === 'rsi'">
+        <label>工作目录
+          <AppSelect
+            v-model="f.directory_id"
+            label="工作目录"
+            :options="[
+              { value: null, label: '不绑定项目目录' },
+              ...directories.map((d) => ({
+                value: d.id,
+                label: [data.hosts.find((h) => h.id === d.host_id)?.config.name, d.alias, d.path].filter(Boolean).join(' · '),
+                disabled: !!d.reason || !d.agent_ids.length,
+              })),
+            ]"
+            @change="selectDirectory()"
+          />
+        </label>
+        <small v-if="f.directory_id" class="muted">
+          所有阶段都可使用主机上的 Agent 工具。各候选依次修改同一目录，已写入的文件不会自动回滚。
+        </small>
+        <small v-if="projectHost?.link && Number(projectHost.link.version.split('.')[1]) < 6" class="error">
+          此主机需要管理员更新 Worker 至 2.6.0 或更高版本，更新前任务会等待调度。
+        </small>
+      </template>
       <div class="row">
         <label
           >主机<AppSelect
             v-model="f.host_id"
             @change="f.agent_id = null"
             label="主机"
+            :disabled="!!f.directory_id"
             :options="[
               { value: null, label: '自动选择主机' },
               ...data.hosts
@@ -132,7 +191,7 @@ defineExpose({ show })
             v-model="f.agent_id"
             label="Agent"
             :options="[
-              { value: null, label: '自动选择 Agent' },
+              { value: null, label: f.directory_id ? '请选择 Agent' : '自动选择 Agent', disabled: !!f.directory_id },
               ...candidates.map((a) => ({
                 value: a.id,
                 label:
@@ -157,7 +216,7 @@ defineExpose({ show })
             v-model="f.workspace_id"
             label="工作空间"
             :options="[
-              { value: null, label: '独立临时空间' },
+              { value: null, label: f.directory_id ? '不关联逻辑工作空间' : '独立临时空间' },
               ...data.spaces.map((s) => ({ value: s.id, label: s.project + ' / ' + s.name })),
             ]"
         /></label>
@@ -206,6 +265,7 @@ defineExpose({ show })
             >Runtime<AppSelect
               v-model="f.runtime"
               label="Runtime"
+              :disabled="!!f.directory_id"
               :options="[
                 { value: null, label: '不限' },
                 { value: 'codex', label: 'Codex' },
