@@ -233,6 +233,24 @@ try {
   assert.equal(await composer(p).inputValue(), '待核对的追问')
   assert.notEqual(other, first)
   await expectText(answer(p), 'EAST · app')
+  await sessionButton(p, other).waitFor()
+  // Switch twice in the same browser task. No WebSocket frame or HTTP
+  // response can have arrived between the click and these DOM reads.
+  const restored = await p.evaluate(async ([first, other]) => {
+    async function select(id) {
+      document.querySelector('[data-session-id="' + id + '"]').click()
+      await Promise.resolve()
+      await Promise.resolve()
+      return document.querySelector('.timeline-chat').textContent
+    }
+    return [await select(first), await select(other)]
+  }, [first, other])
+  assert.match(restored[0], /第一条补充 \+ 第二条补充/)
+  assert.doesNotMatch(restored[0], /LAB_STALE/)
+  assert.match(restored[1], /LAB_STALE/)
+  assert.doesNotMatch(restored[1], /第一条补充/)
+  assert.equal(await btn(p, '复制回复').count(), 0)
+  console.log('checked instant message restoration before network responses')
   const search = p.getByPlaceholder('搜索会话')
   await search.fill(marker)
   await sessionButton(p, other).waitFor({ state: 'hidden' })
@@ -268,6 +286,49 @@ try {
   await expectText(sessionButton(observer, first), '已完成')
   await expectText(observer.locator('.current .badge'), '已完成')
   await observer.close()
+  await sessionButton(p, other).click()
+  await send(p, 'LAB_TIMES')
+  await expectText(p.locator('.timeline-chat'), '插入的用户消息')
+  const replies = p.locator('.chat-message').filter({ hasText: '间隔测试' })
+  assert.deepEqual(await replies.locator('time').allTextContents(), [
+    (await replies.first().locator('time').getAttribute('title')).slice(0, 16),
+    '2 小时前', '12 分钟前', '7 分钟前', '1 分钟前',
+  ])
+  assert.deepEqual(
+    await replies.evaluateAll((rows) => rows.map((row) => !!row.querySelector('.attribution b'))),
+    [true, true, true, false, true],
+  )
+  const last = p.locator('.chat-message').last()
+  assert.equal(await last.locator('.attribution b').innerText(), 'Codex')
+  assert.equal(await last.locator('.links time').innerText(), '刚刚')
+  for (const width of [390, 1366]) {
+    await p.setViewportSize({ width, height: 860 })
+    await capture(p, width, '-messages')
+    const gaps = await replies.nth(3).evaluate((row) => {
+      const body = row.querySelector('.reply p').getBoundingClientRect()
+      const footer = row.querySelector('time').getBoundingClientRect()
+      const prev = row.previousElementSibling.querySelector('time').getBoundingClientRect()
+      return [body.top - prev.bottom, footer.top - body.bottom]
+    })
+    assert.ok(gaps[0] <= 10 && gaps[1] <= 4 && gaps.every((gap) => gap >= 0), String(gaps))
+  }
+  await btn(p, '加载更早的消息').click()
+  await expectText(p.locator('.timeline-chat'), '早期消息 0')
+  const timeline = p.locator('.timeline-chat')
+  await timeline.evaluate((el) => { el.scrollTop = 110 })
+  await btn(p, '回到最新').waitFor()
+  const readCount = nativeReads
+  await sessionButton(p, first).click()
+  const resumed = p.waitForEvent('websocket', (socket) => {
+    const params = new URL(socket.url()).searchParams
+    return params.get('thread') === other.split('.').at(-1) && params.has('known')
+  })
+  await sessionButton(p, other).click()
+  await resumed
+  await expectText(timeline, '早期消息 0')
+  assert.ok(Math.abs((await timeline.evaluate((el) => el.scrollTop)) - 110) < 2)
+  assert.equal(nativeReads, readCount)
+  console.log('checked relative times, grouped replies, cached history and reading position')
   assert.equal((await get(p, 'sessions')).sessions.length, 0)
   assert.equal((await get(p, 'tasks')).tasks.length, 0)
   await create(p, westId, b[0])
@@ -373,6 +434,12 @@ try {
   assert.ok(await mobileDialog.evaluate((d) => d.scrollWidth <= d.clientWidth))
   await mobile.keyboard.press('Escape')
   await mobileDialog.waitFor({ state: 'hidden' })
+  // A cached conversation must disappear if its subscription is rejected.
+  await mobile.routeWebSocket(/\/api\/native\/watch\?.*thread=/, (ws) => ws.close({ code: 4403 }))
+  await btn(mobile, '展开会话').click()
+  await sessionButton(mobile, first).click()
+  await expectText(mobile.locator('.dialogue .error'), '会话访问权限已变化')
+  assert.equal(await mobile.locator('.chat-message').count(), 0)
   await mobile.close()
   assert.deepEqual(errors, [])
 } catch (e) {

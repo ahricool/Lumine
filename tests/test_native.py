@@ -572,6 +572,28 @@ def test_codex_external_turn_state(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_SQLITE_HOME", str(tmp_path))
     assert states()[key] == "completed"
 
+    # Item timestamps use milliseconds. Older Codex versions supply only
+    # turn boundaries in seconds, and some archived items have neither.
+    active["turns"] = [
+        {
+            "startedAt": 100,
+            "completedAt": 800,
+            "items": [
+                {"type": "userMessage", "content": [{"type": "text", "text": "q"}]},
+                {"type": "agentMessage", "text": "a", "completedAtMs": 150250},
+                {"type": "agentMessage", "text": "b", "startedAtMs": 200000},
+                {"type": "agentMessage", "text": "c"},
+            ],
+        }
+    ]
+    path.write_text(json.dumps(active))
+    assert [m["created_at"] for m in fetch()["messages"]] == [
+        "1970-01-01T00:01:40+00:00",
+        "1970-01-01T00:02:30.250000+00:00",
+        "1970-01-01T00:03:20+00:00",
+        "1970-01-01T00:13:20+00:00",
+    ]
+
 
 def test_agy_finished_while_worker_is_still_reaping(tmp_path, monkeypatch):
     import asyncio

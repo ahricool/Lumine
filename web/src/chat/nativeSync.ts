@@ -1,13 +1,16 @@
 import { account, request } from '../account'
+import type { InjectionKey } from 'vue'
 import type { Chat, ChatMessage } from './types'
 
 export type NativePage = {
+  version?: string
   session: Chat
   messages: ChatMessage[]
   busy: boolean
   unchanged?: boolean
   more: boolean
 }
+export const transcriptKey: InjectionKey<Map<string, NativePage>> = Symbol('native transcripts')
 export type NativeIndex = { sessions: Chat[]; version?: string }
 type Binding = { directory_id: number; agent_id: number; thread?: string }
 

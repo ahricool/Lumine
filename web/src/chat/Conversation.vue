@@ -5,6 +5,7 @@ import { request } from '../account'
 import type { Overview } from '../platform'
 
 import Message from './Message.vue'
+import { continues } from './messageTime'
 import AgentRequest from './AgentRequest.vue'
 import { binding, deliver, sendNative, useConversation } from './stream'
 import { type Chat, type View, clientId, label, retryable, uncertain } from './types'
@@ -18,9 +19,9 @@ const p = defineProps<{
   threadCreated: (chat: Chat, thread: string) => void
   filtered: boolean
 }>()
-const emit = defineEmits<{ sent: []; open: [string]; new: [Chat]; changed: [Chat]; reset: [] }>()
-const { chat, messages, error, more, paging, busy, sync, older } = useConversation(p.id, p.target, (c) =>
-  emit('changed', c),
+const emit = defineEmits<{ sent: []; open: [string]; new: [Chat]; changed: [Chat, boolean?]; reset: [] }>()
+const { chat, messages, error, more, paging, busy, sync, older } = useConversation(
+  p.id, p.target, (c, cached) => emit('changed', c, cached),
 )
 const composer = ref<HTMLTextAreaElement>()
 const timeline = ref<HTMLElement>()
@@ -166,7 +167,11 @@ async function previous() {
 let observer: ResizeObserver | undefined
 const contents = ref<HTMLElement>()
 let mounted = true
+const now = ref(Date.now())
+watch(messages, () => (now.value = Date.now()))
+let clock: number
 onMounted(() => {
+  clock = window.setInterval(() => (now.value = Date.now()), 15_000)
   resize()
 })
 watch(
@@ -197,6 +202,7 @@ watch(
   { immediate: true },
 )
 onBeforeUnmount(() => {
+  clearInterval(clock)
   mounted = false
   observer?.disconnect()
   if (timeline.value) p.view.scroll = following.value ? undefined : position()
@@ -251,11 +257,13 @@ defineExpose({ sync })
             <button class="btn" @click="promptReadme">阅读 README，总结启动步骤</button>
           </div>
           <Message
-            v-for="m in messages"
+            v-for="(m, i) in messages"
             :key="m.id"
             :m="m"
             :states="data.states"
             :author="chat.agent_name"
+            :continuation="continues(messages[i - 1], m)"
+            :now="now"
             @open="emit('open', m.task_id)"
           />
           <template v-if="view.pending">
@@ -332,10 +340,11 @@ defineExpose({ sync })
 .pending-question {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  margin-block: 8px;
 }
 .pending-question {
   background: var(--brand-soft);
-  padding: 12px 16px;
+  padding: 8px 14px;
   border-radius: 12px;
   margin-left: auto;
   width: fit-content;
