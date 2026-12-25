@@ -1,4 +1,5 @@
 import MarkdownIt from 'markdown-it'
+import type { ChatMessage } from './types'
 import DOMPurify from 'dompurify'
 import hljs from 'highlight.js/lib/core'
 import python from 'highlight.js/lib/languages/python'
@@ -27,8 +28,13 @@ md.renderer.rules.link_open = (tokens, i, opts, _env, self) => {
   tokens[i].attrSet('rel', 'noreferrer noopener')
   return self.renderToken(tokens, i, opts)
 }
-export function markdown(text: string) {
-  return DOMPurify.sanitize(md.render(text), {
+// Returning to an immutable message can reuse the sanitized, highlighted HTML.
+// Weak keys let the browser reclaim it along with the transcript.
+const rendered = new WeakMap<ChatMessage, string>()
+export function markdown(message: ChatMessage) {
+  const cached = rendered.get(message)
+  if (cached !== undefined) return cached
+  const html = DOMPurify.sanitize(md.render(message.content), {
     ALLOWED_TAGS: [
       'a',
       'p',
@@ -60,4 +66,6 @@ export function markdown(text: string) {
     ALLOWED_ATTR: ['href', 'rel', 'target', 'class', 'start', 'title'],
     ALLOW_DATA_ATTR: false,
   })
+  rendered.set(message, html)
+  return html
 }

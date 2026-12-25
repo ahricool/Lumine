@@ -75,6 +75,27 @@ def message(role, text, at=None):
     return {"role": role, "content": clean(text), "created_at": at}
 
 
+def codex_time(item, turn):
+    user = item["type"] == "userMessage"
+    fields = (
+        ("startedAtMs", "completedAtMs") if user else ("completedAtMs", "startedAtMs")
+    )
+    for name in fields:
+        value = item.get(name)
+        if isinstance(value, (int, float)):
+            try:
+                return stamp(value / 1000)
+            except (OverflowError, ValueError, OSError):
+                continue
+    # Older app-servers only timestamp the whole turn, in seconds.
+    boundary = turn.get("startedAt" if user else "completedAt")
+    if isinstance(boundary, (int, float)):
+        try:
+            return stamp(boundary)
+        except (OverflowError, ValueError, OSError):
+            return None
+
+
 def claude_active(config, root):
     active = set()
     for path in (config / "sessions").glob("*.json"):
@@ -200,7 +221,7 @@ def agy_index(root):
                     title or preview,
                     utc_time(updated).isoformat(),
                     status.endswith(("RUNNING", "BUSY", "WAITING_FOR_USER")),
-                    f"{updated}-{steps}-{status}",
+                    f"v2-{updated}-{steps}-{status}",
                 )
             )
         return result
@@ -241,7 +262,12 @@ async def agy_load(cli, root, key, work):
                 "agent_message_chunk": "assistant",
             }.get(up["sessionUpdate"])
             if role and up["content"]["type"] == "text":
-                messages.append(message(role, up["content"]["text"]))
+                at = up.get("timestamp") or r["params"].get("timestamp")
+                messages.append(
+                    message(
+                        role, up["content"]["text"], at if isinstance(at, str) else None
+                    )
+                )
 
     try:
         await rpc(1, "initialize", protocolVersion=1, clientCapabilities={})
@@ -349,7 +375,8 @@ def rollout_revision(thread):
             and path.is_file()
         ):
             info = path.stat()
-            return f"{info.st_ino}-{info.st_size}-{info.st_mtime_ns}"
+            # Invalidate cached transcripts created before item times were read.
+            return f"v2-{info.st_ino}-{info.st_size}-{info.st_mtime_ns}"
     except OSError:
         pass
     return ""
@@ -362,7 +389,7 @@ async def codex(request, key, work):
     )
     try:
         await turn.request_rpc(
-            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.7.0"}}
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.7.1"}}
         )
         await turn.send(method="initialized")
         cursor = None
@@ -456,10 +483,13 @@ async def codex(request, key, work):
                                         for x in item["content"]
                                         if x["type"] == "text"
                                     ),
+                                    codex_time(item, t),
                                 )
                             )
                         elif item["type"] == "agentMessage":
-                            chunk.append(message("assistant", item["text"]))
+                            chunk.append(
+                                message("assistant", item["text"], codex_time(item, t))
+                            )
                 messages = chunk + messages
                 cursor = page.get("nextCursor")
                 if not cursor:

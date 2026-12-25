@@ -203,11 +203,36 @@ def app_server():
             }
             if native:
                 row["preview"] = row.get("preview", prompt)
+                history = []
+                if action == "LAB_TIMES":
+                    # Allow for a small clock skew between the Worker and browser.
+                    now = int(time.time() * 1000) - 10000
+                    history = [
+                        {"type": "agentMessage", "text": f"早期消息 {i}"}
+                        for i in range(52)
+                    ]
+                    for minutes in [1500, 120, 12, 7, 1]:
+                        history.append(
+                            {
+                                "type": "agentMessage",
+                                "text": f"间隔测试 {minutes}",
+                                "completedAtMs": now - minutes * 60000,
+                            }
+                        )
+                    history.append(
+                        {
+                            "type": "userMessage",
+                            "content": [{"type": "text", "text": "插入的用户消息"}],
+                            "startedAtMs": now - 30000,
+                        }
+                    )
+                    item["completedAtMs"] = now
                 row["turns"].append(
                     {
                         "items": [
                             {"type": "userMessage", "content": req["params"]["input"]},
                             *({"type": "userMessage", "content": a} for a in additions),
+                            *history,
                             item,
                         ]
                     }

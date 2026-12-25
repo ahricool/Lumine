@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import DateField from './ui/DateField.vue'
 import AppSelect from './ui/AppSelect.vue'
-import { computed, defineAsyncComponent, reactive, ref, onMounted, onUnmounted, watch } from 'vue'
+import { computed, defineAsyncComponent, provide, reactive, ref, onMounted, onUnmounted, watch } from 'vue'
 import {
   Bot,
   Server,
@@ -28,6 +28,7 @@ import Workbench from './Workbench.vue'
 import NewTask from './NewTask.vue'
 import { fmt, kind, when, strategies, type Overview } from './platform'
 import type { Chat, Directory, View } from './chat/types'
+import { transcriptKey } from './chat/nativeSync'
 const Studio = defineAsyncComponent(() => import('./chat/Studio.vue'))
 const tabs = [
   { page: 0, title: '总览', icon: LayoutDashboard },
@@ -42,6 +43,8 @@ const route = initial?.[1] || ''
 const chatId = ref<string | number>(route.includes('.') ? route : Number(route))
 const directoryId = ref(route.includes('.') ? Number(route.split('.')[0]) : 0)
 const views = reactive(new Map<string | number, View>())
+// Session.vue keys App by account. Never persist message content in browser storage.
+provide(transcriptKey, new Map())
 const page = ref(initial ? 6 : initialTask ? 3 : 0),
   data = ref<Overview>(),
   error = ref(''),

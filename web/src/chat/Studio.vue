@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import AppSelect from '../ui/AppSelect.vue'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Archive,
   ChevronLeft,
@@ -25,7 +25,7 @@ import { account, request } from '../account'
 import DirectoryEditor from './DirectoryEditor.vue'
 import Conversation from './Conversation.vue'
 import { active, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
-import { subscribe, type NativeIndex } from './nativeSync'
+import { subscribe, transcriptKey, type NativeIndex } from './nativeSync'
 import './studio.css'
 
 const p = defineProps<{
@@ -164,6 +164,10 @@ async function loadDirs() {
         d.reason || d.archived ? [] : d.agent_ids.map((id) => d.id + '.' + id),
       ))
       for (const key of indexes.keys()) if (!visible.has(key)) indexes.delete(key)
+      for (const [key, { session }] of transcripts) {
+        if (!visible.has(session.directory_id + '.' + session.agent_id) || !installed(session.agent_id))
+          transcripts.delete(key)
+      }
     }
   } catch (e) {
     if (n === dirsTicket) error.value = (e as Error).message
@@ -227,6 +231,13 @@ const nativeTarget = computed(() => {
   return nativeChat(directory.value, Number(id), { thread: thread === 'new' ? undefined : thread })
 })
 const indexes = new Map<string, NativeIndex>()
+const transcripts = inject(transcriptKey)!
+function pruneTranscripts(binding: string, sessions: Chat[] = []) {
+  const threads = new Set(sessions.map((s) => s.thread))
+  for (const [key, { session }] of transcripts) {
+    if (key.startsWith(binding + '.') && !threads.has(session.thread)) transcripts.delete(key)
+  }
+}
 const subscriptions = new Map<number, ReturnType<typeof subscribe>>()
 const issues = new Map<number, string>()
 
@@ -285,10 +296,12 @@ function watchDirectory() {
       (page) => {
         issues.delete(id)
         indexes.set(key, page)
+        pruneTranscripts(key, page.sessions)
         presentNative()
       },
       (error) => {
         indexes.delete(key)
+        pruneTranscripts(key)
         issues.set(id, findAgent(id) + ' · ' + error)
         presentNative()
       },
@@ -396,13 +409,14 @@ function openChat(chat: Chat) {
   error.value = ''
 }
 let lastActivity = ''
-function changed(chat: Chat) {
+function changed(chat: Chat, cached = false) {
   if (chat.id !== p.chatId) return
   currentChat.value = chat
   if (chat.directory_id !== p.directoryId) emit('select', chat.id, chat.directory_id)
   const activity = [chat.id, chat.updated_at, chat.state, chat.archived].join('/')
   if (activity !== lastActivity) {
     lastActivity = activity
+    if (cached) return
     loadChats()
     loadDirs()
   }
