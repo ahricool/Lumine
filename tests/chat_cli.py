@@ -112,6 +112,22 @@ def app_server():
             action = actions[-1] if actions else ""
             if "冻结的对话背景" in prompt or "独立评分员" in prompt:
                 action = ""
+            additions = []
+            if action == "LAB_STALE":
+                extra = read()
+                assert extra["method"] == "turn/steer"
+                send(
+                    id=extra["id"],
+                    error={"code": -32602, "message": "Turn is complete"},
+                )
+            if action == "LAB_STEER":
+                for _ in range(2):
+                    extra = read()
+                    assert extra["method"] == "turn/steer"
+                    assert extra["params"]["threadId"] == IDS["threadId"]
+                    assert extra["params"]["expectedTurnId"] == TURN
+                    additions.append(extra["params"]["input"])
+                    send(id=extra["id"], result={"turnId": TURN})
             delay = {"LAB_SLOW": 12, "LAB_DELAY": 1.8}.get(action, 0.08)
             if select.select([sys.stdin], [], [], delay)[0]:
                 return
@@ -146,6 +162,8 @@ def app_server():
                 if action == "LAB_LOST":
                     Path("README.md").write_text(body + "!")
                     sys.exit(1)
+                if additions:
+                    body = " + ".join(a[0]["text"] for a in additions)
                 if action == "LAB_HTML":
                     body = '<img src=x onerror="window.bad=1">[x](javascript:alert(1))'
                 if action == "LAB_APPROVE":
@@ -189,6 +207,7 @@ def app_server():
                     {
                         "items": [
                             {"type": "userMessage", "content": req["params"]["input"]},
+                            *({"type": "userMessage", "content": a} for a in additions),
                             item,
                         ]
                     }

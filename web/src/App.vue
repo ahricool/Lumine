@@ -27,7 +27,7 @@ import Resources from './Resources.vue'
 import Workbench from './Workbench.vue'
 import NewTask from './NewTask.vue'
 import { fmt, kind, when, strategies, type Overview } from './platform'
-import type { Directory, View } from './chat/types'
+import type { Chat, Directory, View } from './chat/types'
 const Studio = defineAsyncComponent(() => import('./chat/Studio.vue'))
 const tabs = [
   { page: 0, title: '总览', icon: LayoutDashboard },
@@ -146,6 +146,16 @@ function selectChat(session: number | string, directory = directoryId.value) {
   chatId.value = session
   directoryId.value = directory
   if (page.value === 6) history.replaceState(null, '', '#sessions' + (session ? '/' + session : ''))
+}
+// A new thread can finish after the workbench unmounts. Keep its draft and
+// pending recovery items with the native ID without changing another selection.
+function threadCreated(chat: Chat, thread: string) {
+  const view = views.get(chat.id)
+  if (!view) return
+  const id = chat.directory_id + '.' + chat.agent_id + '.' + thread
+  views.set(id, view)
+  views.delete(chat.id)
+  if (chatId.value === chat.id) selectChat(id, chat.directory_id)
 }
 function enterChat(id: number) {
   selectChat(id, 0)
@@ -440,6 +450,7 @@ onUnmounted(() => {
         :chat-id="chatId"
         :directory-id="directoryId"
         :views="views"
+        :thread-created="threadCreated"
         @select="selectChat"
         @open="open"
         @hosts="go(1)"

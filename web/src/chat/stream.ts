@@ -1,11 +1,35 @@
 import { account, request } from '../account'
 import { onMounted, onBeforeUnmount, ref } from 'vue'
-import type { Chat, ChatMessage, View } from './types'
+import type { Chat, ChatMessage, Pending } from './types'
 
 export function binding(chat: Chat) {
   return { directory_id: chat.directory_id, agent_id: chat.agent_id }
 }
-export async function sendNative(chat: Chat, pending: NonNullable<View['pending']>) {
+// Buffer the initial burst until the CLI has a turn ID. Keep a single ordered
+// writer even if the conversation component unmounts while the stream is open.
+export function deliver(chat: Chat, pending: Pending) {
+  if (!pending.ready || pending.delivery || pending.failure || !pending.followups.length) return
+  pending.delivery = (async () => {
+    for (const message of pending.followups) {
+      if (message.sent) continue
+      if (!pending.ready) break
+      await request('/native/steer', {
+        ...binding(chat),
+        client_id: pending.client_id,
+        message_id: message.id,
+        content: message.content,
+      })
+      message.sent = true
+    }
+  })()
+    .catch((e) => {
+      pending.failure = (e as Error).message
+    })
+    .finally(() => {
+      pending.delivery = undefined
+    })
+}
+export async function sendNative(chat: Chat, pending: Pending) {
   const uid = account.value!.uid
   const res = await fetch('/api/native/send', {
     method: 'POST',
@@ -34,7 +58,11 @@ export async function sendNative(chat: Chat, pending: NonNullable<View['pending'
       const item = JSON.parse(line)
       if (item.error) throw new Error(item.error)
       if (item.thread) return item.thread as string
-      if (item.prompt) pending.prompt = item.prompt
+      if (item.ready) {
+        if (pending.ready === false) continue
+        pending.ready = true
+        deliver(chat, pending)
+      } else if (item.prompt) pending.prompt = item.prompt
       else if (item.kind === 'text') pending.preview += item.delta
       else pending.tools.push(item.delta)
     }

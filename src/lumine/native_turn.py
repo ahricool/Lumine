@@ -15,7 +15,7 @@ else:
     from project_tools import ProjectError, terminate
 
 
-def command(engine, path, thread):
+def command(engine, path, thread, *, replay=False):
     cli = os.path.expanduser(path)
     if engine == "codex":
         return [cli, "app-server", "--stdio"]
@@ -35,6 +35,8 @@ def command(engine, path, thread):
         "--permission-prompt-tool",
         "stdio",
     ]
+    if replay:
+        args.append("--replay-user-messages")
     if thread:
         args.extend(["--resume", thread])
     return args
@@ -48,6 +50,59 @@ class NativeTurn(project_codex.Transport):
     model = None
     provider = None
     final = ""
+
+    def __init__(self, request, emit):
+        super().__init__(request, emit)
+        self.seen = set()
+        self.acks = {}
+        self.prompts = set()
+        self.replays = set()
+
+    async def ready(self):
+        if self.request.get("native") and self.emit and "steer" not in self.request:
+            self.request["steer"] = self.steer
+            await self.emit("ready", "")
+
+    async def steer(self, message_id, content):
+        # Only the original receive loop reads stdout, including RPC responses.
+        if message_id in self.seen:
+            raise ProjectError("重复的追加请求，请核对原生会话")
+        self.project.check()
+        self.seen.add(message_id)
+        key = self.request["native_id"]
+        text = [{"type": "text", "text": content}]
+        if self.request["engine"] == "codex":
+            ack = self.acks[message_id] = asyncio.get_running_loop().create_future()
+            try:
+                await self.send(
+                    id=message_id,
+                    method="turn/steer",
+                    params={
+                        "threadId": key,
+                        "expectedTurnId": self.turn_id,
+                        "input": text,
+                    },
+                )
+                if not await ack:
+                    raise ProjectError("Codex 未确认追加消息，请核对原生会话")
+            finally:
+                self.acks.pop(message_id, None)
+        elif self.request["engine"] == "agy":
+            rpc_id = 3 + len(self.seen)
+            self.prompts.add(rpc_id)
+            await self.send(
+                jsonrpc="2.0",
+                id=rpc_id,
+                method="session/prompt",
+                params={"sessionId": key, "prompt": text},
+            )
+        else:
+            self.replays.add(message_id)
+            await self.send(
+                type="user",
+                uuid=message_id,
+                message={"role": "user", "content": content},
+            )
 
     @property
     def cwd(self):
@@ -197,7 +252,7 @@ class NativeTurn(project_codex.Transport):
             1,
             "initialize",
             {
-                "clientInfo": {"name": "lumine", "title": "Lumine", "version": "2.6.0"},
+                "clientInfo": {"name": "lumine", "title": "Lumine", "version": "2.7.0"},
                 "capabilities": {"experimentalApi": True},
             },
         )
@@ -228,11 +283,17 @@ class NativeTurn(project_codex.Transport):
                 "input": [{"type": "text", "text": self.request["content"]}],
             },
         )
-        turn = started["turn"]["id"]
+        turn = self.turn_id = started["turn"]["id"]
+        await self.ready()
         while True:
             packet = await self.receive()
             method = packet.get("method")
             p = packet.get("params") or {}
+            if not method and packet.get("id") in self.acks:
+                ack = self.acks[packet["id"]]
+                if not ack.done():
+                    ack.set_result((packet.get("result") or {}).get("turnId") == turn)
+                continue
             if "id" in packet and method:
                 await self.codex_request(packet)
                 continue
@@ -256,11 +317,18 @@ class NativeTurn(project_codex.Transport):
 
     async def agy_rpc(self, n, method, **params):
         await self.send(jsonrpc="2.0", id=n, method=method, params=params)
+        self.prompts.add(n)
+        if method == "session/prompt":
+            await self.ready()
         while True:
             packet = await self.receive()
-            if packet.get("id") == n and "method" not in packet:
+            if packet.get("id") in self.prompts and "method" not in packet:
+                self.prompts.remove(packet["id"])
                 if "error" in packet:
                     raise ProjectError("agy 未完成请求，请检查原生会话和登录状态")
+                # agy can finish the earlier RPC before either answer arrives.
+                if self.prompts and packet["result"].get("stopReason") == "end_turn":
+                    continue
                 return packet["result"]
             p = packet.get("params") or {}
             expected = self.request.get("native_id") or self.request.get("thread")
@@ -358,6 +426,9 @@ class NativeTurn(project_codex.Transport):
             if kind == "system" and packet.get("subtype") == "init":
                 self.identify(packet["session_id"])
                 self.model = packet.get("model")
+                await self.ready()
+            elif kind == "user" and packet.get("isReplay"):
+                self.replays.discard(packet.get("uuid"))
             elif kind == "assistant":
                 self.model = packet["message"].get("model") or self.model
             elif kind == "control_request":
@@ -372,6 +443,9 @@ class NativeTurn(project_codex.Transport):
                         "Claude Code 未完成本轮，请检查原生会话和登录状态"
                     )
                 self.identify(packet["session_id"])
+                # Claude may combine several queued user inputs in one reply.
+                if self.replays:
+                    continue
                 self.final = packet.get("result") or ""
                 return
 
@@ -391,11 +465,22 @@ class NativeTurn(project_codex.Transport):
             else:
                 raise ProjectError("缺少项目目录")
             engine = self.request["engine"]
-            args = command(engine, self.request["path"], self.request.get("thread"))
+            args = command(
+                engine,
+                self.request["path"],
+                self.request.get("thread"),
+                replay=self.request.get("native", False),
+            )
             self.proc = await project_codex.spawn(args, self.cwd)
             try:
                 run = {"codex": self.codex, "agy": self.agy, "claude": self.claude}
-                await run[engine]()
+                try:
+                    await run[engine]()
+                finally:
+                    self.request.pop("steer", None)
+                    for ack in self.acks.values():
+                        if not ack.done():
+                            ack.set_result(False)
                 # Allow hooks and transcript/index writes to finish before reaping.
                 self.proc.stdin.close()
                 async with asyncio.timeout(10):

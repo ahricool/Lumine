@@ -6,7 +6,7 @@ import type { Overview } from '../platform'
 
 import Message from './Message.vue'
 import AgentRequest from './AgentRequest.vue'
-import { binding, sendNative, useConversation } from './stream'
+import { binding, deliver, sendNative, useConversation } from './stream'
 import { type Chat, type View, clientId, label, retryable, uncertain } from './types'
 
 const p = defineProps<{
@@ -15,9 +15,10 @@ const p = defineProps<{
   listedRunning: boolean
   data: Overview
   view: View
+  threadCreated: (chat: Chat, thread: string) => void
   filtered: boolean
 }>()
-const emit = defineEmits<{ sent: [string]; open: [string]; new: [Chat]; changed: [Chat]; reset: [] }>()
+const emit = defineEmits<{ sent: []; open: [string]; new: [Chat]; changed: [Chat]; reset: [] }>()
 const { chat, messages, error, more, paging, busy, sync, older } = useConversation(p.id, p.target, (c) =>
   emit('changed', c),
 )
@@ -27,18 +28,17 @@ const following = ref(true)
 const state = computed(() =>
   p.view.pending || p.listedRunning ? 'running' : chat.value?.state || 'unknown',
 )
-const legacyWorker = computed(() => {
+const workerMinor = computed(() => {
   const link = p.data.hosts.find((h) => h.id === p.target?.host_id)?.link
-  return link && Number(link.version.split('.')[1]) < 5
+  return link ? Number(link.version.split('.')[1]) : undefined
 })
-const disabled = computed(
-  () =>
-    !!error.value ||
-    !p.target ||
-    !!p.target.reason ||
-    busy.value ||
-    state.value === 'running',
-)
+const canAppend = computed(() => (workerMinor.value ?? 0) >= 7)
+const disabled = computed(() => {
+  if (!p.target || p.target.reason) return true
+  const pending = p.view.pending
+  if (pending) return !canAppend.value || pending.ready === false || !!pending.failure
+  return !!error.value || busy.value || state.value === 'running'
+})
 function promptReadme() {
   p.view.draft = '阅读当前项目的 README，总结启动步骤'
   composer.value?.focus()
@@ -55,21 +55,40 @@ async function send() {
   const view = p.view
   const content = view.draft.trim()
   if (disabled.value || !p.target || !content) return
-  view.pending = { client_id: clientId(), content, preview: '', tools: [] }
+  const target = p.target
   view.draft = ''
-  view.issue = ''
   bottom()
-  await nextTick()
-  resize()
+  nextTick(resize)
+  if (view.pending) {
+    view.pending.followups.push({ id: clientId(), content })
+    deliver(target, view.pending)
+    composer.value?.focus()
+    return
+  }
+  view.pending = { client_id: clientId(), content, preview: '', tools: [], followups: [] }
+  const pending = view.pending
+  view.issue = ''
+  let thread: string | undefined
   try {
-    const thread = await sendNative(p.target, view.pending)
-    if (mounted) emit('sent', thread)
+    thread = await sendNative(target, pending)
   } catch (e) {
     view.issue = (e as Error).message
     if (!view.draft) view.draft = content
+    else (view.recovery ??= []).push(content)
   } finally {
+    pending.ready = false
+    await pending.delivery
+    // A successful write to the CLI does not guarantee a transcript entry
+    // after a stop, broken connection or process failure.
+    const recoverable = pending.followups.filter((m) => !thread || !m.sent)
+    if (recoverable.length) {
+      (view.recovery ??= []).push(...recoverable.map((m) => m.content))
+      view.issue ||= pending.failure || '本轮已结束，部分消息未发出。'
+    }
     view.pending = undefined
+    if (thread && !target.thread) p.threadCreated(target, thread)
     if (mounted) {
+      if (thread) emit('sent')
       await sync()
       await nextTick()
       resize()
@@ -77,11 +96,18 @@ async function send() {
     }
   }
 }
+function recover() {
+  if (!p.view.recovery?.length || p.view.draft) return
+  p.view.draft = p.view.recovery.shift()!
+  nextTick(resize)
+  composer.value?.focus()
+}
 async function manage() {
-  if (!p.target) return
-
+  const pending = p.view.pending
+  if (!p.target || !pending) return
+  pending.ready = false
   try {
-    await request('/native/stop', { ...binding(p.target), client_id: p.view.pending?.client_id })
+    await request('/native/stop', { ...binding(p.target), client_id: pending.client_id })
     await sync()
   } catch (e) {
     p.view.issue = (e as Error).message
@@ -207,8 +233,11 @@ defineExpose({ sync })
       <div class="advice" v-if="!target">旧版记录仅供查阅。新对话由主机上的 Agent 保存。</div>
 
       <div class="advice" v-else-if="busy && !view.pending">该目录正在执行调用。</div>
-      <div v-if="target && legacyWorker" class="advice">
+      <div v-if="target && workerMinor !== undefined && workerMinor < 5" class="advice">
         当前 Worker 仍使用旧版工具限制。请管理员更新至 2.5.0 或更高版本，以使用主机上的 Agent 配置。
+      </div>
+      <div v-if="view.pending && workerMinor !== undefined && !canAppend" class="advice">
+        连续发送需要管理员更新 Worker 至 2.7.0 或更高版本。
       </div>
       <div class="timeline-chat" ref="timeline" @scroll.passive="scroll">
         <div ref="contents" class="readable">
@@ -238,6 +267,10 @@ defineExpose({ sync })
             </p>
             <small v-for="(tool, i) in view.pending.tools" :key="i">{{ tool }}<br /></small>
             <p class="live">{{ view.pending.preview || '等待 Agent 回复…' }}</p>
+            <p v-for="m in view.pending.followups" :key="m.id" class="pending-question">
+              {{ m.content }}
+              <small>{{ m.sent ? '已发送' : view.pending.failure ? '未确认' : '待发送' }}</small>
+            </p>
           </template>
         </div>
       </div>
@@ -245,6 +278,11 @@ defineExpose({ sync })
         <button v-if="!following" class="btn jump" @click="bottom"><ArrowDown :size="14" />回到最新</button>
         <div v-if="view.issue" class="error">
           {{ view.issue }}<button @click="view.issue = ''">关闭</button>
+        </div>
+        <div v-if="view.pending?.failure" class="error">{{ view.pending.failure }}</div>
+        <div v-if="view.recovery?.length" class="advice">
+          {{ view.recovery.length }} 条消息未确认，请核对原生记录。
+          <button class="link" :disabled="!!view.draft" @click="recover">取回到空输入框</button>
         </div>
         <AgentRequest
           v-if="view.pending?.prompt"
@@ -264,17 +302,23 @@ defineExpose({ sync })
             rows="1"
             maxlength="16000"
             :disabled="disabled"
-            placeholder="输入消息，Shift + Enter 换行"
+            :placeholder="view.pending && canAppend ? '继续输入，Enter 追加消息' : '输入消息，Shift + Enter 换行'"
             @input="resize"
             @keydown="onKey"
           ></textarea>
           <div class="send-row">
-            <small>主机原生会话 · {{ view.draft.length }} / 16000</small>
+            <small><span v-if="!view.pending">主机原生会话 · </span>{{ view.draft.length }} / 16000</small>
             <button v-if="view.pending" class="btn push" @click="manage">
               <Square :size="13" />停止生成
             </button>
-            <button v-else class="btn primary push" :disabled="disabled || !view.draft.trim()" @click="send">
-              发送<ArrowUp :size="15" />
+            <button
+              v-if="!view.pending || canAppend"
+              class="btn primary"
+              :class="{ push: !view.pending }"
+              :disabled="disabled || !view.draft.trim()"
+              @click="send"
+            >
+              {{ view.pending ? '追加' : '发送' }}<ArrowUp :size="15" />
             </button>
           </div>
         </div>

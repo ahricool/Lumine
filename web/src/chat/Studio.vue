@@ -32,6 +32,7 @@ const p = defineProps<{
   directoryId: number
   chatId: number | string
   views: Map<number | string, View>
+  threadCreated: (chat: Chat, thread: string) => void
 }>()
 const emit = defineEmits<{
   select: [session: number | string, directory: number]
@@ -420,15 +421,6 @@ function create() {
   directoryQuery.value = ''
   openChat(nativeChat(newDir.value, targetAgent.value))
 }
-function sent(thread: string) {
-  if (!nativeTarget.value) return
-  openChat({
-    ...nativeTarget.value,
-    id: p.directoryId + '.' + nativeTarget.value.agent_id + '.' + thread,
-    thread,
-  })
-  loadChats()
-}
 let listPoll: number
 onMounted(() => {
   loadDirs()
@@ -639,7 +631,8 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         :id="p.chatId"
         :target="nativeTarget"
         :listed-running="listedRunning"
-        @sent="sent"
+        :thread-created="threadCreated"
+        @sent="loadChats"
         :data="data"
         :view="chatViews"
         :filtered="outOfScope"
