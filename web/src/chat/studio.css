@@ -149,6 +149,35 @@ main.wrap.studio {
 .side-list .chosen b {
   color: var(--brand);
 }
+.directories article {
+  position: relative;
+}
+.studio .directory-grip {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  width: 34px;
+  height: 34px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.directory-grip + .directory-open b {
+  padding-right: 28px;
+}
+.directories .dragging {
+  opacity: 0.55;
+}
+.dragging .directory-grip {
+  cursor: grabbing;
+  color: var(--brand);
+}
+.directories .drop-before {
+  box-shadow: 0 -3px var(--brand);
+}
+.directories .drop-after {
+  box-shadow: 0 3px var(--brand);
+}
 .session-open,
 .directory-open {
   display: grid;
