@@ -70,6 +70,12 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
 
         target = register(repo)
         assert not post("native/list", **target)["sessions"]
+        # The encrypted relay cannot carry this packet. No turn was dispatched.
+        oversized = post(
+            "native/send", **target, client_id=str(uuid4()), content="字" * 1_000_000
+        )
+        assert "转发容量" in oversized["error"]
+        assert not c.get("/api/native/permits").json()
         token = str(uuid4())
         first = post(
             "native/send", **target, client_id=token, content="UNIQUE_NATIVE_TEXT"
@@ -94,7 +100,7 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
             "unchanged"
         ]
         # Complete requests span several encrypted notifications in both directions.
-        long_text = "原生内容" * 3600
+        long_text = "原生内容" * 5000
         assert (
             post("native/send", **chosen, client_id=str(uuid4()), content=long_text)
             == first
@@ -207,12 +213,12 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
                     control,
                     token=second_prompt["token"],
                     choice="answer",
-                    text="readme",
+                    text=long_text,
                 ),
             )["accepted"]
             assert list(lines)[-1] == first
         assert post("native/read", **chosen)["messages"][-1]["content"].endswith(
-            "decline readme"
+            "decline " + long_text
         )
         assert c.post("/api/native/answer", json=control).status_code == 403
         message = dict(chosen, client_id=str(uuid4()), content="LAB_STEER")
@@ -223,7 +229,7 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
                 target,
                 client_id=message["client_id"],
                 message_id=str(uuid4()),
-                content="one",
+                content=long_text,
             )
             for wrong in (dict(extra, client_id=str(uuid4())), dict(extra, **other)):
                 assert c.post("/api/native/steer", json=wrong).status_code == 403
@@ -242,8 +248,8 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
         assert not c.get("/api/native/permits").json()
         assert c.post("/api/native/steer", json=extra).status_code == 403
         history = post("native/read", **chosen)["messages"]
-        assert [m["content"] for m in history[-4:-1]] == ["LAB_STEER", "one", "two"]
-        assert history[-1]["content"].endswith("one + two")
+        assert [m["content"] for m in history[-4:-1]] == ["LAB_STEER", long_text, "two"]
+        assert history[-1]["content"].endswith(long_text + " + two")
         # Verify the runtime retains only the session permit after a lost write.
         failed = str(uuid4())
         assert "error" in post(

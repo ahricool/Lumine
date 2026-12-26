@@ -636,6 +636,10 @@ def test_rsi_native_directory_and_approval(project, dsn):
         ).status_code
         == 409
     )
+    # Check the actual wire size before consuming a pending prompt.
+    oversized = dict(answer, choice="answer", text="字" * 1_400_000)
+    rejected = c.post("/api/" + path + "/answer", json=oversized)
+    assert rejected.status_code == 409 and "传输容量" in rejected.json()["detail"]
     post(c, path + "/answer", **answer)
     assert c.post("/api/" + path + "/answer", json=answer).status_code == 409
     result = done(c, key)

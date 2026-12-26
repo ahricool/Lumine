@@ -308,14 +308,13 @@ defineExpose({ sync })
             aria-label="输入消息"
             v-model="view.draft"
             rows="1"
-            maxlength="16000"
             :disabled="disabled"
             :placeholder="view.pending && canAppend ? '继续输入，Enter 追加消息' : '输入消息，Shift + Enter 换行'"
             @input="resize"
             @keydown="onKey"
           ></textarea>
           <div class="send-row">
-            <small><span v-if="!view.pending">主机原生会话 · </span>{{ view.draft.length }} / 16000</small>
+            <small><span v-if="!view.pending">主机原生会话 · </span>{{ view.draft.length }} 字符</small>
             <button v-if="view.pending" class="btn push" @click="manage">
               <Square :size="13" />停止生成
             </button>

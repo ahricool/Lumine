@@ -37,7 +37,7 @@ async function answer(choice: 'allow' | 'deny' | 'answer') {
           {{ option }}
         </button>
       </div>
-      <textarea v-model="reply" :disabled="busy" aria-label="回答 Agent" placeholder="输入回答" maxlength="16000" />
+      <textarea v-model="reply" :disabled="busy" aria-label="回答 Agent" placeholder="输入回答" />
     </template>
     <div v-if="error" class="error">{{ error }}</div>
     <div class="choices">
