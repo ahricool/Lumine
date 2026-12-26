@@ -1,10 +1,24 @@
 """Notifications are hints only. The durable queue and event cursor are authoritative."""
 
 import asyncio
+import json
 import logging
 from contextlib import suppress
 
 import psycopg
+
+MAX_RELAY_SIZE = 4_000_000
+
+
+class PacketTooLarge(ValueError):
+    """The message cannot be delivered and has not been sent."""
+
+
+def check_worker_packet(packet):
+    # Match Starlette send_json and the existing worker.py WebSocket max_size.
+    payload = json.dumps(packet, ensure_ascii=False, separators=(",", ":"))
+    if len(payload.encode()) > 4 * 1024**2:
+        raise PacketTooLarge("消息超过 Worker 传输容量，请分段发送")
 
 
 def notify(db, topic):
@@ -94,16 +108,19 @@ class Relay:
             )
         )
 
-    async def deliver(self, store, address, data):
-        import json
+    async def deliver(self, store, address, data, *, to_worker=False):
         from uuid import uuid4
 
         if address in self.routes:
+            if to_worker:
+                check_worker_packet(data)
             self.routes[address].put_nowait(data)
             return
         encoded = self.cipher.encrypt(
             json.dumps([address, data], ensure_ascii=False).encode()
         ).decode()
+        if to_worker and len(encoded) > MAX_RELAY_SIZE:
+            raise PacketTooLarge("消息超过控制中心转发容量，请分段发送")
         prefix = f"rpc:{address}:{uuid4().hex}:"
 
         def send():
@@ -122,13 +139,11 @@ class Relay:
         await asyncio.to_thread(send)
 
     def feed(self, payload):
-        import json
-
         from cryptography.fernet import InvalidToken
 
         try:
             _, address, key, start, total, part = payload.split(":", 5)
-            if address not in self.routes or int(total) > 4_000_000:
+            if address not in self.routes or int(total) > MAX_RELAY_SIZE:
                 return
             if start == "0":
                 self.fragments[address] = (key, "")

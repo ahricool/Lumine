@@ -15,6 +15,7 @@ from .chat_stream import StreamFilter
 from .console import audit
 from .projects import allowed
 from .resources import scrub
+from .signals import PacketTooLarge
 
 router = APIRouter(prefix="/api/native")
 
@@ -33,7 +34,7 @@ class Read(Target):
 
 class Send(Target):
     thread: UUID | None = None
-    content: str = Field(min_length=1, max_length=16000)
+    content: str = Field(min_length=1)
     client_id: UUID
 
 
@@ -43,13 +44,13 @@ class Control(Target):
 
 class Steer(Control):
     message_id: UUID
-    content: str = Field(min_length=1, max_length=16000)
+    content: str = Field(min_length=1)
 
 
 class Answer(Control):
     token: str = Field(pattern="^[0-9a-f]{32}$")
     choice: Literal["allow", "deny", "answer"]
-    text: str = Field("", max_length=16000)
+    text: str = ""
 
 
 def can_control(db, uid, body, link):
@@ -287,7 +288,7 @@ async def exchange(store, uid, body, op, preview=None):
     stream = StreamFilter()
     outcome = {"unknown": True, "error": "Worker 未确认结果，请刷新原生会话核对"}
     try:
-        await relay.deliver(store, link, msg)
+        await relay.deliver(store, link, msg, to_worker=True)
         async with asyncio.timeout(msg["timeout"] + 12):
             while True:
                 try:
@@ -324,6 +325,8 @@ async def exchange(store, uid, body, op, preview=None):
                     )
                     if text:
                         preview.put_nowait({"delta": text, "kind": item["kind"]})
+    except PacketTooLarge as exc:
+        outcome = {"error": str(exc)}
     except (TimeoutError, asyncio.QueueFull):
         pass
     finally:

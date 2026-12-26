@@ -19,6 +19,7 @@ const field = (root, name) => root.getByLabel(name, { exact: true })
 const answer = (page) => page.locator('.chat-message[data-role="assistant"] [data-content]').last()
 const sessionButton = (page, id) => page.locator('[data-session-id="' + id + '"]')
 const composer = (page) => field(page, '输入消息')
+const longMessage = '原生内容'.repeat(5000)
 const get = async (page, path) => {
   const res = await page.request.get(url + '/api/' + path)
   assert.ok(res.ok(), path)
@@ -90,7 +91,7 @@ async function create(page, directory, agent) {
   await dialog.waitFor({ state: 'hidden' })
   await page.waitForURL((url) => url.hash.startsWith('#sessions/' + directory + '.' + agent + '.new'))
 }
-async function send(page, content) {
+async function send(page, content, reply = '') {
   await composer(page).fill(content)
   const response = page.waitForResponse((r) => r.url().endsWith('/api/native/send'))
   await composer(page).press('Enter')
@@ -114,6 +115,9 @@ async function send(page, content) {
     }
     await btn(page, content.includes('deny') ? '拒绝' : '允许本次请求').click()
     await btn(page, 'README.md').click()
+    const input = field(page, '回答 Agent')
+    assert.equal(await input.inputValue(), 'README.md')
+    if (reply) await input.fill(reply)
     await btn(page, '提交回答').click()
   }
   if (content.includes('LAB_DELAY')) {
@@ -228,12 +232,15 @@ try {
   await expectText(answer(p), 'EAST · app')
   assert.equal(nativeReads, 0)
   console.log('checked immediate directory restoration and WebSocket sync')
-  assert.equal(await send(p, 'LAB_APPROVE'), first)
+  const reply = 'README.md ' + longMessage + '回答结束'
+  assert.equal(await send(p, longMessage + ' LAB_APPROVE', reply), first)
   await expectText(answer(p), 'accept README.md')
+  await expectText(answer(p), '回答结束')
   await composer(p).fill('LAB_STEER')
   await composer(p).press('Enter')
   assert.ok(await composer(p).isEnabled())
-  await composer(p).fill('第一条补充')
+  await composer(p).fill(longMessage + '第一条补充')
+  await expectText(p.locator('.send-row small'), '20005 字符')
   await composer(p).press('Enter')
   await composer(p).fill('第二条补充')
   await btn(p, '追加').click()

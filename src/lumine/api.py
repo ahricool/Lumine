@@ -19,7 +19,7 @@ from .provision import Provisioner
 from .resources import Strategy, Tags, scrub
 from .runner import Runner
 from .scheduler import authorize
-from .signals import notify
+from .signals import check_worker_packet, notify
 from .store import STATES, Store, fetch
 
 
@@ -52,7 +52,7 @@ class TaskAnswer(BaseModel):
     request_id: int = Field(gt=0)
     token: str = Field(pattern="^[0-9a-f]{32}$")
     choice: Literal["allow", "deny", "answer"]
-    text: str = Field("", max_length=16000)
+    text: str = ""
 
 
 class Run(BaseModel):
@@ -269,7 +269,8 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     def answer(key: str, body: TaskAnswer, user: User):
         with runner.store.session() as db:
             row = db.execute(
-                """SELECT r.host_id,r.agent_id,r.requirements FROM worker_requests q
+                """SELECT r.host_id,r.agent_id,r.requirements,q.id,q.call_id,q.run_id,q.epoch
+              FROM worker_requests q
               JOIN task_runs r ON r.id=q.run_id JOIN worker_links l ON l.session=q.session AND l.host_id=r.host_id
               WHERE q.id=%s AND r.task_id=%s AND r.owner_id=%s AND q.epoch=r.epoch AND r.state='running'
               AND r.expires>clock_timestamp() AND r.deadline>clock_timestamp()
@@ -291,12 +292,12 @@ def create_app(dsn: str = "", agent: Agent | None = None):
                     agent_id=row["agent_id"],
                 ),
             )
+            reply = scrub(body.model_dump(exclude={"request_id"}))
+            ids = {k: row[k] for k in ("id", "call_id", "run_id", "epoch")}
+            check_worker_packet({"type": "task_answer", **ids, **reply})
             db.execute(
                 "UPDATE worker_requests SET payload=%s WHERE id=%s",
-                (
-                    Jsonb({"answer": scrub(body.model_dump(exclude={"request_id"}))}),
-                    body.request_id,
-                ),
+                (Jsonb({"answer": reply}), body.request_id),
             )
             notify(db, f"host:{row['host_id']}")
         return {"accepted": True}
