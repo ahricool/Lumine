@@ -9,6 +9,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  GripVertical,
   MessageSquare,
   Pencil,
   Plus,
@@ -26,6 +27,7 @@ import DirectoryEditor from './DirectoryEditor.vue'
 import Conversation from './Conversation.vue'
 import { active, clientId, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
 import { subscribe, transcriptKey, type NativeIndex } from './nativeSync'
+import { useDirectoryDrag } from './useDirectoryDrag'
 import './studio.css'
 
 const p = defineProps<{
@@ -100,14 +102,46 @@ const directoryQuery = ref(''),
   archivedDirs = ref(false),
   legacy = ref(typeof p.chatId === 'number' && !!p.chatId)
 const directory = computed(() => directories.value.find((d) => d.id === p.directoryId))
+const orderKey = computed(() => preference + (archivedDirs.value ? '.archivedOrder' : '.directoryOrder'))
+const order = ref<number[]>([])
+watch(
+  orderKey,
+  (key) => {
+    order.value = []
+    try {
+      const ids = JSON.parse(localStorage.getItem(key) || '[]')
+      if (Array.isArray(ids)) order.value = ids.filter(Number.isSafeInteger)
+    } catch {}
+  },
+  { immediate: true },
+)
+const ordered = computed(() => {
+  const rank = new Map(order.value.map((id, i) => [id, i]))
+  const position = (d: Directory) => rank.get(d.id) ?? order.value.length
+  return [...directories.value].sort((a, b) => position(a) - position(b))
+})
 const matched = computed(() =>
-  directories.value.filter(
+  ordered.value.filter(
     (d) =>
       (!host.value || d.host_id === host.value) &&
       (!agent.value || d.agent_ids.includes(agent.value)) &&
       [d.path, d.alias].join(' ').toLowerCase().includes(directoryQuery.value.trim().toLowerCase()),
   ),
 )
+function moveDirectory(from: number, to: number) {
+  const ids = matched.value.map((d) => d.id)
+  if (from === to || from < 0 || to < 0 || from >= ids.length || to >= ids.length) return
+  // Replace only visible slots so filtering never moves unrelated directories.
+  const visibleIds = new Set(ids)
+  ids.splice(to, 0, ...ids.splice(from, 1))
+  let next = 0
+  order.value = ordered.value.map((d) => (visibleIds.has(d.id) ? ids[next++] : d.id))
+  try {
+    localStorage.setItem(orderKey.value, JSON.stringify(order.value))
+  } catch {}
+}
+const { directoryList, drag, startDrag, trackDrag, endDrag, cancelDrag, moveByKey } =
+  useDirectoryDrag(matched, moveDirectory)
 const selected = computed(() => matched.value.find((d) => d.id === p.directoryId))
 const name = (d: Directory) => d.alias || d.path.split('/').at(-1) || d.path
 const currentChat = ref<Chat>()
@@ -543,7 +577,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
 </script>
 <template>
   <ConfirmDialog ref="confirmation" />
-  <div class="studio-inner" @keydown.esc="drawer = ''">
+  <div class="studio-inner" @keydown.esc="drag ? cancelDrag() : (drawer = '')">
     <div class="desk-filters">
       <div class="inline">
         <button
@@ -615,13 +649,33 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
             <X :size="17" />
           </button>
         </div>
-        <div class="side-list">
+        <div ref="directoryList" class="side-list">
           <article
-            v-for="d in matched"
+            v-for="(d, index) in matched"
             :key="d.id"
             :data-directory-id="d.id"
-            :class="{ chosen: p.directoryId === d.id }"
+            :class="{
+              chosen: p.directoryId === d.id,
+              dragging: drag?.from === index,
+              'drop-before': drag?.to === index && index < drag.from,
+              'drop-after': drag?.to === index && index > drag.from,
+            }"
           >
+            <button
+              v-if="matched.length > 1"
+              class="icon-action directory-grip"
+              :aria-label="'调整目录顺序：' + name(d)"
+              title="拖动排序，或按 ↑ ↓ 移动"
+              @pointerdown="startDrag($event, index)"
+              @pointermove="trackDrag"
+              @pointerup="endDrag"
+              @pointercancel="cancelDrag"
+              @lostpointercapture="cancelDrag"
+              @keydown.up.prevent="moveByKey($event, index, -1)"
+              @keydown.down.prevent="moveByKey($event, index, 1)"
+            >
+              <GripVertical :size="16" />
+            </button>
             <button class="directory-open" @click="choose(d)" :title="d.path">
               <b
                 ><FolderOpen v-if="p.directoryId === d.id" :size="16" /><Folder v-else :size="16" />{{
