@@ -2,6 +2,7 @@
 
 import asyncio
 import fcntl
+import hashlib
 import os
 import secrets
 import shutil
@@ -21,10 +22,6 @@ DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 MAX_FILE = 2 * 1024 * 1024
 TOOL_OUTPUT_LIMIT = 48000
 PRIVATE = {".git", ".ssh", ".codex", ".claude", ".claude.json", ".gemini", ".aws", ".gnupg", ".lumine"}
-
-
-def identity(info):
-    return f"{info.st_dev}:{info.st_ino}"
 
 
 def validate(path, write):
@@ -67,12 +64,16 @@ def validate(path, write):
         # Walk the original components with O_NOFOLLOW, including those before "..".
         with descend_root(source) as fd:
             if sys.platform == "darwin":
-                # APFS accepts case aliases; bind the recovered spelling and inode.
+                # APFS accepts case aliases. Use the actual spelling of the path.
                 canonical = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
                 real = Path(os.fsdecode(canonical.split(b"\0", 1)[0]))
-            return {"path": str(real), "identity": identity(os.fstat(fd))}
+            # Protocol 2 and older controllers expect a short, unique identity.
+            return {
+                "path": str(real),
+                "identity": hashlib.sha256(os.fsencode(real)).hexdigest(),
+            }
     except (ValueError, RuntimeError, OSError) as exc:
-        raise ProjectError("目录不存在或不可访问，请重新校验") from exc
+        raise ProjectError("目录不存在或不可访问，请检查路径和权限") from exc
 
 
 def tool_specs(write):
@@ -200,22 +201,18 @@ class Project:
     def __init__(self, target):
         self.write = target["write"]
         self.root = target["path"]
-        self.identity = target["identity"]
         self.observed = {}
         self.specs = tool_specs(self.write)
         self.fields = {s["name"]: set(s["inputSchema"]["required"]) for s in self.specs}
 
     def check(self):
-        current = validate(self.root, self.write)
-        if current["identity"] != self.identity or current["path"] != self.root:
-            raise ProjectError("项目路径或目录身份已改变，请管理员重新校验")
+        if validate(self.root, self.write)["path"] != self.root:
+            raise ProjectError("项目路径已改变，请检查工作目录")
 
     def __enter__(self):
         self.check()
         try:
             with descend_root(self.root) as root:
-                if identity(os.fstat(root)) != self.identity:
-                    raise ProjectError("项目目录已改变，请重新校验")
                 self.fd = os.dup(root)
         except OSError as exc:
             raise ProjectError("无法打开项目目录") from exc
@@ -265,7 +262,9 @@ class Project:
 
                 def verify():
                     self.check()
-                    with descend(self.fd, parts[:-1]) as current:
+                    # Resolve the parent from the live path, even if the open
+                    # project was moved while this file operation was in flight.
+                    with descend_root(Path(self.root).joinpath(*parts[:-1])) as current:
                         if not os.path.samestat(os.fstat(current), os.fstat(parent)):
                             raise ProjectError("文件所在目录已变化，请核对工作区")
 

@@ -91,7 +91,7 @@ def allowed(db, uid, directory, agent):
         if not row["bound"]
         else "Agent 已停用或归档"
         if not spec["enabled"] or spec["archived"]
-        else row["error"] or capability(row, spec.get("engine", "codex"))
+        else capability(row, spec.get("engine", "codex"))
     )
     if reason:
         raise ValueError(reason)
@@ -136,8 +136,8 @@ def verify(db, uid, req, *, admission=False):
     directory = allowed(db, uid, req["directory_id"], req["agent_id"])
     if directory["host_id"] != req["host_id"]:
         raise PermissionError
-    if directory["identity"] != req["directory_identity"]:
-        raise ValueError("目录身份变化，请核对后新建会话")
+    if req.get("directory_path") and req["directory_path"] != directory["path"]:
+        raise ValueError("工作目录路径已变化")
     if (
         admission
         and write
@@ -250,7 +250,7 @@ def directory_list(db, user, archived, key=None):
             dict(
                 data,
                 agent_ids=agents,
-                reason=row["error"] or capability(row),
+                reason=capability(row),
             )
         )
     return scrub(result)
@@ -317,8 +317,8 @@ def save_directory(store, user, body, key, result):
         if not old:
             if (
                 db.execute(
-                    "SELECT FROM work_directories WHERE host_id=%s AND (path=%s OR identity=%s)",
-                    (body.host_id, result["path"], result["identity"]),
+                    "SELECT FROM work_directories WHERE host_id=%s AND path=%s",
+                    (body.host_id, result["path"]),
                 ).fetchone()
                 is not None
             ):
@@ -330,8 +330,8 @@ def save_directory(store, user, body, key, result):
             ).fetchone()["id"]
         db.execute(
             """UPDATE work_directories SET alias=%s,shared=true,users='{}',writable=true,
-                archived=%s,error=CASE WHEN %s THEN '' ELSE error END WHERE id=%s""",
-            (scrub(body.alias.strip()), body.archived, result is not None, key),
+                archived=%s WHERE id=%s""",
+            (scrub(body.alias.strip()), body.archived, key),
         )
         # Preserve the cache for bindings retained during an alias edit.
         db.execute(
@@ -385,23 +385,19 @@ async def recheck(key: int, request: Request, user: Admin):
 
     old = await asyncio.to_thread(load)
     result = await validate_path(store, user["uid"], old["host_id"], old["path"], True)
-    error = result["error"]
-    if not error and (result["identity"], result["path"]) != (
-        old["identity"],
-        old["path"],
-    ):
-        error = "目录身份变化，请核对项目"
 
-    def record():
+    # A failed probe is transient, e.g. an unmounted drive. Never block later calls.
+    def checked():
         with store.session() as db:
             guard_admin(db, user)
             verify_link(db, old["host_id"], result)
-            row = db.execute(
-                "UPDATE work_directories SET error=%s WHERE id=%s AND writable=%s RETURNING archived",
-                (error, key, old["writable"]),
-            ).fetchone()
-            if not row:
-                raise ValueError("授权已变化，请重新校验")
-            return directory_list(db, user, row["archived"], key)[0]
+            if result["error"]:
+                raise ValueError(result["error"])
+            if result["path"] != old["path"]:
+                raise ValueError("工作目录路径已变化")
+            current = directory_list(db, user, old["archived"], key)
+            if not current:
+                raise ValueError("目录状态已变化，请刷新")
+            return current[0]
 
-    return await asyncio.to_thread(record)
+    return await asyncio.to_thread(checked)

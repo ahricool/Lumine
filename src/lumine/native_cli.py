@@ -389,7 +389,7 @@ async def codex(request, key, work):
     )
     try:
         await turn.request_rpc(
-            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.8.1"}}
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.8.2"}}
         )
         await turn.send(method="initialized")
         cursor = None

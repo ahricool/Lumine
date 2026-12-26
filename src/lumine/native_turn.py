@@ -252,7 +252,7 @@ class NativeTurn(project_codex.Transport):
             1,
             "initialize",
             {
-                "clientInfo": {"name": "lumine", "title": "Lumine", "version": "2.8.1"},
+                "clientInfo": {"name": "lumine", "title": "Lumine", "version": "2.8.2"},
                 "capabilities": {"experimentalApi": True},
             },
         )

@@ -325,26 +325,27 @@ def test_invalidated_path_retry_legacy_worker_and_archive(project, dsn):
     post(c, sibling, archived=True)
     assert len(get(c, "sessions?archived=true")["sessions"]) == 1
 
-    # Replacing the path with a different directory must fail even without rechecking.
+    # A missing path fails. Recreating it must not require an admin to unblock it.
     moved = repo.rename(repo.with_name("actual"))
     try:
-        repo.mkdir()
-        (repo / "README.md").write_text("replacement")
         task = talk(c, path, "LAB_READ")
         done(c, task, "failed")
         reply = get(c, path)["messages"][-1]
-        assert "replacement" not in reply["content"]
         assert "目录" in reply["reason"]
-        assert post(c, f"directories/{directory}/validate")["reason"]
+        check = c.post(f"/api/directories/{directory}/validate", json={})
+        assert check.status_code == 409 and "目录" in check.text
+        repo.mkdir()
+        (repo / "README.md").write_text("replacement")
+        post(c, f"tasks/{task}/retry")
+        done(c, task)
     finally:
-        repo.rename(repo.with_name("replacement"))
+        if repo.exists():
+            repo.rename(repo.with_name("replacement"))
         moved.rename(repo)
     assert not post(c, f"directories/{directory}/validate")["reason"]
-    post(c, f"tasks/{task}/retry")
-    done(c, task)
     history = get(c, path)["messages"]
     assert len(history) == 2 and history[-1]["id"] == reply["id"]
-    assert "fixture-README" in history[-1]["content"]
+    assert "replacement" in history[-1]["content"]
     assert c.post(f"/api/tasks/{task}/run", json={}).status_code == 409
 
     # Simulate the health frame produced by protocol 2.0 (no projects capability).

@@ -64,8 +64,16 @@ def test_project_scope_and_replacement(tmp_path, monkeypatch):
     assert data["path"] == str(repo.resolve())
     repo.rename(root / "old")
     repo.mkdir()
+    assert validate(str(repo), False) == data
+    for identity in (data["identity"], "101:12345"):
+        with Project(dict(data, identity=identity, write=False)) as project:
+            assert asyncio.run(project.tool("list_files", {"path": "."})) == ("", True)
+    repo.rmdir()
     with pytest.raises(ProjectError), Project(dict(data, write=False)):
-        pytest.fail("stale directory identity accepted")
+        pytest.fail("missing directory accepted")
+    repo.symlink_to(sibling)
+    with pytest.raises(ProjectError), Project(dict(data, write=False)):
+        pytest.fail("symlink accepted")
 
 
 def test_tool_authorization(tmp_path):
@@ -256,7 +264,8 @@ def test_codex_turn_delivery(tmp_path, monkeypatch, scenario):
     asyncio.run(check())
 
 
-def test_write_conflict_and_directory_swap(tmp_path, monkeypatch):
+@pytest.mark.parametrize("swap_root", [False, True])
+def test_write_conflict_and_directory_swap(tmp_path, monkeypatch, swap_root):
     """A stale read or a renamed parent cannot redirect a pending edit."""
     from lumine import project_tools as tools
 
@@ -287,15 +296,17 @@ def test_write_conflict_and_directory_swap(tmp_path, monkeypatch):
             save = tools.save
 
             def swap(*args):
-                folder.rename(tmp_path / "moved")
-                folder.mkdir()
+                (repo if swap_root else folder).rename(tmp_path / "moved")
+                folder.mkdir(parents=True)
                 file.write_text("outside")
                 return save(*args)
 
             monkeypatch.setattr(tools, "save", swap)
             with pytest.raises(tools.ProjectError):
                 await project.tool("write_file", dict(path, content="fourth"))
-            assert (tmp_path / "moved" / "README.md").read_text() == "third"
+            moved = tmp_path / "moved"
+            source = moved / "sub" if swap_root else moved
+            assert (source / "README.md").read_text() == "third"
             assert file.read_text() == "outside"
 
     asyncio.run(check())

@@ -221,7 +221,7 @@ class Scheduler:
                         for k in (
                             "session_id",
                             "directory_id",
-                            "directory_identity",
+                            "directory_path",
                             "project_write",
                         )
                     }
