@@ -27,7 +27,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.8.1"
+VERSION = "2.8.2"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -228,10 +228,7 @@ async def serve(ws, path, dirs):
                         or active["directory_id"] != msg["directory_id"]
                         or active["agent_id"] != msg["agent_id"]
                         or active["engine"] != msg["engine"]
-                        or any(
-                            active["project"][k] != msg["project"][k]
-                            for k in ("path", "identity")
-                        )
+                        or active["project"]["path"] != msg["project"]["path"]
                         or "steer" not in active
                     ):
                         raise project_tools.ProjectError("本轮已结束或会话已变化")

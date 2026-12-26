@@ -93,8 +93,7 @@ def dispatchable(store, link, msg):
             if (
                 current != link
                 or d["spec"].get("engine", "codex") != msg["engine"]
-                or (d["path"], d["identity"])
-                != (msg["project"]["path"], msg["project"]["identity"])
+                or d["path"] != msg["project"]["path"]
             ):
                 return False
             if msg["op"] in ("answer", "steer"):

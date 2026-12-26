@@ -33,7 +33,7 @@ VIEW = f"""SELECT s.id,s.host_id,s.directory_id,s.agent_id,s.title,s.pinned,s.ar
     CASE WHEN s.archived THEN '会话已归档' WHEN d.archived THEN '目录已归档'
         WHEN da.agent_id IS NULL THEN 'Agent 已解绑'
         WHEN a.config->>'enabled'<>'true' OR a.config->>'archived'='true' THEN 'Agent 已停用或归档'
-        ELSE d.error END reason
+        ELSE '' END reason
     {SCOPE}"""
 
 

@@ -132,7 +132,6 @@ class Runner:
                     raise ValueError("工作目录不属于所选主机")
                 task.update(
                     host_id=directory["host_id"],
-                    directory_identity=directory["identity"],
                     directory_path=directory["path"],
                     project_write=True,
                 )

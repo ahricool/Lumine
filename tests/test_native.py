@@ -69,7 +69,18 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
             )
 
         target = register(repo)
+        # Pre-upgrade rows contain a device/inode pair and may have a cached error.
+        with psycopg.connect(dsn) as db:
+            db.execute(
+                """UPDATE work_directories SET identity='101:12345',
+                error='目录身份变化，请核对项目' WHERE id=%s""",
+                (target["directory_id"],),
+            )
+        repo.rename(root / "previous")
+        repo.mkdir()
         assert not post("native/list", **target)["sessions"]
+        assert not post(f"directories/{target['directory_id']}/validate")["reason"]
+        (repo / "README.md").write_text("readback")
         # The encrypted relay cannot carry this packet. No turn was dispatched.
         oversized = post(
             "native/send", **target, client_id=str(uuid4()), content="字" * 1_000_000
