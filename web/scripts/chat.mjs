@@ -18,6 +18,7 @@ const btn = (root, name) => root.getByRole('button', { name, exact: true })
 const field = (root, name) => root.getByLabel(name, { exact: true })
 const answer = (page) => page.locator('.chat-message[data-role="assistant"] [data-content]').last()
 const sessionButton = (page, id) => page.locator('[data-session-id="' + id + '"]')
+const directoryButton = (page, id) => page.locator('[data-directory-id="' + id + '"] .directory-open')
 const composer = (page) => field(page, '输入消息')
 const longMessage = '原生内容'.repeat(5000)
 const get = async (page, path) => {
@@ -82,7 +83,7 @@ async function add(page, host, folder, alias, workbench = false) {
   return result.id
 }
 async function create(page, directory, agent) {
-  await page.locator('[data-directory-id="' + directory + '"] .directory-open').click()
+  await directoryButton(page, directory).click()
   await btn(field(page, '会话'), '新建会话').click()
   const dialog = page.locator('dialog[open]')
   assert.doesNotMatch(await dialog.innerText(), /允许本次会话写入|只读会话/)
@@ -254,7 +255,21 @@ try {
   await rows.nth(2).waitFor()
   assert.deepEqual(await order(), expected)
   await create(p, eastId, a[0])
-  await capture(p, 1366, '-empty')
+  const draftTitle = p.locator('.conversations .chosen b')
+  assert.equal(await p.locator('.timeline-chat').innerText(), '随时可以开始。')
+  assert.equal(await p.locator('.timeline-chat button, .timeline-chat svg').count(), 0)
+  for (const width of [390, 1366]) {
+    await p.setViewportSize({ width, height: 860 })
+    await capture(p, width, '-empty')
+  }
+  for (const draft of ['', '第一版', '第二版']) {
+    await composer(p).fill(draft)
+    assert.equal(await draftTitle.innerText(), '新会话')
+  }
+  await directoryButton(p, docs).click()
+  await directoryButton(p, eastId).click()
+  assert.equal(await composer(p).inputValue(), '第二版')
+  assert.equal(await draftTitle.innerText(), '新会话')
   await checkHints(p, '账号历史 Token 消耗', '剩余额度')
   await checkMenu(p)
   await composer(p).fill('/compact')
@@ -264,12 +279,18 @@ try {
   await capture(p, 1366, '-status')
   await checkResult(p, '/usage', '123,456')
   assert.doesNotMatch(await p.locator('.command-result').last().innerText(), /剩余/)
+  assert.equal(await p.locator('.welcome').count(), 0)
+  assert.equal(await draftTitle.innerText(), '/usage')
+  await directoryButton(p, docs).click()
+  await directoryButton(p, eastId).click()
+  await expectText(p.locator('.command-result').last(), '123,456')
   await composer(p).fill('输入法选词')
   await composer(p).dispatchEvent('keydown', { key: 'Enter', isComposing: true })
   await composer(p).press('Shift+Enter')
   assert.equal(await composer(p).inputValue(), '输入法选词\n')
   const first = await send(p, '阅读 README ' + marker + ' LAB_DELAY')
   await expectText(answer(p), 'EAST · app')
+  await expectText(sessionButton(p, first).locator('b'), marker)
   await capture(p, 1366)
   await sessionButton(p, first).waitFor()
   // Check both selections before the network can supply any new responses.
@@ -278,12 +299,15 @@ try {
       document.querySelector('[data-directory-id="' + id + '"] .directory-open').click()
       await Promise.resolve()
       await Promise.resolve()
-      return !!document.querySelector('[data-session-id="' + key + '"]')
+      return [
+        !!document.querySelector('[data-session-id="' + key + '"]'),
+        !!document.querySelector('.chat-message[data-role="assistant"]'),
+      ]
     }
     return [await select(to), await select(from)]
   }, [eastId, docs, first])
-  assert.deepEqual(visible, [false, true])
-  await sessionButton(p, first).click()
+  assert.deepEqual(visible, [[false, false], [true, true]])
+  assert.equal(new URL(p.url()).hash, '#sessions/' + first)
   await expectText(answer(p), 'EAST · app')
   assert.equal(nativeReads, 0)
   console.log('checked immediate directory restoration and WebSocket sync')
@@ -360,6 +384,10 @@ try {
   await sessionButton(p, first).click()
   assert.equal(await composer(p).inputValue(), '草稿 A')
   await search.fill('')
+  await directoryButton(p, docs).click()
+  await directoryButton(p, eastId).click()
+  assert.equal(new URL(p.url()).hash, '#sessions/' + first)
+  assert.equal(await composer(p).inputValue(), '草稿 A')
   assert.equal(await send(p, '再次读取'), first)
   await p.locator('.chat-message[data-role="assistant"]').nth(1).waitFor()
   await p.reload()
@@ -442,6 +470,7 @@ try {
   await composer(p).fill('第一个新对话 LAB_STEER')
   await composer(p).press('Enter')
   await expectText(p.locator('.live'), '读取项目文件中')
+  assert.equal(await draftTitle.innerText(), '第一个新对话 LAB_STEER')
   const pendingId = new URL(p.url()).hash.split('/').at(-1)
   await create(p, docs, a[0])
   assert.notEqual(new URL(p.url()).hash.split('/').at(-1), pendingId)
@@ -459,6 +488,9 @@ try {
   await checkHints(p, '剩余额度', '已有会话的模型')
   await checkResult(p, '/usage', 'quota remaining')
   const agy = new URL(p.url()).hash.split('/').at(-1)
+  await create(p, docs, a[1])
+  assert.notEqual(new URL(p.url()).hash.split('/').at(-1), agy)
+  assert.equal(await p.locator('.timeline-chat').innerText(), '随时可以开始。')
   await create(p, docs, a[2])
   await checkHints(p, '估算费用', '模型、会话用量')
   await checkResult(p, '/usage', 'Estimated cost')
@@ -466,8 +498,23 @@ try {
   assert.equal(await p.locator('.command-result table').count(), 1)
   await sessionButton(p, agy).click()
   await expectText(p.locator('.command-result'), 'quota remaining')
+  await sessionButton(p, pendingId).click()
+  assert.equal(await composer(p).inputValue(), '第一个新对话 LAB_STEER')
+  console.log('checked command-only drafts, directory restoration and separate results')
+  // The first reply can finish while another directory is open. Update only
+  // the originating directory's selection from the draft to the native ID.
   await create(p, westId, b[0])
-  await send(p, '异机同名目录')
+  await composer(p).fill('异机同名目录 LAB_DELAY')
+  const background = p.waitForResponse((r) => r.url().endsWith('/api/native/send'))
+  await composer(p).press('Enter')
+  await expectText(p.locator('.live'), '读取项目文件中')
+  await directoryButton(p, docs).click()
+  assert.equal(await composer(p).inputValue(), '第一个新对话 LAB_STEER')
+  const { thread } = JSON.parse((await (await background).text()).trim().split('\n').at(-1))
+  assert.ok(thread)
+  assert.equal(new URL(p.url()).hash, '#sessions/' + pendingId)
+  await directoryButton(p, westId).click()
+  await p.waitForURL('**/*' + thread)
   await expectText(answer(p), 'WEST · app')
   await btn(p, '独立 RSI').click()
   const dialog = p.getByRole('dialog')
@@ -519,6 +566,29 @@ try {
   await expectText(answer(p), 'EAST · app')
   await sessionButton(p, first).waitFor()
   console.log('checked HTTP fallback after WebSocket failure')
+  // Put the real thread on page two without creating 30 additional CLI sessions.
+  await p.routeWebSocket(/\/api\/native\/watch\?/, (ws) => {
+    const params = new URL(ws.url()).searchParams
+    if (params.has('thread')) return ws.connectToServer()
+    const sessions = []
+    if (+params.get('directory_id') === eastId && +params.get('agent_id') === a[0]) {
+      for (let i = 0; i < 30; i++) sessions.push({ thread: 'item-' + i, title: '会话 ' + i })
+      sessions.push({ thread: first.split('.').at(-1), title: marker })
+    }
+    ws.send(JSON.stringify({ sessions }))
+  })
+  await p.goto(url + '/#sessions')
+  await p.reload()
+  await directoryButton(p, eastId).click()
+  await btn(p, '下一页').click()
+  await sessionButton(p, first).click()
+  await expectText(answer(p), 'EAST · app')
+  await directoryButton(p, docs).click()
+  await directoryButton(p, eastId).click()
+  assert.equal(new URL(p.url()).hash, '#sessions/' + first)
+  assert.equal(await p.locator('.conversations .chosen .session-open').getAttribute('data-session-id'), first)
+  await btn(p, '上一页').click()
+  assert.equal(await sessionButton(p, first).count(), 0)
   await p.close()
   const mobile = await enter(390, '#sessions/' + first)
   await expectText(answer(mobile), 'EAST · app')
@@ -543,7 +613,13 @@ try {
   const mobileRows = mobile.locator('[data-directory-id]')
   assert.equal(await mobileRows.first().getAttribute('data-directory-id'), String(original[1]))
   assert.equal(await mobile.locator('.directories .chosen').getAttribute('data-directory-id'), String(eastId))
-  await btn(mobile, '关闭目录').click()
+  await directoryButton(mobile, docs).click()
+  await btn(mobile, '关闭会话').click()
+  await btn(mobile, '展开目录').click()
+  await directoryButton(mobile, eastId).click()
+  assert.equal(new URL(mobile.url()).hash, '#sessions/' + first)
+  assert.equal(await mobile.locator('.shade').count(), 0)
+  await expectText(answer(mobile), 'EAST · app')
   // Simulate an earlier status change on the detail subscription.
   let reportState
   await mobile.routeWebSocket(/\/api\/native\/watch\?.*thread=/, (ws) => {

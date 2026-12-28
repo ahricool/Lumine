@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowDown, ArrowUp, MessagesSquare, Plus, Square } from 'lucide-vue-next'
+import { ArrowDown, ArrowUp, Plus, Square } from 'lucide-vue-next'
 import { request } from '../account'
 import type { Overview } from '../platform'
 
@@ -41,11 +41,6 @@ const disabled = computed(() => {
   if (pending) return pending.command || !canAppend.value || pending.ready === false || !!pending.failure
   return !!error.value || busy.value || state.value === 'running'
 })
-function promptReadme() {
-  p.view.draft = '阅读当前项目的 README，总结启动步骤'
-  composer.value?.focus()
-  nextTick(resize)
-}
 function resize() {
   const el = composer.value
   if (el) {
@@ -334,12 +329,9 @@ defineExpose({ sync })
           <button v-if="more" class="link previous" :disabled="paging" @click="previous">
             加载更早的消息
           </button>
-          <div v-if="target && !target.thread && !view.pending && !view.results?.length" class="welcome">
-            <MessagesSquare :size="32" class="accent" />
-            <h2>{{ chat.title }}</h2>
-            <p>首条消息发出后，{{ chat.agent_name }} 会在主机上创建会话。</p>
-            <button class="btn" @click="promptReadme">阅读 README，总结启动步骤</button>
-          </div>
+          <p v-if="target && !target.thread && !view.pending && !view.results?.length" class="welcome">
+            随时可以开始。
+          </p>
           <CommandResults :rows="results.get(0)" />
           <template v-for="(m, i) in messages" :key="m.id">
             <Message
@@ -532,11 +524,8 @@ defineExpose({ sync })
 }
 .welcome {
   text-align: center;
+  color: var(--muted);
   margin: clamp(24px, 10vh, 150px) 0 0;
-}
-.welcome h2 {
-  font-size: 19px;
-  margin: 10px 0;
 }
 .input-area {
   position: relative;

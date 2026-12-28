@@ -43,6 +43,8 @@ const route = initial?.[1] || ''
 const chatId = ref<string | number>(route.includes('.') ? route : Number(route))
 const directoryId = ref(route.includes('.') ? Number(route.split('.')[0]) : 0)
 const views = reactive(new Map<string | number, View>())
+const lastChats = new Map<number, Chat['id']>()
+if (directoryId.value) lastChats.set(directoryId.value, chatId.value)
 // Session.vue keys App by account. Never persist message content in browser storage.
 provide(transcriptKey, new Map())
 const page = ref(initial ? 6 : initialTask ? 3 : 0),
@@ -145,7 +147,16 @@ async function list() {
     error.value = (e as Error).message
   }
 }
+function previousChat(d: Directory, agent?: number | '') {
+  const id = lastChats.get(d.id)
+  if (!id) return 0
+  if (typeof id === 'number') return agent ? 0 : id
+  const agentId = Number(id.split('.')[1])
+  if (d.reason || d.archived || !d.agent_ids.includes(agentId) || (agent && agentId !== agent)) return 0
+  return id
+}
 function selectChat(session: number | string, directory = directoryId.value) {
+  if (directory && session) lastChats.set(directory, session)
   chatId.value = session
   directoryId.value = directory
   if (page.value === 6) history.replaceState(null, '', '#sessions' + (session ? '/' + session : ''))
@@ -158,6 +169,7 @@ function threadCreated(chat: Chat, thread: string) {
   const id = chat.directory_id + '.' + chat.agent_id + '.' + thread
   views.set(id, view)
   views.delete(chat.id)
+  if (lastChats.get(chat.directory_id) === chat.id) lastChats.set(chat.directory_id, id)
   if (chatId.value === chat.id) selectChat(id, chat.directory_id)
 }
 function enterChat(id: number) {
@@ -165,7 +177,7 @@ function enterChat(id: number) {
   go(6)
 }
 function enterDirectory(d: Directory) {
-  selectChat(0, d.id)
+  selectChat(previousChat(d), d.id)
   go(6)
 }
 function go(n: number) {
@@ -448,6 +460,7 @@ onUnmounted(() => {
         :data="data"
         :chat-id="chatId"
         :directory-id="directoryId"
+        :previous-chat="previousChat"
         :views="views"
         :thread-created="threadCreated"
         @select="selectChat"
