@@ -33,6 +33,7 @@ class Signals:
         self.pages = {}
         self.relay = Relay()
         self.native_jobs = set()
+        self.closing = False
 
     def start(self):
         self.listener = asyncio.create_task(self.listen())

@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from . import native_cache, slash
@@ -58,7 +59,7 @@ def can_control(db, uid, body, link):
         db.execute(
             """SELECT 1 FROM native_permits WHERE id=%s AND owner_id=%s
         AND directory_id=%s AND agent_id=%s AND link=%s
-        AND sent AND NOT uncertain AND expires>now()""",
+        AND sent AND NOT uncertain AND NOT stopping AND expires>now()""",
             (body.client_id, uid, body.directory_id, body.agent_id, link),
         ).fetchone()
     )
@@ -67,7 +68,7 @@ def can_control(db, uid, body, link):
 def target(db, uid, body):
     d = allowed(db, uid, body.directory_id, body.agent_id)
     link = db.execute(
-        "SELECT session,version FROM worker_links WHERE host_id=%s FOR SHARE",
+        "SELECT session,version,connection,instance FROM worker_links WHERE host_id=%s FOR SHARE",
         (d["host_id"],),
     ).fetchone()
     if not link:
@@ -78,10 +79,12 @@ def target(db, uid, body):
     if isinstance(body, Steer) and minor < 7:
         raise ValueError("连续发送需要管理员手动更新 Worker 至 2.7.0 或更高版本")
     d["worker_minor"] = minor
+    d["route"] = link["connection"] or link["session"]
+    d["supervised"] = bool(link["instance"])
     return d, link["session"]
 
 
-def dispatchable(store, link, msg):
+def dispatchable(store, link, msg, connection):
     """Recheck at the process holding the authenticated Worker, including after a relay delay."""
     if msg["type"] == "native_stop":
         return True
@@ -92,6 +95,7 @@ def dispatchable(store, link, msg):
             d, current = target(db, uid, body)
             if (
                 current != link
+                or d["route"] != connection
                 or d["spec"].get("engine", "codex") != msg["engine"]
                 or d["path"] != msg["project"]["path"]
             ):
@@ -106,12 +110,13 @@ def dispatchable(store, link, msg):
             if msg["op"] == "send":
                 return bool(
                     db.execute(
-                        """UPDATE native_permits SET sent=true
+                        """UPDATE native_permits SET sent=true, rpc_id=%s
                     WHERE id=%s AND owner_id=%s AND directory_id=%s AND agent_id=%s
                     AND engine=%s AND thread IS NOT DISTINCT FROM %s::uuid
                     AND link=%s AND NOT sent AND NOT uncertain AND expires>now()
                     RETURNING id""",
                         (
+                            msg["id"] if d["supervised"] else None,
                             msg["client_id"],
                             uid,
                             body.directory_id,
@@ -240,7 +245,62 @@ def prepare(store, uid, body, op):
             timeout=d["spec"]["seconds"] if op == "send" else 25,
             **body.model_dump(mode="json"),
         )
-        return link, packet
+        return link, d["route"], d["supervised"], packet
+
+
+def record(link, msg):
+    """Commit a supervised receipt even if the original HTTP process is gone."""
+    data = msg["data"]
+    thread = data.get("thread") or (
+        data.get("delta") if data.get("kind") == "ready" else None
+    )
+    if thread:
+        thread = UUID(thread)
+    with link.store.session() as db:
+        if thread:
+            db.execute("SELECT pg_advisory_xact_lock(70701)")
+        if not link.current(db):
+            return None
+        row = db.execute(
+            """SELECT * FROM native_permits WHERE id=%s AND link=%s AND host_id=%s
+               AND rpc_id=%s AND sent FOR UPDATE""",
+            (msg["client_id"], link.session, link.host, msg["id"]),
+        ).fetchone()
+        if not row:
+            return False
+        if thread and row["thread"] != thread:
+            if (
+                row["thread"]
+                or db.execute(
+                    """SELECT 1 FROM native_permits WHERE directory_id=%s AND engine=%s AND thread=%s""",
+                    (row["directory_id"], row["engine"], thread),
+                ).fetchone()
+            ):
+                db.execute(
+                    "UPDATE native_permits SET uncertain=true WHERE id=%s", (row["id"],)
+                )
+                return False
+            db.execute(
+                "UPDATE native_permits SET thread=%s WHERE id=%s", (thread, row["id"])
+            )
+        if "prompt" in data:
+            db.execute(
+                "UPDATE native_permits SET prompt=%s WHERE id=%s",
+                (Jsonb(scrub(data["prompt"])), row["id"]),
+            )
+        elif "delta" not in data:
+            body = Target(directory_id=row["directory_id"], agent_id=row["agent_id"])
+            native_cache.invalidate(db, body, thread or row["thread"])
+            if data.get("unknown") or not (
+                thread or data.get("error") or isinstance(data.get("output"), str)
+            ):
+                db.execute(
+                    "UPDATE native_permits SET uncertain=true,prompt=NULL WHERE id=%s",
+                    (row["id"],),
+                )
+            else:
+                db.execute("DELETE FROM native_permits WHERE id=%s", (row["id"],))
+        return True
 
 
 def finish(store, uid, body, link, outcome):
@@ -253,7 +313,7 @@ def finish(store, uid, body, link, outcome):
                     if outcome.get("unknown")
                     else "DELETE FROM native_permits"
                 )
-                + " WHERE id=%s AND link=%s AND owner_id=%s",
+                + " WHERE id=%s AND link=%s AND owner_id=%s AND rpc_id IS NULL",
                 (body.client_id, link, uid),
             )
     with store.session() as db:
@@ -270,49 +330,91 @@ def finish(store, uid, body, link, outcome):
 @router.get("/permits")
 def permits(request: Request, user: User):
     with request.app.state.store.session() as db:
-        return db.execute(
+        rows = db.execute(
             """SELECT p.id,p.directory_id,p.agent_id,p.thread,
+          CASE WHEN p.owner_id=%s AND NOT p.uncertain AND NOT p.stopping THEN p.prompt END AS prompt,
           (p.uncertain OR p.expires<now() OR l.session IS NULL) AS review
           FROM native_permits p LEFT JOIN worker_links l ON p.link=l.session
           WHERE owner_id=%s OR %s""",
-            (user["uid"], user["role"] == "admin"),
+            (user["uid"], user["uid"], user["role"] == "admin"),
         ).fetchall()
+        for row in rows:
+            if not row["prompt"] or row["review"]:
+                row.pop("prompt")
+            else:
+                try:
+                    target(
+                        db,
+                        user["uid"],
+                        Target(
+                            directory_id=row["directory_id"], agent_id=row["agent_id"]
+                        ),
+                    )
+                except (PermissionError, ValueError):
+                    row.pop("prompt")
+        return rows
 
 
-def alive(store, link):
+def live_route(store, link, msg):
+    """A sent turn may still finish offline. Other RPCs belong to one socket."""
     with store.session() as db:
-        return (
-            db.execute(
-                "SELECT 1 FROM worker_links WHERE session=%s AND heartbeat>now()-interval '20 seconds'",
-                (link,),
+        row = db.execute(
+            """SELECT coalesce(connection,session) route, heartbeat>now()-interval '20 seconds' online
+               FROM worker_links WHERE session=%s""",
+            (link,),
+        ).fetchone()
+        if not row:
+            return None
+        if msg["op"] == "send":
+            permit = db.execute(
+                """SELECT sent, rpc_id FROM native_permits WHERE id=%s AND link=%s
+                    AND NOT uncertain AND expires>now()""",
+                (msg["client_id"], link),
             ).fetchone()
-            is not None
-        )
+            if not permit:
+                return None
+            if permit["sent"] and permit["rpc_id"] == msg["id"]:
+                return link
+        return row["route"] if row["online"] else None
 
 
 async def exchange(store, uid, body, op, preview=None):
-    link, msg = await asyncio.to_thread(prepare, store, uid, body, op)
+    link, route, supervised, msg = await asyncio.to_thread(
+        prepare, store, uid, body, op
+    )
     relay = store.signals.relay
-    address = link + "." + msg["id"]
+    address = (link if op == "send" else route) + "." + msg["id"]
     queue = relay.routes[address] = asyncio.Queue()
     stream = StreamFilter()
     outcome = {"unknown": True, "error": "Worker 未确认结果，请刷新原生会话核对"}
     try:
-        await relay.deliver(store, link, msg, to_worker=True)
+        await relay.deliver(store, route, msg, to_worker=True)
         async with asyncio.timeout(msg["timeout"] + 12):
             while True:
                 try:
                     item = await asyncio.wait_for(queue.get(), 3)
                 except TimeoutError:
-                    if not await asyncio.to_thread(alive, store, link):
+                    current = await asyncio.to_thread(live_route, store, link, msg)
+                    if not current:
                         break
+                    if current != route and not (op == "send" and current == link):
+                        # Only the single-use answer token can be retried. Never
+                        # replay sends or follow-ups on an ambiguous handoff.
+                        if op != "answer" or not supervised:
+                            break
+                        relay.remove(address)
+                        route = current
+                        address = route + "." + msg["id"]
+                        relay.routes[address] = queue
+                        await relay.deliver(store, route, msg, to_worker=True)
                     continue
                 if item.get("kind") == "ready" and op == "send":
                     if not body.thread and item.get("delta"):
                         thread = UUID(item["delta"])
-                        await asyncio.to_thread(
-                            bind_thread, store, uid, body, link, thread
-                        )
+                        if not supervised:
+                            await asyncio.to_thread(
+                                bind_thread, store, uid, body, link, thread
+                            )
                         body.thread = thread
                     await preview.put(
                         {
@@ -539,6 +641,12 @@ async def answer(request: Request, user: User, body: Answer):
     result = await exchange(request.app.state.store, user["uid"], body, "answer")
     if not result.get("accepted"):
         raise ValueError("请求已失效，请核对当前会话")
+    with request.app.state.store.session() as db:
+        db.execute(
+            """UPDATE native_permits SET prompt=NULL WHERE id=%s AND owner_id=%s
+                      AND prompt->>'token'=%s""",
+            (body.client_id, user["uid"], body.token),
+        )
     return {"accepted": True}
 
 
@@ -548,8 +656,8 @@ async def stop(request: Request, user: User, body: Control):
     with store.session() as db:
         d, link = target(db, user["uid"], body)
         row = db.execute(
-            """SELECT 1 FROM native_permits WHERE id=%s AND directory_id=%s AND agent_id=%s
-            AND link=%s AND (owner_id=%s OR %s)""",
+            """UPDATE native_permits SET stopping=true WHERE id=%s AND directory_id=%s AND agent_id=%s
+            AND link=%s AND (owner_id=%s OR %s) RETURNING id""",
             (
                 body.client_id,
                 body.directory_id,
@@ -562,7 +670,7 @@ async def stop(request: Request, user: User, body: Control):
         if row is None:
             raise PermissionError
     await store.signals.relay.deliver(
-        store, link, {"type": "native_stop", "id": str(body.client_id)}
+        store, d["route"], {"type": "native_stop", "id": str(body.client_id)}
     )
     return {"requested": True}
 

@@ -102,6 +102,20 @@ def stream():
         assert "不使用任何工具" not in prompt and "Use no tools" not in prompt
         with Path("native-rsi.txt").open("a") as log:
             log.write("A" if acp else "C")
+        if acp and prompt == "LAB_RECONNECT":
+            output(
+                method="session/request_permission",
+                id=77,
+                params={
+                    "sessionId": key,
+                    "toolCall": {"title": "check resume"},
+                    "options": [
+                        {"optionId": "yes", "kind": "allow_once", "name": "once"}
+                    ],
+                },
+            )
+            assert json.loads(input())["result"]["outcome"]["optionId"] == "yes"
+            Path("approved").write_text(key)
         if "独立评分员" in prompt:
             answer = json.dumps({"score": 80, "feedback": "good"})
         elif "探索策略设计者" in prompt:

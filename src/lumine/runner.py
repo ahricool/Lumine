@@ -154,6 +154,7 @@ class Runner:
             self.background = asyncio.create_task(self.dispatch())
 
     async def close(self):
+        self.store.signals.closing = True
         if self.background:
             self.background.cancel()
             await asyncio.gather(self.background, return_exceptions=True)

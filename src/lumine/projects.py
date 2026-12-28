@@ -195,7 +195,8 @@ async def validate_path(store, uid, host_id, path, write):
     def read():
         with store.session() as db:
             row = db.execute(
-                "SELECT result,session FROM directory_checks WHERE id=%s", (key,)
+                "SELECT result,connection AS session FROM directory_checks JOIN worker_links USING(session) WHERE id=%s",
+                (key,),
             ).fetchone()
             if not row:
                 raise ValueError("Worker 连接已变化，请重新校验")
@@ -264,7 +265,7 @@ def listing(request: Request, user: User, archived: bool = False):
 
 def verify_link(db, host_id, result):
     if not db.execute(
-        "SELECT 1 FROM worker_links WHERE host_id=%s AND session=%s FOR SHARE",
+        "SELECT 1 FROM worker_links WHERE host_id=%s AND connection=%s FOR SHARE",
         (host_id, result["session"]),
     ).fetchone():
         raise ValueError("Worker 连接已变化，请重新校验")

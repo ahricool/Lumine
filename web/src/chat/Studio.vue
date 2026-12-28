@@ -25,6 +25,8 @@ import { nativeSessions, when } from '../platform'
 import { account, request } from '../account'
 import DirectoryEditor from './DirectoryEditor.vue'
 import Conversation from './Conversation.vue'
+import AgentRequest from './AgentRequest.vue'
+import type { AgentPrompt } from './types'
 import { active, clientId, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
 import { subscribe, transcriptKey, type NativeIndex } from './nativeSync'
 import { useDirectoryDrag } from './useDirectoryDrag'
@@ -238,6 +240,7 @@ interface Permit {
   directory_id: number
   thread?: string
   review: boolean
+  prompt?: AgentPrompt
 }
 const permits = ref<Permit[]>([])
 async function loadPermits() {
@@ -635,7 +638,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
     </div>
     <div v-if="error" class="error">{{ error }}<button @click="refresh">刷新</button></div>
     <div
-      class="error"
+      class="error permit"
       v-for="call in permits.filter(
         (x) => x.review || !Array.from(p.views.values()).some((v) => v.pending?.client_id === x.id),
       )"
@@ -645,6 +648,14 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
       {{ directories.find((d) => d.id === call.directory_id)?.path || '目录 #' + call.directory_id }} ·
       {{ callLabel(call) }} ·
       {{ call.review ? '上次调用结果待核对' : '执行中' }}
+      <AgentRequest
+        v-if="call.prompt"
+        :key="call.prompt.token"
+        :prompt="call.prompt"
+        endpoint="/native/answer"
+        :binding="{ directory_id: call.directory_id, agent_id: call.agent_id, client_id: call.id }"
+        @accepted="loadPermits"
+      />
       <button class="link" @click="release(call)">{{ call.review ? '确认已终止' : '停止该调用' }}</button>
     </div>
     <div class="desk panel">

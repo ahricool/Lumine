@@ -315,6 +315,28 @@ try {
   assert.equal(await send(p, longMessage + ' LAB_APPROVE', reply), first)
   await expectText(answer(p), 'accept README.md')
   await expectText(answer(p), '回答结束')
+  // Recover an outstanding approval even when the original stream is gone.
+  await composer(p).fill('LAB_APPROVE')
+  await composer(p).press('Enter')
+  await expectText(p.locator('.agent-prompt'), 'echo hello')
+  await p.reload()
+  const recovered = p.locator('.permit .agent-prompt')
+  await expectText(recovered, 'echo hello')
+  for (const width of [390, 1366]) {
+    await p.setViewportSize({ width, height: 860 })
+    for (const colorScheme of ['light', 'dark']) {
+      await p.emulateMedia({ colorScheme })
+      await btn(recovered, '拒绝').scrollIntoViewIfNeeded()
+      assert.equal(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0)
+      const box = await btn(recovered, '拒绝').boundingBox()
+      assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y + box.height <= 860)
+    }
+  }
+  await btn(recovered, '拒绝').click()
+  await btn(recovered, 'README.md').click()
+  await btn(recovered, '提交回答').click()
+  await recovered.waitFor({ state: 'hidden' })
+  await expectText(answer(p), 'decline README.md')
   await composer(p).fill('LAB_STEER')
   await composer(p).press('Enter')
   assert.ok(await composer(p).isEnabled())
