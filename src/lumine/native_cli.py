@@ -15,12 +15,13 @@ from pathlib import Path
 from uuid import UUID
 
 if __package__:
-    from . import cli_turn, native_turn, project_codex
+    from . import cli_turn, native_turn, project_codex, slash
     from .project_tools import Project, ProjectError, terminate
 else:
     import cli_turn
     import native_turn
     import project_codex
+    import slash
     from project_tools import Project, ProjectError, terminate
 
 
@@ -171,6 +172,19 @@ def claude(root, key=None):
                             x["text"] for x in text if x.get("type") == "text"
                         )
                     if isinstance(text, str) and text:
+                        # Claude emits its own compaction summary and terminal
+                        # markup as synthetic user rows. They are not prompts.
+                        if r.get("isCompactSummary") or (
+                            r["type"] == "user"
+                            and not r.get("promptSource")
+                            and text.startswith(
+                                (
+                                    "<command-name>/compact</command-name>",
+                                    "<local-command-stdout>Compacted ",
+                                )
+                            )
+                        ):
+                            continue
                         m = message(r["type"], text, r.get("timestamp"))
                         if not m["content"].strip():
                             continue
@@ -389,7 +403,7 @@ async def codex(request, key, work):
     )
     try:
         await turn.request_rpc(
-            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.8.2"}}
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.9.0"}}
         )
         await turn.send(method="initialized")
         cursor = None
@@ -575,6 +589,13 @@ async def perform(msg, path, stop, emit, executing):
     if engine not in ("agy", "claude", "codex"):
         raise ProjectError("未知 CLI")
     request = dict(msg, path=cli_turn.binary(engine, path), native=True)
+    if request["op"] == "send":
+        try:
+            request["slash"] = slash.parse(
+                engine, request["content"], request.get("thread")
+            )
+        except ValueError as exc:
+            raise ProjectError(str(exc)) from exc
     if request["op"] != "send" or request.get("thread"):
         with (
             Project(request["project"]) as project,
@@ -590,7 +611,15 @@ async def perform(msg, path, stop, emit, executing):
     target = msg["client_id"]
     executing[target] = request
     try:
-        await native_turn.execute(request, emit, stop)
+        if request["slash"] == "/help":
+            return {
+                "output": "\n".join(
+                    f"{k}　{v}" for k, v in slash.COMMANDS[engine].items()
+                )
+            }
+        output = await native_turn.execute(request, emit, stop)
+        if request["slash"]:
+            return {"output": output}
     finally:
         executing.pop(target, None)
     key = request.get("native_id")

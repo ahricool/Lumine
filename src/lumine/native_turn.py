@@ -8,10 +8,11 @@ from contextlib import ExitStack
 from uuid import UUID
 
 if __package__:
-    from . import project_codex
+    from . import project_codex, slash
     from .project_tools import ProjectError, terminate
 else:
     import project_codex
+    import slash
     from project_tools import ProjectError, terminate
 
 
@@ -53,12 +54,36 @@ class NativeTurn(project_codex.Transport):
 
     def __init__(self, request, emit):
         super().__init__(request, emit)
+        self.slash = request.get("slash")
+        self.usage = None
+        self.agy_commands = None
         self.seen = set()
         self.acks = {}
         self.prompts = set()
         self.replays = set()
 
+    async def receive(self):
+        packet = await super().receive()
+        if self.slash and packet.get("method") == "thread/tokenUsage/updated":
+            params = packet["params"]
+            if (
+                self.request.get("thread")
+                and params.get("threadId") == self.request["thread"]
+            ):
+                self.usage = params.get("tokenUsage")
+        if self.slash and packet.get("method") == "session/update":
+            params = packet["params"]
+            update = params["update"]
+            if (
+                params.get("sessionId") == self.request.get("thread")
+                and update["sessionUpdate"] == "available_commands_update"
+            ):
+                self.agy_commands = {c["name"] for c in update["availableCommands"]}
+        return packet
+
     async def ready(self):
+        if self.slash:
+            return
         if self.request.get("native") and self.emit and "steer" not in self.request:
             self.request["steer"] = self.steer
             await self.emit("ready", self.request["native_id"])
@@ -252,17 +277,22 @@ class NativeTurn(project_codex.Transport):
             1,
             "initialize",
             {
-                "clientInfo": {"name": "lumine", "title": "Lumine", "version": "2.8.2"},
+                "clientInfo": {"name": "lumine", "title": "Lumine", "version": "2.9.0"},
                 "capabilities": {"experimentalApi": True},
             },
         )
         await self.send(method="initialized")
+        if self.slash == "/usage":
+            self.final = await slash.codex_usage(self)
+            return
         params = {"cwd": self.cwd}
         resume = self.request.get("thread")
         if resume:
             params.update(threadId=resume, excludeTurns=True)
             if self.request.get("legacy_codex"):
                 params.update(await self.legacy_defaults())
+        elif self.slash:
+            params["ephemeral"] = True
         thread = await self.request_rpc(
             2, "thread/resume" if resume else "thread/start", params
         )
@@ -273,6 +303,12 @@ class NativeTurn(project_codex.Transport):
         self.identify(key)
         if self.project:
             self.project.check()
+        if self.slash:
+            if self.slash == "/compact":
+                self.final = await slash.compact(self, key)
+            else:
+                self.final = await slash.codex_info(self, thread, key)
+            return
         self.changes = {}
         self.sent = True
         started = await self.request_rpc(
@@ -347,7 +383,7 @@ class NativeTurn(project_codex.Transport):
                     and update["content"]["type"] == "text"
                 ):
                     text = update["content"]["text"]
-                    if self.request.get("native_rsi"):
+                    if self.slash or self.request.get("native_rsi"):
                         self.final += text
                     if self.emit:
                         await self.emit("text", text)
@@ -385,15 +421,70 @@ class NativeTurn(project_codex.Transport):
         self.identify(key)
         if self.project:
             self.project.check()
+        if self.slash == "/model":
+            self.final = f"当前模型　{self.model or '未知'}"
+            return
+        if self.slash:
+            # agy announces commands immediately after session/load. Older
+            # versions may treat /usage as an ordinary prompt instead.
+            try:
+                async with asyncio.timeout(5):
+                    while self.agy_commands is None:
+                        await self.receive()
+            except TimeoutError:
+                raise ProjectError("agy 未提供命令列表，请检查 CLI 版本") from None
+            if "usage" not in self.agy_commands:
+                raise ProjectError("当前 agy 不支持 /usage，请更新 CLI")
         self.sent = True
         result = await self.agy_rpc(
             3,
             "session/prompt",
             sessionId=key,
-            prompt=[{"type": "text", "text": self.request["content"]}],
+            prompt=[
+                {
+                    "type": "text",
+                    "text": "/usage" if self.slash else self.request["content"],
+                }
+            ],
         )
         if result.get("stopReason") != "end_turn":
             raise ProjectError("agy 提前结束，请核对原生会话")
+
+    def agy_args(self):
+        # ACP starts a session even for a quota lookup. Use the stateless
+        # subcommand before the first turn. Compact only the verified UUID.
+        cli = os.path.expanduser(self.request["path"])
+        if self.slash == "/compact":
+            return [
+                cli,
+                "--conversation",
+                self.request["thread"],
+                "--output-format",
+                "json",
+                "-p",
+                "/compact",
+            ]
+        if self.slash == "/model":
+            return [cli, "--output-format", "json", "-p", "/model"]
+        return [cli, "usage", "--json"]
+
+    async def agy_command(self):
+        raw, _ = await self.proc.communicate()
+        if self.proc.returncode:
+            raise ProjectError("agy 命令失败，请检查版本、登录和会话状态")
+        result = json.loads(raw)
+        if result.get("status") != "SUCCESS":
+            raise ProjectError("agy 未完成命令")
+        self.final = result.get("response") or ""
+        if self.slash == "/compact":
+            self.identify(result.get("conversation_id"))
+            if not self.final.strip():
+                self.final = "agy 已完成上下文压缩。"
+        elif (
+            self.slash == "/model"
+            and (result.get("command") or {}).get("name") != "model"
+        ):
+            raise ProjectError("agy 未返回模型信息")
 
     async def claude_request(self, packet):
         req = packet["request"]
@@ -416,10 +507,14 @@ class NativeTurn(project_codex.Transport):
         await self.send(type="control_response", response=response)
 
     async def claude(self):
+        compacted = False
         self.sent = True
-        await self.send(
-            type="user", message={"role": "user", "content": self.request["content"]}
+        content = (
+            "/usage"
+            if self.slash == "/status"
+            else self.slash or self.request["content"]
         )
+        await self.send(type="user", message={"role": "user", "content": content})
         while True:
             packet = await self.receive()
             kind = packet.get("type")
@@ -429,7 +524,14 @@ class NativeTurn(project_codex.Transport):
                 await self.ready()
             elif kind == "user" and packet.get("isReplay"):
                 self.replays.discard(packet.get("uuid"))
-            elif kind == "assistant":
+            elif (
+                self.slash == "/compact"
+                and kind == "system"
+                and packet.get("subtype") == "compact_boundary"
+            ):
+                self.identify(packet["session_id"])
+                compacted = True
+            elif kind == "assistant" and not self.slash:
                 self.model = packet["message"].get("model") or self.model
             elif kind == "control_request":
                 await self.claude_request(packet)
@@ -447,6 +549,8 @@ class NativeTurn(project_codex.Transport):
                 if self.replays:
                     continue
                 self.final = packet.get("result") or ""
+                if self.slash == "/compact" and compacted and not self.final.strip():
+                    self.final = "Claude Code 已压缩上下文。"
                 return
 
     async def run(self):
@@ -470,8 +574,21 @@ class NativeTurn(project_codex.Transport):
                 self.request.get("thread"),
                 replay=self.request.get("native", False),
             )
+            standalone = (
+                engine == "agy"
+                and self.slash
+                and (self.slash == "/compact" or not self.request.get("thread"))
+            )
+            if standalone:
+                args = self.agy_args()
+            if engine == "claude" and self.slash and self.slash != "/compact":
+                args.append("--no-session-persistence")
             self.proc = await project_codex.spawn(args, self.cwd)
             try:
+                if standalone:
+                    self.sent = self.slash == "/compact"
+                    await self.agy_command()
+                    return
                 run = {"codex": self.codex, "agy": self.agy, "claude": self.claude}
                 try:
                     await run[engine]()
@@ -491,8 +608,20 @@ class NativeTurn(project_codex.Transport):
 
 
 async def execute(request, emit, stop):
-    turn = NativeTurn(request, emit)
+    turn = NativeTurn(request, None if request.get("slash") else emit)
     await project_codex.run_turn(turn, stop)
+    if turn.slash:
+        output = turn.final.strip()
+        if not output:
+            raise ProjectError("Agent 未返回命令结果，请核对 CLI 版本和原生会话")
+        if turn.slash == "/status" and request["engine"] in ("agy", "claude"):
+            title = (
+                "新会话 · 账号额度"
+                if request["engine"] == "agy" and not request.get("thread")
+                else f"当前模型　{turn.model or '未知'}"
+            )
+            output = f"{title}\n{output}"
+        return output[:80000] + ("\n[显示已截断]" if len(output) > 80000 else "")
     if request.get("native_rsi"):
         if not turn.model or not turn.final.strip():
             raise ProjectError("原生 Agent 未返回模型或最终回答，请检查会话记录")

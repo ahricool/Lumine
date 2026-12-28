@@ -72,6 +72,7 @@ export type Pending = {
   client_id: string
   nativeId?: string
   content: string
+  command?: boolean
   preview: string
   tools: string[]
   prompt?: AgentPrompt
@@ -81,6 +82,7 @@ export type Pending = {
   failure?: string
 }
 export type View = {
+  results?: { id: string; command: string; content: string; after: number; time: string }[]
   draft: string
   pending?: Pending
   recovery?: string[]

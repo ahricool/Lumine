@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUp, Plus, Square } from 'lucide-vue-next'
 import { request } from '../account'
 import type { Overview } from '../platform'
 
+import CommandResults from './CommandResults.vue'
 import Message from './Message.vue'
 import { continues } from './messageTime'
 import AgentRequest from './AgentRequest.vue'
@@ -37,7 +38,7 @@ const canAppend = computed(() => (workerMinor.value ?? 0) >= 7)
 const disabled = computed(() => {
   if (!p.target || p.target.reason) return true
   const pending = p.view.pending
-  if (pending) return !canAppend.value || pending.ready === false || !!pending.failure
+  if (pending) return pending.command || !canAppend.value || pending.ready === false || !!pending.failure
   return !!error.value || busy.value || state.value === 'running'
 })
 function resize() {
@@ -47,11 +48,63 @@ function resize() {
     el.style.height = el.scrollHeight + 'px'
   }
 }
+const commands = computed(() => p.data.commands?.[p.target?.engine || ''] ?? {})
+const suggesting = ref(false)
+const selection = ref(0)
+const menu = ref<HTMLElement>()
+const matches = computed(() => {
+  const prefix = p.view.draft.toLowerCase()
+  if (!suggesting.value || disabled.value || p.view.pending || !/^\/[a-z-]*$/.test(prefix)) return []
+  return Object.entries(commands.value).filter(([name]) => name.startsWith(prefix))
+})
+function suggest() {
+  selection.value = 0
+  suggesting.value = true
+}
+function complete(name: string) {
+  p.view.draft = name
+  composer.value?.focus()
+  suggesting.value = false
+  nextTick(resize)
+}
+const results = computed(() => {
+  const groups = new Map<number, NonNullable<View['results']>>()
+  if (error.value || p.target?.reason) return groups
+  const last = messages.value.at(-1)?.id ?? 0
+  for (const result of p.view.results ?? []) {
+    const key = Math.min(last, result.after)
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key)!.push(result)
+  }
+  return groups
+})
 async function send() {
   const view = p.view
   const content = view.draft.trim()
   if (disabled.value || !p.target || !content) return
   const target = p.target
+  // Validate before queuing a follow-up. A rejected steer would also
+  // interrupt delivery of the next messages on this turn.
+  const name = content.startsWith('/') ? content.split(/\s/, 1)[0].toLowerCase() : ''
+  const command = Object.hasOwn(commands.value, name)
+  suggesting.value = false
+  if (command && name.length !== content.length) {
+    view.issue = '此命令不接受参数，请单独发送'
+    return
+  }
+  if (!command && name.length === content.length && /^\/[a-z0-9_-]*$/.test(name)) {
+    view.issue = '不支持该命令，输入 /help 查看可用命令'
+    return
+  }
+  if (command && name === '/compact' && !target.thread && !view.pending) {
+    view.issue = '请在已有会话中压缩上下文'
+    return
+  }
+  if (command && view.pending) {
+    view.issue = '请等待当前回复结束后再发送命令'
+    return
+  }
+  view.issue = ''
   view.draft = ''
   bottom()
   nextTick(resize)
@@ -61,12 +114,20 @@ async function send() {
     composer.value?.focus()
     return
   }
-  view.pending = { client_id: clientId(), content, preview: '', tools: [], followups: [] }
+  view.pending = { client_id: clientId(), content, command, preview: '', tools: [], followups: [] }
   const pending = view.pending
-  view.issue = ''
   let thread: string | undefined
   try {
-    thread = await sendNative(target, pending)
+    const reply = await sendNative(target, pending)
+    thread = reply.thread
+    if (reply.output !== undefined) {
+      const result = {
+        id: pending.client_id, command: name, content: reply.output,
+        after: messages.value.at(-1)?.id ?? 0,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      }
+      view.results = [...(view.results ?? []).slice(-7), result]
+    }
   } catch (e) {
     view.issue = (e as Error).message
     if (!view.draft) view.draft = content
@@ -89,6 +150,7 @@ async function send() {
       await nextTick()
       resize()
       composer.value?.focus()
+      if (view.issue) suggesting.value = false
     }
   }
 }
@@ -110,7 +172,29 @@ async function manage() {
   }
 }
 function onKey(e: KeyboardEvent) {
-  if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return
+  if (e.isComposing || e.keyCode === 229 || e.shiftKey) return
+  const options = matches.value
+  if (options.length) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      suggesting.value = false
+      return
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const step = e.key === 'ArrowDown' ? 1 : -1
+      selection.value = (selection.value + options.length + step) % options.length
+      nextTick(() => menu.value?.children[selection.value]?.scrollIntoView({ block: 'nearest' }))
+      return
+    }
+    const name = options[selection.value]?.[0]
+    if (name && (e.key === 'Tab' || (e.key === 'Enter' && p.view.draft.toLowerCase() !== name))) {
+      e.preventDefault()
+      complete(name)
+      return
+    }
+  }
+  if (e.key !== 'Enter') return
   e.preventDefault()
   if (!e.repeat) send()
 }
@@ -245,19 +329,21 @@ defineExpose({ sync })
           <button v-if="more" class="link previous" :disabled="paging" @click="previous">
             加载更早的消息
           </button>
-          <p v-if="target && !target.thread && !view.pending" class="welcome">
+          <p v-if="target && !target.thread && !view.pending && !view.results?.length" class="welcome">
             随时可以开始。
           </p>
-          <Message
-            v-for="(m, i) in messages"
-            :key="m.id"
-            :m="m"
-            :states="data.states"
-            :author="chat.agent_name"
-            :continuation="continues(messages[i - 1], m)"
-            :now="now"
-            @open="emit('open', m.task_id)"
-          />
+          <CommandResults :rows="results.get(0)" />
+          <template v-for="(m, i) in messages" :key="m.id">
+            <Message
+              :m="m"
+              :states="data.states"
+              :author="chat.agent_name"
+              :continuation="continues(messages[i - 1], m)"
+              :now="now"
+              @open="emit('open', m.task_id)"
+            />
+            <CommandResults :rows="results.get(m.id)" />
+          </template>
           <template v-if="view.pending">
             <p
               class="pending-question"
@@ -266,7 +352,7 @@ defineExpose({ sync })
               {{ view.pending.content }}
             </p>
             <small v-for="(tool, i) in view.pending.tools" :key="i">{{ tool }}<br /></small>
-            <p class="live">{{ view.pending.preview || '等待 Agent 回复…' }}</p>
+            <p class="live">{{ view.pending.preview || (view.pending.command ? '正在执行命令…' : '等待 Agent 回复…') }}</p>
             <p v-for="m in view.pending.followups" :key="m.id" class="pending-question">
               {{ m.content }}
               <small>{{ m.sent ? '已发送' : view.pending.failure ? '未确认' : '待发送' }}</small>
@@ -295,14 +381,34 @@ defineExpose({ sync })
           <button class="btn push" @click="manage">停止生成</button>
         </AgentRequest>
         <div v-else class="composer">
+          <div v-if="matches.length" id="slash-menu" ref="menu" class="slash-menu" role="listbox" aria-label="命令建议">
+            <button
+              v-for="([name, hint], i) in matches"
+              :key="name"
+              :id="'slash-' + i"
+              type="button"
+              role="option"
+              tabindex="-1"
+              :aria-selected="selection === i"
+              @mousedown.prevent
+              @click="complete(name)"
+            >
+              <b>{{ name }}</b><span>{{ hint }}</span>
+            </button>
+          </div>
           <textarea
             ref="composer"
+            aria-autocomplete="list"
+            :aria-controls="matches.length ? 'slash-menu' : undefined"
+            :aria-activedescendant="matches.length ? 'slash-' + selection : undefined"
+            @focus="suggest"
+            @blur="suggesting = false"
             aria-label="输入消息"
             v-model="view.draft"
             rows="1"
             :disabled="disabled"
-            :placeholder="view.pending && canAppend ? '继续输入，Enter 追加消息' : '输入消息，Shift + Enter 换行'"
-            @input="resize"
+            :placeholder="view.pending && canAppend ? '继续输入，Enter 追加消息' : '输入 / 查看命令，Shift + Enter 换行'"
+            @input="suggest(); resize()"
             @keydown="onKey"
           ></textarea>
           <div class="send-row">
@@ -311,7 +417,7 @@ defineExpose({ sync })
               <Square :size="13" />停止生成
             </button>
             <button
-              v-if="!view.pending || canAppend"
+              v-if="!view.pending || (canAppend && !view.pending.command)"
               class="btn primary"
               :class="{ push: !view.pending }"
               :disabled="disabled || !view.draft.trim()"
@@ -425,7 +531,44 @@ defineExpose({ sync })
   position: relative;
   padding-bottom: 16px;
 }
+.slash-menu {
+  position: absolute;
+  z-index: 5;
+  bottom: calc(100% + 7px);
+  left: 0;
+  width: min(100%, 410px);
+  max-height: min(32dvh, 280px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--popover);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 5px;
+}
+.slash-menu button {
+  display: grid;
+  grid-template-columns: 80px 1fr;
+  width: 100%;
+  min-height: 40px;
+  text-align: left;
+  border-radius: 8px;
+  padding: 7px 10px;
+  color: var(--body);
+}
+.slash-menu b {
+  color: var(--brand);
+}
+.slash-menu button[aria-selected="true"] {
+  background: var(--brand-soft);
+}
+@media (hover: hover) {
+  .slash-menu button:hover {
+    background: var(--secondary);
+  }
+}
 .composer {
+  position: relative;
   border: 1px solid var(--control-line);
   padding: 12px 14px;
   border-radius: 16px;

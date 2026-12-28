@@ -150,7 +150,7 @@ const listedRunning = computed(() =>
   sessions.value.some((chat) => chat.thread && chat.id === p.chatId && chat.state === 'running'),
 )
 function hasLocalContent(view?: View) {
-  return !!(view?.pending || view?.draft.trim() || view?.recovery?.length)
+  return !!(view?.pending || view?.draft.trim() || view?.recovery?.length || view?.results?.length)
 }
 // Keep local drafts reachable after a stopped or failed first turn.
 const visibleSessions = computed(() => {
@@ -164,7 +164,7 @@ const visibleSessions = computed(() => {
       if (Number(dir) !== d.id || !suffix.startsWith('new') || !d.agent_ids.includes(Number(id))) continue
       if (agent.value && Number(id) !== agent.value) continue
       if (key !== p.chatId && !hasLocalContent(view)) continue
-      const title = view.pending?.content.slice(0, 80)
+      const title = view.pending?.content.slice(0, 80) || view.results?.at(-1)?.command
       const chat = nativeChat(d, Number(id), { title })
       if (!chat.title.toLowerCase().includes(query.value.trim().toLowerCase())) continue
       starting.push({ ...chat, id: key, state: view.pending ? 'running' : 'draft' })

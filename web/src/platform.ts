@@ -110,6 +110,7 @@ export type Overview = {
   agents: Agent[]
   settings: { strategy: string }
   stats: Record<string, number>
+  commands: Record<string, Record<string, string>>
   states: Record<string, string>
   events: Activity[]
   spaces: { id: number; project: string; name: string }[]
