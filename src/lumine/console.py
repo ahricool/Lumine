@@ -10,7 +10,7 @@ from fastapi.responses import StreamingResponse
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from . import provision
+from . import provision, slash
 from .auth import User, current_user
 from .inventory import readiness, resources
 from .resources import (
@@ -510,6 +510,7 @@ def overview(request: Request, user: User):
             "running": running,
             "logs": logs,
             "states": STATES,
+            "commands": slash.COMMANDS,
         }
     )
 

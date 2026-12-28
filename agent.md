@@ -285,3 +285,10 @@ Worker 上的 RSI 在生成、评估和策略改写时沿用普通对话的原�
 - 手动校验接口在路径不可用时返回 HTTP 409，工作台直接显示原因。一次文件操作中途遇到目录替换时，旧版文件工具会放弃该次写入，下一次打开项目使用当前路径。
 - 隔离 PostgreSQL 和 WebSocket Worker 使用三种已安装 CLI 读取 4 个目录的会话列表，并分别打开 Codex 会话，未发送模型请求。Playwright MCP 无法创建隔离上下文，改用本地 Playwright 和 Chrome 配合测试 CLI，清空缓存并在原路径创建空目录后，1366 与 390 像素的浅深主题都可选择和打开已有会话。未实际更换磁盘。
 - 一轮审查复现并修复了旧版文件工具在写入过程中遇到根目录被移走时仍向原目录提交修改的问题。最终 194 项 pytest、Ruff 与前端构建通过。
+
+## 2026-12-28 工作台斜杠命令与 Agent 提示
+
+- 基线 `d796612`。Codex 把 `/status` 当作普通输入，agy 的 `/usage` 仅在实时流中出现，Claude Code 的命令可能只有最终结果。Worker 2.9.0 按 Agent 使用固定协议入口，命令结果独立回显。前缀提示与 `/help` 读取同一份命令表，见[工作台斜杠命令](PLATFORM.md#工作台斜杠命令)。部署时由管理员手动更新 Worker。
+- Codex `/usage` 不带 threadId 调用 `account/usage/read`，显示账号历史 Token 消耗。`/status` 从 `account/rateLimits/read` 取额度与重置时间。agy 新会话查账号额度，已有会话先核对 ACP 公布的命令。Claude Code 查询使用无持久化模式，压缩等待原生结果。回显只留在当前页面，不补写到原生历史。
+- 第一轮审查复现并修复 agy 与 Claude Code 在空用量回包时仍显示成功标题的问题。测试区分零用量、无数据和账户额度，覆盖同会话压缩确认与旧 Worker 拒绝。第二轮复现生成中发送带参数命令会清空输入并中断追加队列，改为入队前校验，保留输入，后续正常追加通过。
+- 本机 Codex 0.180.0 实测历史统计与额度，agy 1.6.4 实测用量，Claude Code 2.1.358 使用隔离配置验证命令。压缩验证中 agy 使用临时在线会话，Codex 与 Claude Code 使用本地模拟模型服务。Playwright MCP 不可用，使用仓库 Playwright、本机 Chrome、隔离 PostgreSQL、双 Docker Worker 和协议替身，验证 1366px 与 390px 浅深主题、三种 Agent 的提示与回显、键盘触屏补全和连续追加。未部署生产。

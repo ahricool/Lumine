@@ -58,7 +58,8 @@ export async function sendNative(chat: Chat, pending: Pending) {
       if (!line.trim()) continue
       const item = JSON.parse(line)
       if (item.error) throw new Error(item.error)
-      if (item.thread) return item.thread as string
+      if (typeof item.output === 'string') return { output: item.output as string }
+      if (item.thread) return { thread: item.thread as string }
       if (item.ready) {
         if (pending.ready === false) continue
         pending.nativeId = item.native_id

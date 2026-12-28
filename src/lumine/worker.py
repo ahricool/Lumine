@@ -27,7 +27,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.8.2"
+VERSION = "2.9.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 

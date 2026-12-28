@@ -15,6 +15,13 @@ def stream():
     if "--version" in sys.argv:
         print("2.1.337")
         return
+    if sys.argv[1:] == ["usage", "--json"]:
+        output(status="SUCCESS", command={"name": "usage"}, response="quota remaining")
+        return
+    if "/compact" in sys.argv:
+        assert sys.argv[1] == "--conversation"
+        output(status="SUCCESS", conversation_id=sys.argv[2], response="")
+        return
     if "/model" in sys.argv:
         output(command={"data": {"id": "agy-test"}})
         return
@@ -27,13 +34,27 @@ def stream():
             init = json.loads(input())
             output(id=init["id"], result={"protocolVersion": 1})
             start = json.loads(input())
+            key = start["params"].get("sessionId", key)
             output(
                 id=start["id"],
                 result={"sessionId": key, "models": {"currentModelId": "agy-test"}},
             )
+            if start["method"] == "session/load":
+                output(
+                    method="session/update",
+                    params={
+                        "sessionId": key,
+                        "update": {
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": [{"name": "usage"}],
+                        },
+                    },
+                )
             call = json.loads(input())
             prompt = call["params"]["prompt"][0]["text"]
         else:
+            if "--resume" in sys.argv:
+                key = sys.argv[sys.argv.index("--resume") + 1]
             prompt = json.loads(input())["message"]["content"]
             output(
                 type="system",
@@ -42,6 +63,42 @@ def stream():
                 model="claude-test",
                 tools=["Bash"],
             )
+        if prompt == "/context" and not acp:
+            output(
+                type="result",
+                subtype="success",
+                session_id=key,
+                result="## Context Usage\n\n| Category | Tokens |\n|---|---|\n| Tools | 21 |",
+            )
+            return
+        if prompt == "/compact" and not acp:
+            assert "--resume" in sys.argv and "--no-session-persistence" not in sys.argv
+            output(type="system", subtype="compact_boundary", session_id=key)
+            output(type="result", subtype="success", session_id=key, result="")
+            return
+        if prompt == "/usage":
+            if acp:
+                output(
+                    method="session/update",
+                    params={
+                        "sessionId": key,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "quota remaining"},
+                        },
+                    },
+                )
+                output(id=call["id"], result={"stopReason": "end_turn"})
+            else:
+                assert "--no-session-persistence" in sys.argv
+                output(type="assistant", message={"model": "<synthetic>"})
+                output(
+                    type="result",
+                    subtype="success",
+                    session_id=key,
+                    result="Estimated cost: $0",
+                )
+            return
         assert "不使用任何工具" not in prompt and "Use no tools" not in prompt
         with Path("native-rsi.txt").open("a") as log:
             log.write("A" if acp else "C")

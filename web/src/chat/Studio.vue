@@ -149,7 +149,7 @@ const listedRunning = computed(() =>
   sessions.value.some((chat) => chat.thread && chat.id === p.chatId && chat.state === 'running'),
 )
 function localTitle(view?: View) {
-  return view?.pending?.content || view?.draft.trim() || view?.recovery?.[0]
+  return view?.pending?.content || view?.draft.trim() || view?.recovery?.[0] || view?.results?.at(-1)?.command
 }
 // Keep local drafts reachable after a stopped or failed first turn.
 const visibleSessions = computed(() => {

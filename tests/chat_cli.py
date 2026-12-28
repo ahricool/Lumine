@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-THREAD = "fixture-thread"
+THREAD = "00000000-0000-4000-8000-000000000001"
 TURN = "fixture-turn"
 IDS = {"threadId": THREAD, "turnId": TURN}
 
@@ -98,6 +98,44 @@ def app_server():
                     "cwd": req["params"]["cwd"],
                     "isolatedDynamicTools": True,
                     "sandbox": {"type": "readOnly"},
+                },
+            )
+        elif method == "account/usage/read":
+            assert req["params"] == {} and not native
+            send(
+                id=req["id"],
+                result={
+                    "summary": {"lifetimeTokens": 123456, "peakDailyTokens": 35000},
+                    "dailyUsageBuckets": [
+                        {"startDate": "2026-10-01", "tokens": 1234},
+                        {"startDate": "2026-10-02", "tokens": 0},
+                    ],
+                },
+            )
+        elif method == "account/rateLimits/read":
+            send(
+                id=req["id"],
+                result={
+                    "rateLimits": {
+                        "primary": {"usedPercent": 21, "windowDurationMins": 300}
+                    }
+                },
+            )
+        elif method == "thread/compact/start":
+            assert req["params"] == {"threadId": THREAD}
+            send(
+                method="turn/started", params={"threadId": THREAD, "turn": {"id": TURN}}
+            )
+            send(id=req["id"], result={})
+            send(
+                method="item/completed",
+                params=dict(IDS, item={"type": "contextCompaction"}),
+            )
+            send(
+                method="turn/completed",
+                params={
+                    "threadId": THREAD,
+                    "turn": {"id": TURN, "status": "completed"},
                 },
             )
         elif method == "turn/start":

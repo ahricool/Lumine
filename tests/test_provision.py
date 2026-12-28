@@ -176,6 +176,7 @@ def test_ssh_to_worker_and_explicit_upgrade(
         "src/lumine/cli_turn.py",
         "src/lumine/native_cli.py",
         "src/lumine/native_turn.py",
+        "src/lumine/slash.py",
         "src/lumine/project_tools.py",
         "src/lumine/probe.py",
         "src/lumine/codex_host.py",

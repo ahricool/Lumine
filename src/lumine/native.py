@@ -9,7 +9,7 @@ from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
-from . import native_cache
+from . import native_cache, slash
 from .auth import User, current_user
 from .chat_stream import StreamFilter
 from .console import audit
@@ -213,6 +213,17 @@ def prepare(store, uid, body, op):
             if not body.content.strip():
                 raise ValueError("请输入消息")
             body.content = scrub(body.content)
+            command = slash.parse(
+                d["spec"].get("engine", "codex"),
+                body.content,
+                getattr(body, "thread", None),
+            )
+            if command and op == "steer":
+                raise ValueError("请等待当前回复结束后再发送命令")
+            if command and d["worker_minor"] < 9:
+                raise ValueError(
+                    "斜杠命令需要管理员手动更新 Worker 至 2.9.0 或更高版本"
+                )
         if op == "send":
             permit(db, uid, d, body, link)
         packet = dict(
