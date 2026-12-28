@@ -34,6 +34,7 @@ const p = defineProps<{
   data: Overview
   directoryId: number
   chatId: number | string
+  previousChat: (directory: Directory, agent: number | '') => Chat['id']
   views: Map<number | string, View>
   threadCreated: (chat: Chat, thread: string) => void
 }>()
@@ -148,8 +149,8 @@ const currentChat = ref<Chat>()
 const listedRunning = computed(() =>
   sessions.value.some((chat) => chat.thread && chat.id === p.chatId && chat.state === 'running'),
 )
-function localTitle(view?: View) {
-  return view?.pending?.content || view?.draft.trim() || view?.recovery?.[0]
+function hasLocalContent(view?: View) {
+  return !!(view?.pending || view?.draft.trim() || view?.recovery?.length)
 }
 // Keep local drafts reachable after a stopped or failed first turn.
 const visibleSessions = computed(() => {
@@ -162,9 +163,11 @@ const visibleSessions = computed(() => {
       const [dir, id, suffix] = key.split('.')
       if (Number(dir) !== d.id || !suffix.startsWith('new') || !d.agent_ids.includes(Number(id))) continue
       if (agent.value && Number(id) !== agent.value) continue
-      const title = localTitle(view)?.slice(0, 80)
-      if (!title || !title.toLowerCase().includes(query.value.trim().toLowerCase())) continue
-      starting.push({ ...nativeChat(d, Number(id)), id: key, title, state: view.pending ? 'running' : 'draft' })
+      if (key !== p.chatId && !hasLocalContent(view)) continue
+      const title = view.pending?.content.slice(0, 80)
+      const chat = nativeChat(d, Number(id), { title })
+      if (!chat.title.toLowerCase().includes(query.value.trim().toLowerCase())) continue
+      starting.push({ ...chat, id: key, state: view.pending ? 'running' : 'draft' })
       if (view.pending?.nativeId) pendingThreads.add(dir + '.' + id + '.' + view.pending.nativeId)
     }
   }
@@ -299,9 +302,16 @@ function pruneTranscripts(binding: string, sessions: Chat[] = []) {
 }
 const subscriptions = new Map<number, ReturnType<typeof subscribe>>()
 const issues = new Map<number, string>()
+let followSelection = true
 
 function present(items: Chat[]) {
   items.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+  // Each Agent's index arrives separately. Locate the restored chat in the
+  // combined order until the user explicitly browses another page.
+  if (followSelection && p.chatId) {
+    const index = items.findIndex((chat) => chat.id === p.chatId)
+    if (index >= 0) offset.value = Math.floor(index / limit) * limit
+  }
   if (offset.value >= items.length) offset.value = 0
   sessions.value = items.slice(offset.value, offset.value + limit)
   more.value = items.length > offset.value + limit
@@ -338,6 +348,7 @@ function watchDirectory() {
   closeIndexes()
   ++listTicket
   clearTimeout(timer)
+  followSelection = true
   offset.value = 0
   listError.value = ''
   const d = selected.value
@@ -438,6 +449,7 @@ watch([agent, query], () => {
   timer = window.setTimeout(loadChats, 100)
 })
 function paginate(step: number) {
+  followSelection = false
   offset.value += step * limit
   loadChats()
 }
@@ -455,9 +467,14 @@ function reset() {
 }
 function choose(d: Directory) {
   if (p.directoryId !== d.id) {
-    emit('select', 0, d.id)
+    const session = p.previousChat(d, agent.value)
+    emit('select', session, d.id)
     query.value = ''
-    legacy.value = false
+    legacy.value = typeof session === 'number' && !!session
+    if (session && mobile.value) {
+      drawer.value = ''
+      return
+    }
   }
   if (mobile.value) drawer.value = 'sessions'
   else if (collapsed.value.sessions) toggle('sessions')
@@ -552,7 +569,7 @@ function create() {
   host.value = agent.value = ''
   directoryQuery.value = ''
   const chat = nativeChat(newDir.value, targetAgent.value)
-  if (localTitle(p.views.get(chat.id))) chat.id += '-' + clientId()
+  if (hasLocalContent(p.views.get(chat.id))) chat.id += '-' + clientId()
   openChat(chat)
 }
 onMounted(() => {
