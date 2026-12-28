@@ -69,6 +69,8 @@ def test_real_worker_and_http_adapter_across_replicas(dsn):
             )
         )
         stop(workers[0])
+        # A new Worker process cannot inherit an earlier process's receipt.
+        c.restart(workers[0])
         good = submit(4, "test")
         wait(lambda: c.get(bad).json()["state"] == "waiting")
         wait(lambda: c.get(good).json()["state"] == "completed")

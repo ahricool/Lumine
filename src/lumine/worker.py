@@ -27,7 +27,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.9.0"
+VERSION = "2.10.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -81,32 +81,73 @@ async def invoke(name, request, stop=None):
                 await proc.wait()
 
 
-async def serve(ws, path, dirs):
-    jobs = {}
-    refresh = asyncio.Event()
+class Supervisor:
+    """One per process. Only the writer and ephemeral reads belong to a socket."""
 
-    questions = {}
+    def __init__(self, path, dirs):
+        self.path = path
+        self.dirs = dirs
+        self.jobs = {}
+        self.executing = {}
+        self.questions = {}
+        self.readers = asyncio.Semaphore(4)
+        self.outbox = {}
+        self.queue = None
+        self.receipts = True
 
-    async def query(client, prompt, deliver):
+    def publish(self, packet, key=None):
+        # Keep startup, outstanding questions and final receipts until resolved.
+        # Never block the CLI on network backpressure or retain a transcript.
+        if key is not None:
+            self.outbox[key] = packet
+        if self.queue is not None and (key is not None or self.queue.qsize() < 128):
+            self.queue.put_nowait((key, packet))
+
+    def complete(self, key, packet):
+        self.outbox.pop((key, "start"), None)
+        self.publish(packet, (key, "end"))
+
+    async def write(self, ws, queue, ready):
+        await ready.wait()
+        while True:
+            key, packet = await queue.get()
+            if (
+                key is not None
+                and key[1] != "start"
+                and self.outbox.get(key) is not packet
+            ):
+                continue
+            await ws.send(json.dumps(packet, ensure_ascii=False))
+            if not self.receipts and key and key[1] == "end":
+                self.outbox.pop(key, None)
+
+    async def shutdown(self):
+        pending = list(self.jobs.values())
+        for _, stop, _ in pending:
+            stop.set()
+        await asyncio.gather(*(task for _, _, task in pending), return_exceptions=True)
+
+    async def query(self, client, prompt, deliver):
         token = secrets.token_hex(16)
         key = (client, token)
-        future = questions[key] = asyncio.get_running_loop().create_future()
+        future = self.questions[key] = asyncio.get_running_loop().create_future()
         try:
             await deliver({"prompt": dict(prompt, token=token)})
             return await future
         finally:
-            questions.pop(key, None)
+            self.questions.pop(key, None)
+            self.outbox.pop(key, None)
 
-    async def call(msg, ids, stop):
+    async def call(self, msg, ids, stop):
         result = {}
-        await ws.send(json.dumps({"type": "started", **ids}))
+        self.publish({"type": "started", **ids}, (ids["id"], "start"))
         try:
             body = msg["payload"]
             directory = body.get("directory")
-            if directory and directory not in dirs:
+            if directory and directory not in self.dirs:
                 raise ValueError
             request = {
-                "path": path,
+                "path": self.path,
                 "prompt": body["prompt"],
                 "schema": body["schema"],
                 "model": body.get("model"),
@@ -122,18 +163,17 @@ async def serve(ws, path, dirs):
             if body.get("native_rsi"):
 
                 async def question(data):
-                    await ws.send(
-                        json.dumps(
-                            {"type": "question", **ids, **data}, ensure_ascii=False
-                        )
+                    self.publish(
+                        {"type": "question", **ids, **data},
+                        (ids["id"], data["prompt"]["token"]),
                     )
 
                 async def ask(prompt):
-                    return await query(ids["id"], prompt, question)
+                    return await self.query(ids["id"], prompt, question)
 
                 request.update(
                     engine=engine,
-                    path=cli_turn.binary(engine, path),
+                    path=cli_turn.binary(engine, self.path),
                     project=target,
                     content=request["prompt"],
                     native_rsi=True,
@@ -148,21 +188,12 @@ async def serve(ws, path, dirs):
                 async def emit(kind, text):
                     nonlocal seq
                     seq += 1
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "delta",
-                                **ids,
-                                "seq": seq,
-                                "kind": kind,
-                                "text": text,
-                            },
-                            ensure_ascii=False,
-                        )
+                    self.publish(
+                        {"type": "delta", **ids, "seq": seq, "kind": kind, "text": text}
                     )
 
                 adapter = project_codex if engine == "codex" else cli_turn
-                request.update(engine=engine, path=cli_turn.binary(engine, path))
+                request.update(engine=engine, path=cli_turn.binary(engine, self.path))
                 output = await adapter.execute(
                     dict(request, project=target), emit, stop
                 )
@@ -175,54 +206,35 @@ async def serve(ws, path, dirs):
             result = {"type": "cancelled"}
         except (OSError, ValueError, TypeError, KeyError):
             result = {"type": "unknown" if stop.is_set() else "failed"}
-        try:
-            await ws.send(json.dumps({**result, **ids}))
-        except websockets.ConnectionClosed:
-            pass
+        self.complete(ids["id"], {**result, **ids})
 
-    async def heartbeat():
-        while True:
-            data = await invoke(
-                "probe.py",
-                {
-                    "path": path,
-                    "directories": dirs,
-                    "engines": {k: cli_turn.binary(k, path) for k in ("agy", "claude")},
-                },
-            )
-            data["active"] = sum(ids is not None for ids, _, _ in jobs.values())
-            data["projects"] = True
-            pong = await ws.ping()
-            data["latency"] = round(await asyncio.wait_for(pong, 5) * 1000)
-            await ws.send(json.dumps({"type": "health", "data": data}))
-            try:
-                await asyncio.wait_for(refresh.wait(), 7)
-                refresh.clear()
-            except TimeoutError:
-                pass
-
-    readers = asyncio.Semaphore(4)
-    executing = {}
-
-    async def native(msg, stop):
+    async def native(self, msg, stop, socket=None):
         async def reply(data):
-            await ws.send(
-                json.dumps(
-                    {"type": "native_reply", "id": msg["id"], "data": data},
-                    ensure_ascii=False,
-                )
-            )
+            packet = {"type": "native_reply", "id": msg["id"], "data": data}
+            if socket is not None:
+                await socket.send(json.dumps(packet, ensure_ascii=False))
+                return
+            client = msg["client_id"]
+            packet["client_id"] = client
+            if "prompt" in data:
+                self.publish(packet, (client, data["prompt"]["token"]))
+            elif data.get("kind") == "ready":
+                self.publish(packet, (client, "start"))
+            elif "delta" in data:
+                self.publish(packet)
+            else:
+                self.complete(client, packet)
 
         async def emit(kind, text):
             await reply({"delta": text, "kind": kind})
 
         async def ask(prompt):
-            return await query(msg["client_id"], prompt, reply)
+            return await self.query(msg["client_id"], prompt, reply)
 
         try:
             async with asyncio.timeout(msg["timeout"] + 5):
                 if msg["op"] == "steer":
-                    active = executing.get(msg["client_id"])
+                    active = self.executing.get(msg["client_id"])
                     if (
                         not active
                         or active["directory_id"] != msg["directory_id"]
@@ -236,11 +248,13 @@ async def serve(ws, path, dirs):
                     data = {"accepted": True}
                 elif msg["op"] == "send":
                     msg["ask"] = ask
-                    data = await native_cli.perform(msg, path, stop, emit, executing)
+                    data = await native_cli.perform(
+                        msg, self.path, stop, emit, self.executing
+                    )
                 else:
-                    async with readers:
+                    async with self.readers:
                         data = await native_cli.perform(
-                            msg, path, stop, emit, executing
+                            msg, self.path, stop, emit, self.executing
                         )
             if len(json.dumps(data, ensure_ascii=False).encode()) > 2500000:
                 data = {"error": "会话列表过大，请在主机上整理历史"}
@@ -256,15 +270,58 @@ async def serve(ws, path, dirs):
             )
         await reply(data)
 
-    def track(key, ids, stop, task):
-        jobs[key] = (ids, stop, task)
+    def track(self, key, ids, stop, task):
+        self.jobs[key] = (ids, stop, task)
 
         def finished(task):
-            jobs.pop(key, None)
+            self.jobs.pop(key, None)
             if not task.cancelled():
                 task.exception()
 
         task.add_done_callback(finished)
+
+
+async def serve(ws, path, dirs, supervisor=None):
+    pool = supervisor or Supervisor(path, dirs)
+    jobs = pool.jobs
+    questions = pool.questions
+    ready = asyncio.Event()
+    refresh = asyncio.Event()
+    queue = pool.queue = asyncio.Queue()
+    for item in pool.outbox.items():
+        queue.put_nowait(item)
+    reads = set()
+
+    async def heartbeat():
+        while True:
+            data = await invoke(
+                "probe.py",
+                {
+                    "path": path,
+                    "directories": dirs,
+                    "engines": {k: cli_turn.binary(k, path) for k in ("agy", "claude")},
+                },
+            )
+            data["active"] = sum(ids is not None for ids, _, _ in jobs.values())
+            data["projects"] = True
+            if not ready.is_set():
+                data["managed"] = list(
+                    {key for key in jobs if isinstance(key, str)}
+                    | {
+                        key
+                        for key, kind in pool.outbox
+                        if isinstance(key, str) and kind == "end"
+                    }
+                )
+            pong = await ws.ping()
+            data["latency"] = round(await asyncio.wait_for(pong, 5) * 1000)
+            await ws.send(json.dumps({"type": "health", "data": data}))
+            ready.set()
+            try:
+                await asyncio.wait_for(refresh.wait(), 7)
+                refresh.clear()
+            except TimeoutError:
+                pass
 
     async def listen():
         async for raw in ws:
@@ -273,6 +330,9 @@ async def serve(ws, path, dirs):
                 refresh.set()
                 continue
             key = msg["id"]
+            if msg["type"] == "receipt":
+                pool.outbox.pop((key, "end"), None)
+                continue
             if msg["type"] == "task_answer":
                 if key in jobs and jobs[key][0] == {
                     k: msg[k] for k in ("id", "run_id", "epoch", "call_id")
@@ -305,13 +365,17 @@ async def serve(ws, path, dirs):
             if msg["type"] in ("native", "native_steer"):
                 if msg["op"] == "send":
                     key = msg["client_id"]
-                if key not in jobs:
-                    stop = asyncio.Event()
-                    track(
-                        key,
-                        {} if msg["op"] == "send" else None,
-                        stop,
-                        asyncio.create_task(native(msg, stop)),
+                    if key not in jobs and (key, "end") not in pool.outbox:
+                        stop = asyncio.Event()
+                        pool.track(
+                            key, {}, stop, asyncio.create_task(pool.native(msg, stop))
+                        )
+                else:
+                    task = asyncio.create_task(pool.native(msg, asyncio.Event(), ws))
+                    reads.add(task)
+                    task.add_done_callback(reads.discard)
+                    task.add_done_callback(
+                        lambda t: None if t.cancelled() else t.exception()
                     )
                 continue
             if msg["type"] == "validate":
@@ -337,26 +401,30 @@ async def serve(ws, path, dirs):
             ids = {k: msg[k] for k in ("id", "run_id", "epoch", "call_id")}
             if msg["type"] == "cancel" and key in jobs and ids == jobs[key][0]:
                 jobs[key][1].set()
-            elif msg["type"] == "call" and key not in jobs:
+            elif (
+                msg["type"] == "call"
+                and key not in jobs
+                and (key, "end") not in pool.outbox
+            ):
                 stop = asyncio.Event()
-                task = asyncio.create_task(call(msg, ids, stop))
-                track(key, ids, stop, task)
+                task = asyncio.create_task(pool.call(msg, ids, stop))
+                pool.track(key, ids, stop, task)
 
-    loops = [asyncio.create_task(f()) for f in (heartbeat, listen)]
+    loops = [
+        asyncio.create_task(coro)
+        for coro in (heartbeat(), listen(), pool.write(ws, queue, ready))
+    ]
     try:
         done, _ = await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
         for j in done:
             if exc := j.exception():
                 print("连接结束", type(exc).__name__, flush=True)
     finally:
-        for j in loops:
+        pool.queue = None
+        pending = [*loops, *reads]
+        for j in pending:
             j.cancel()
-        pending = list(jobs.values())
-        for _, stop, _ in pending:
-            stop.set()
-        await asyncio.gather(
-            *loops, *(job for _, _, job in pending), return_exceptions=True
-        )
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def main():
@@ -381,6 +449,15 @@ async def main():
     ):
         path = cli_turn.binary("codex", None)
     dirs = list(filter(None, os.getenv("LUMINE_WORKER_DIRS", "").split(os.pathsep)))
+    supervisor = Supervisor(path, dirs)
+    try:
+        await reconnect(supervisor, url, token, config.get("revision", ""))
+    finally:
+        await supervisor.shutdown()
+
+
+async def reconnect(supervisor, url, token, revision):
+    instance = secrets.token_hex(32)
     delay = 1
     while True:
         since = asyncio.get_running_loop().time()
@@ -391,13 +468,17 @@ async def main():
                     "Authorization": "Bearer " + token,
                     "X-Lumine-Protocol": PROTOCOL,
                     "X-Lumine-Worker": VERSION,
-                    "X-Lumine-Revision": config.get("revision", ""),
+                    "X-Lumine-Revision": revision,
+                    "X-Lumine-Instance": instance,
                 },
                 max_size=4 * 1024**2,
                 ping_timeout=15,
             ) as ws:
+                supervisor.receipts = (
+                    ws.response.headers.get("x-lumine-supervision") == "1"
+                )
                 print("Worker 已连接", flush=True)
-                await serve(ws, path, dirs)
+                await serve(ws, supervisor.path, supervisor.dirs, supervisor)
         except (
             websockets.WebSocketException,
             OSError,

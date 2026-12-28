@@ -455,7 +455,9 @@ class Scheduler:
             if time.monotonic() >= self.maintenance_at:
                 self.maintenance_at = time.monotonic() + 15
                 db.execute(
-                    """DELETE FROM worker_links WHERE heartbeat<now()-interval '30 seconds'"""
+                    """DELETE FROM worker_links w WHERE heartbeat<now()-interval '30 seconds'
+                    AND (instance IS NULL OR (NOT EXISTS(SELECT FROM native_permits WHERE link=w.session AND sent)
+                    AND NOT EXISTS(SELECT FROM worker_requests WHERE session=w.session)))"""
                 )
                 db.execute("""DELETE FROM worker_requests q WHERE created_at<now()-interval '5 minutes'
                     AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.id=q.run_id AND r.epoch=q.epoch AND r.worker IS NOT NULL)""")
@@ -630,6 +632,15 @@ class Scheduler:
             if host["health"].get("online") is False or (
                 row["snapshot"]["host"]["transport"] == "worker" and host["stale"]
             ):
+                # A disconnected socket says nothing about an already dispatched CLI.
+                # Preserve the original lease and deadline while awaiting its receipt.
+                if db.execute(
+                    """SELECT 1 FROM worker_requests q JOIN worker_links w USING(session)
+                       WHERE q.run_id=%s AND q.epoch=%s AND w.host_id=%s AND q.sent
+                       AND w.instance IS NOT NULL""",
+                    (row["id"], row["epoch"], row["host_id"]),
+                ).fetchone():
+                    return "running"
                 return "offline"
             return "running"
 

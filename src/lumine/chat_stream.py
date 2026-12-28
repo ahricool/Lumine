@@ -36,7 +36,7 @@ class StreamFilter:
 
     Keep only bounded lookbehind and incomplete literal prefixes. If a
     credential starts, let the fully scrubbed final answer replace the preview.
-    A WebSocket request cannot migrate to a different Link.
+    Missing preview frames invalidate the lookbehind on a reconnect.
     """
 
     def __init__(self):
@@ -93,6 +93,8 @@ def delta(db, request, data, streams):
         stream = streams[request["id"]]
         if data["seq"] <= stream.seq:
             return
+        if data["seq"] != stream.seq + 1:
+            stream.hidden = True
         stream.seq = data["seq"]
         emit(
             db,

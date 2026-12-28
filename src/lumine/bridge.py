@@ -100,7 +100,14 @@ class WorkerChannel:
     def receive(self, key, delete=False):
         with self.store.session() as db:
             if delete:
-                db.execute("DELETE FROM worker_requests WHERE id=%s", (key,))
+                # Preserve explicit stops across a disconnect until the Worker
+                # replies or the scheduler retires the expired mailbox.
+                db.execute(
+                    """DELETE FROM worker_requests q WHERE id=%s AND NOT
+                       (sent AND cancelling AND response IS NULL AND EXISTS(
+                        SELECT FROM worker_links w WHERE w.session=q.session AND w.instance IS NOT NULL))""",
+                    (key,),
+                )
                 return
             row = db.execute(
                 "SELECT response FROM worker_requests WHERE id=%s", (key,)
@@ -112,7 +119,7 @@ class WorkerChannel:
     def cancel(self, key):
         with self.store.session() as db:
             row = db.execute(
-                """UPDATE worker_requests SET cancelling=true
+                """UPDATE worker_requests SET cancelling=true,payload=NULL
                 WHERE id=%s RETURNING sent""",
                 (key,),
             ).fetchone()
@@ -148,6 +155,9 @@ class WorkerChannel:
                             )
                         return result["output"]
         except asyncio.CancelledError:
+            if self.store.signals.closing:
+                # Losing the scheduler does not authorize a remote stop.
+                raise
             # Keep the request until the authenticated worker confirms process exit.
             with suppress(ValueError, TimeoutError):
                 async with asyncio.timeout(4):
@@ -171,12 +181,15 @@ class Link:
         self.store = store
         self.host = host
         self.session = uuid4().hex
+        self.connection = self.session
         self.pending = None
+        self.instance = None
+        self.resuming = set()
         self.streams = defaultdict(chat_stream.StreamFilter)
         self.projects = False
         self.multi_cli = False
 
-    def attach(self, auth, protocol, version, revision=""):
+    def attach(self, auth, protocol, version, revision="", instance=""):
         if str(protocol) != "2" or not re.fullmatch(
             r"2[.]\d{1,5}(?:[.]\d{1,5})?", version
         ):
@@ -227,11 +240,50 @@ class Link:
                 revision = None
             self.projects = int(version.split(".")[1]) >= 1
             self.multi_cli = int(version.split(".")[1]) >= 3
-            db.execute("DELETE FROM worker_links WHERE host_id=%s", (self.host,))
-            db.execute(
-                "INSERT INTO worker_links(host_id,session,heartbeat,protocol,version,revision) VALUES(%s,%s,now(),2,%s,%s)",
-                (self.host, self.session, version, revision),
-            )
+            if int(version.split(".")[1]) >= 10 and re.fullmatch(
+                "[0-9a-f]{64}", instance
+            ):
+                self.instance = token_hash(instance)
+            # Only the same authenticated process may resume its outstanding calls.
+            # The socket generation always changes, even when the logical route survives.
+            previous = db.execute(
+                """SELECT session FROM worker_links WHERE host_id=%s AND instance=%s
+                   AND revision IS NOT DISTINCT FROM %s AND version=%s FOR UPDATE""",
+                (self.host, self.instance, revision, version),
+            ).fetchone()
+            if previous:
+                self.session = previous["session"]
+                # An approval may have been answered just before disconnect.
+                # Repopulate the card only from the Worker's outstanding questions.
+                self.resuming = {
+                    str(row["id"])
+                    for row in db.execute(
+                        """UPDATE native_permits SET prompt=NULL WHERE link=%s
+                           AND sent AND rpc_id IS NOT NULL RETURNING id""",
+                        (self.session,),
+                    )
+                }
+                db.execute(
+                    "DELETE FROM directory_checks WHERE session=%s", (self.session,)
+                )
+                db.execute(
+                    "UPDATE worker_links SET connection=%s,heartbeat=now() WHERE host_id=%s",
+                    (self.connection, self.host),
+                )
+            else:
+                db.execute("DELETE FROM worker_links WHERE host_id=%s", (self.host,))
+                db.execute(
+                    """INSERT INTO worker_links(host_id,session,heartbeat,protocol,version,revision,instance,connection)
+                       VALUES(%s,%s,now(),2,%s,%s,%s,%s)""",
+                    (
+                        self.host,
+                        self.session,
+                        version,
+                        revision,
+                        self.instance,
+                        self.connection,
+                    ),
+                )
             db.execute(
                 """UPDATE hosts SET checked_at=NULL,health='{}' WHERE id=%s""",
                 (self.host,),
@@ -242,20 +294,50 @@ class Link:
         with self.store.session() as db:
             db.execute("SELECT 1 FROM hosts WHERE id=%s FOR UPDATE", (self.host,))
             if db.execute(
-                "DELETE FROM worker_links WHERE session=%s", (self.session,)
+                """UPDATE worker_links SET heartbeat='epoch',connection=NULL
+                   WHERE session=%s AND connection=%s""",
+                (self.session, self.connection),
             ).rowcount:
+                db.execute(
+                    """DELETE FROM worker_links w WHERE session=%s AND (instance IS NULL OR
+                    (NOT EXISTS(SELECT FROM worker_requests WHERE session=w.session)
+                    AND NOT EXISTS(SELECT FROM native_permits WHERE link=w.session AND sent)))""",
+                    (self.session,),
+                )
                 db.execute(
                     """UPDATE hosts SET health='{"online":false,"error":"Worker 已断线"}',
                     checked_at=now(),last_disconnect=%s WHERE id=%s""",
                     (reason, self.host),
                 )
 
+    def current(self, db):
+        return (
+            db.execute(
+                "SELECT 1 FROM worker_links WHERE session=%s AND connection=%s FOR SHARE",
+                (self.session, self.connection),
+            ).fetchone()
+            is not None
+        )
+
     def accept(self, msg):
         with self.store.session() as db:
             if msg["type"] == "health":
                 # Serialize with attach/detach before checking the current session.
                 db.execute("SELECT 1 FROM hosts WHERE id=%s FOR UPDATE", (self.host,))
+                if not self.current(db):
+                    return
                 data = msg["data"]
+                # The first heartbeat inventories only calls predating attach.
+                # A send lost between dispatch and socket write is never replayed.
+                if self.resuming and isinstance(data.get("managed"), list):
+                    missing = self.resuming.difference(data["managed"])
+                    if missing:
+                        db.execute(
+                            """UPDATE native_permits SET uncertain=true,prompt=NULL
+                            WHERE link=%s AND id=ANY(%s::uuid[])""",
+                            (self.session, list(missing)),
+                        )
+                    self.resuming.clear()
                 health = {
                     k: scrub(data[k])
                     for k in (
@@ -314,6 +396,8 @@ class Link:
                         (self.host, self.pending),
                     )
                     self.pending = None
+            elif not self.current(db):
+                return
             elif msg["type"] == "validated":
                 key = msg.get("id")
                 if type(key) is not int or not 0 < key < 2**63:
@@ -371,6 +455,13 @@ class Link:
                 if not q or msg["type"] not in ("started", "delta"):
                     self.streams.pop(msg["id"], None)
                 if not q:
+                    if msg["type"] in ("result", "cancelled", "unknown", "failed"):
+                        # Cleanup only. Never commit a late result to an expired Run.
+                        db.execute(
+                            """DELETE FROM worker_requests WHERE session=%s AND id=%s
+                           AND run_id=%s AND epoch=%s AND call_id=%s AND cancelling AND response IS NULL""",
+                            params,
+                        )
                     return
                 if msg["type"] == "question":
                     prompt = msg.get("prompt")
@@ -432,8 +523,8 @@ class Link:
         with self.store.session() as db:
             if not db.execute(
                 """SELECT 1 FROM worker_links WHERE session=%s
-                AND heartbeat>now()-interval '25 seconds'""",
-                (self.session,),
+                AND connection=%s AND heartbeat>now()-interval '25 seconds' FOR UPDATE""",
+                (self.session, self.connection),
             ).fetchone():
                 return None
             refresh = db.execute(
@@ -494,7 +585,25 @@ class Link:
                 AND created_at>now()-interval '10 seconds' RETURNING id,path,writable AS write""",
                 (self.session,),
             ).fetchall()
-            return rows, refresh, checks
+            stops = []
+            if self.instance:
+                stops = [
+                    {"type": "native_stop", "id": str(r["id"])}
+                    for r in db.execute(
+                        """SELECT id FROM native_permits WHERE link=%s AND sent AND stopping
+                       AND NOT uncertain""",
+                        (self.session,),
+                    )
+                ]
+                stops.extend(
+                    {"type": "cancel", **r}
+                    for r in db.execute(
+                        """SELECT id,call_id,run_id,epoch FROM worker_requests
+                       WHERE session=%s AND sent AND cancelling AND response IS NULL""",
+                        (self.session,),
+                    )
+                )
+            return rows, refresh, checks, stops
 
 
 @router.websocket("/api/worker/{host}")
@@ -506,24 +615,27 @@ async def worker(socket: WebSocket, host: int):
         socket.headers.get("x-lumine-protocol"),
         socket.headers.get("x-lumine-worker", ""),
         socket.headers.get("x-lumine-revision", ""),
+        socket.headers.get("x-lumine-instance", ""),
     ):
         await socket.close(code=1008)
         return
 
     relay = link.store.signals.relay
-    queue = relay.routes[link.session] = asyncio.Queue(128)
+    queue = relay.routes[link.connection] = asyncio.Queue(128)
 
     async def native_outgoing():
         while True:
-            msg = await queue.get()
+            msg = dict(await queue.get())
             if await asyncio.to_thread(
-                native.dispatchable, link.store, link.session, msg
+                native.dispatchable, link.store, link.session, msg, link.connection
             ):
                 await socket.send_json(msg)
             else:
                 await relay.deliver(
                     link.store,
-                    link.session + "." + msg["id"],
+                    (link.session if msg["op"] == "send" else link.connection)
+                    + "."
+                    + msg["id"],
                     {"error": "执行授权或连接已变化，请刷新"},
                 )
 
@@ -534,11 +646,33 @@ async def worker(socket: WebSocket, host: int):
                 if isinstance(msg.get("data"), dict) and re.fullmatch(
                     "[0-9a-f]{32}", str(msg.get("id"))
                 ):
-                    await relay.deliver(
-                        link.store, link.session + "." + msg["id"], msg["data"]
-                    )
+                    data = msg["data"]
+                    supervised = link.instance and "client_id" in msg
+                    final = "delta" not in data and "prompt" not in data
+                    if supervised and (
+                        final or data.get("kind") == "ready" or "prompt" in data
+                    ):
+                        accepted = await asyncio.to_thread(native.record, link, msg)
+                        if accepted is None:
+                            return
+                    else:
+                        accepted = True
+                    if accepted:
+                        route = link.session if supervised else link.connection
+                        await relay.deliver(link.store, route + "." + msg["id"], data)
+                    if supervised and final:
+                        await socket.send_json(
+                            {"type": "receipt", "id": msg["client_id"]}
+                        )
                 continue
             await asyncio.to_thread(link.accept, msg)
+            if link.instance and msg["type"] in (
+                "result",
+                "failed",
+                "cancelled",
+                "unknown",
+            ):
+                await socket.send_json({"type": "receipt", "id": msg["id"]})
 
     async def outgoing():
         active = {}
@@ -547,7 +681,9 @@ async def worker(socket: WebSocket, host: int):
             if rows is None:
                 await socket.close()
                 return
-            rows, refresh, checks = rows
+            rows, refresh, checks, stops = rows
+            for stop in stops:
+                await socket.send_json(stop)
             for check in checks:
                 await socket.send_json({"type": "validate", **check})
             if refresh:
@@ -556,8 +692,9 @@ async def worker(socket: WebSocket, host: int):
                 r["id"]: {k: r[k] for k in ("id", "call_id", "run_id", "epoch")}
                 for r in rows
             }
-            for key in active.keys() - current.keys():
-                await socket.send_json({"type": "cancel", **active[key]})
+            if not link.instance:
+                for key in active.keys() - current.keys():
+                    await socket.send_json({"type": "cancel", **active[key]})
             for row in rows:
                 if answer := row.get("answer"):
                     await socket.send_json(
@@ -577,7 +714,9 @@ async def worker(socket: WebSocket, host: int):
     jobs = []
     reason = "连接已替换或心跳过期"
     try:
-        await socket.accept()
+        await socket.accept(
+            headers=[(b"x-lumine-supervision", b"1")] if link.instance else []
+        )
         jobs = [asyncio.create_task(c()) for c in (incoming, outgoing, native_outgoing)]
         done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
         for j in done:
@@ -586,7 +725,7 @@ async def worker(socket: WebSocket, host: int):
     except WebSocketDisconnect:
         pass
     finally:
-        relay.remove(link.session)
+        relay.remove(link.connection)
         for j in jobs:
             j.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)

@@ -18,6 +18,18 @@ main.wrap.studio {
   display: flex;
   flex-direction: column;
 }
+.studio-inner .permit {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  max-height: 45dvh;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+.permit .agent-prompt {
+  flex: 1 0 100%;
+  min-width: 0;
+  color: var(--text);
+}
 .desk-filters {
   display: flex;
   align-items: center;

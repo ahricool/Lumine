@@ -181,8 +181,10 @@ def lab(
             )
             env[prefix + "MODEL"] = "lab-model"
 
+        environments = {}
+
         def restart(old):
-            new = subprocess.Popen(old.args, env=env)
+            new = subprocess.Popen(old.args, env=environments.get(old, env))
             stack.callback(stop, new)
             return new
 
@@ -261,6 +263,7 @@ def lab(
                 [sys.executable, "src/lumine/worker.py"], env=wenv
             )
             stack.callback(stop, worker)
+            environments[worker] = wenv
             workers.append(worker)
             for _ in range(120):
                 targets = [

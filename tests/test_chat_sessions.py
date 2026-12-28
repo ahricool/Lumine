@@ -202,6 +202,8 @@ def test_writes_serialized_cancelled_and_unknown_not_replayed(project):
     event(c, lost, "text")
     workers[0].kill()
     workers[0].wait(timeout=5)
+    # A replacement Worker cannot attest to its predecessor’s in-flight write.
+    c.restart(workers[0])
     pending = done(c, key, "waiting")
     assert pending["unresolved"]
     assert c.post(f"/api/tasks/{key}/retry", json={}).status_code == 409
