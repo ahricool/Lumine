@@ -9,7 +9,8 @@ import Message from './Message.vue'
 import TurnTimer from './TurnTimer.vue'
 import { continues } from './messageTime'
 import AgentRequest from './AgentRequest.vue'
-import { binding, deliver, sendNative, useConversation } from './stream'
+import { interruptedSend, reconcile } from './recovery'
+import { binding, deliver, sendNative, StreamInterrupted, useConversation } from './stream'
 import { type Chat, type Permit, type View, clientId, label, retryable, uncertain } from './types'
 
 const p = defineProps<{
@@ -38,6 +39,9 @@ watch([() => p.view.finishing, messages, busy], ([turn, rows, running]) => {
   if (turn && !running && last?.role === 'assistant' && last.id > turn.afterId) {
     p.view.finishing = undefined
   }
+}, { immediate: true })
+watch([() => p.view.interrupted, messages], () => {
+  reconcile(p.view, p.target.thread, messages.value)
 }, { immediate: true })
 const composer = ref<HTMLTextAreaElement>()
 const timeline = ref<HTMLElement>()
@@ -119,6 +123,8 @@ async function send() {
     view.issue = '请等待当前回复结束后再发送命令'
     return
   }
+  // A later send must never confirm an older, identical prompt.
+  view.interrupted = undefined
   view.issue = ''
   view.draft = ''
   bottom()
@@ -135,10 +141,11 @@ async function send() {
   view.pending = {
     startedAt: performance.now(), client_id: id, command,
     afterId: messages.value.at(-1)?.id ?? 0,
-    questions: [{ id, content, sent: true, replies: [] }],
+    questions: [{ id, content, attempted: true, sent: true, replies: [] }],
   }
   const pending = view.pending
   let thread: string | undefined
+  let disconnected = false
   try {
     const reply = await sendNative(target, pending)
     // Only a terminal success supersedes the last busy snapshot. The input
@@ -156,26 +163,32 @@ async function send() {
       view.results = [...(view.results ?? []).slice(-7), result]
     }
   } catch (e) {
-    view.issue = (e as Error).message
-    if (!view.draft) view.draft = content
-    else (view.recovery ??= []).push(content)
+    disconnected = e instanceof StreamInterrupted && !command
+    if (!disconnected) {
+      view.issue = (e as Error).message
+      if (!view.draft) view.draft = content
+      else (view.recovery ??= []).push(content)
+    }
   } finally {
     pending.ready = false
     await pending.delivery
     // A successful write to the CLI does not guarantee a transcript entry
     // after a stop, broken connection or process failure.
-    const recoverable = pending.questions.slice(1).filter((m) => !thread || !m.sent)
-    if (recoverable.length) {
-      (view.recovery ??= []).push(...recoverable.map((m) => m.content))
-      view.issue ||= pending.failure || '本轮已结束，部分消息未发出。'
+    const created = disconnected ? interruptedSend(view, pending, target.thread) : thread
+    if (!disconnected) {
+      const recoverable = pending.questions.slice(1).filter((m) => !thread || !m.sent)
+      if (recoverable.length) {
+        (view.recovery ??= []).push(...recoverable.map((m) => m.content))
+        view.issue ||= pending.failure || '本轮已结束，部分消息未发出。'
+      }
     }
     if (thread && target.engine === 'codex') {
       view.finishing = { afterId: pending.afterId, questions: pending.questions, failure: pending.failure }
     }
     view.pending = undefined
-    if (thread && !target.thread) p.threadCreated(target, thread)
+    if (created && !target.thread) p.threadCreated(target, created)
     if (mounted) {
-      if (thread) emit('sent')
+      if (created) emit('sent')
       await sync()
       await nextTick()
       resize()
@@ -186,6 +199,7 @@ async function send() {
 }
 function recover() {
   if (!p.view.recovery?.length || p.view.draft) return
+  p.view.interrupted = undefined
   p.view.draft = p.view.recovery.shift()!
   nextTick(resize)
   composer.value?.focus()
@@ -406,7 +420,7 @@ defineExpose({ sync })
         </div>
         <div v-if="view.pending?.failure" class="error">{{ view.pending.failure }}</div>
         <div v-if="view.recovery?.length" class="advice">
-          {{ view.recovery.length }} 条消息未确认，请核对原生记录。
+          <span v-if="view.interrupted">连接中断，</span>{{ view.recovery.length }} 条消息未确认，请核对原生记录。
           <button class="link" :disabled="!!view.draft" @click="recover">取回到空输入框</button>
         </div>
         <AgentRequest

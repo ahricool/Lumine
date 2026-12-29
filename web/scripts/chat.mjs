@@ -287,6 +287,88 @@ async function checkMenu(page) {
   await menu.waitFor({ state: 'hidden' })
   await input.fill('')
 }
+// Drop only the browser's final receipt. Both steers reach the real Worker
+// and the test CLI writes the original transcript, including repeated text.
+async function checkDisconnect(directory, agent) {
+  const page = await enter(1366, '#sessions')
+  await create(page, directory, agent)
+  const draft = new URL(page.url()).hash.split('/').at(-1)
+  let releasePage
+  const hold = new Promise((resolve) => { releasePage = resolve })
+  let injectMismatch = true
+  await page.routeWebSocket(/\/api\/native\/watch\?.*thread=/, (ws) => {
+    const server = ws.connectToServer()
+    server.onMessage(async (raw) => {
+      if (injectMismatch) {
+        injectMismatch = false
+        const snapshot = JSON.parse(raw.toString())
+        // Even identical messages must not be confirmed by a different thread.
+        const session = { ...snapshot.session, thread: '00000000-0000-4000-8000-000000000099' }
+        ws.send(JSON.stringify({ ...snapshot, session }))
+      }
+      await hold
+      ws.send(raw)
+    })
+  })
+  const loseReceipt = () => page.evaluate(() => {
+    const original = window.fetch
+    window.fetch = async (...args) => {
+      const res = await original(...args)
+      if (args[0] !== '/api/native/send') return res
+      window.fetch = original
+      let buffer = ''
+      const body = res.body.pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream({
+        transform(chunk, controller) {
+          const lines = (buffer + chunk).split('\n')
+          buffer = lines.pop()
+          for (const line of lines) {
+            if (line && JSON.parse(line).thread) {
+              controller.error(new TypeError('Network Error'))
+              return
+            }
+            controller.enqueue(line + '\n')
+          }
+        },
+      })).pipeThrough(new TextEncoderStream())
+      return new Response(body)
+    }
+  })
+  await loseReceipt()
+  await composer(page).fill('断线核对 LAB_ORDER')
+  await composer(page).press('Enter')
+  await expectText(page.locator('.live').first(), '首次')
+  for (let i = 0; i < 2; i++) {
+    await composer(page).fill('相同的追加')
+    await composer(page).press('Enter')
+  }
+  await page.locator('.pending-question').first().waitFor({ state: 'hidden' })
+  assert.equal(await composer(page).inputValue(), '')
+  await expectText(page.locator('.dialogue'), '会话标识不匹配')
+  await expectText(page.locator('.input-area'), '3 条消息未确认')
+  assert.equal(await page.locator('.chat-message').count(), 0)
+  releasePage()
+  await expectText(answer(page), '本轮结论')
+  assert.doesNotMatch(await page.locator('.input-area').innerText(), /未确认|Network Error|连接中断/)
+  assert.equal(await sessionButton(page, draft).count(), 0)
+  assert.equal(await page.locator('.chat-message[data-role="user"]').count(), 3)
+  const recovered = new URL(page.url()).hash.split('/').at(-1)
+  await loseReceipt()
+  await composer(page).fill('后台断线 LAB_DELAY')
+  await composer(page).press('Enter')
+  await expectText(page.locator('.live'), '读取项目文件中')
+  await composer(page).fill('原会话草稿')
+  await create(page, directory, agent)
+  await composer(page).fill('另一会话草稿')
+  await expectText(sessionButton(page, recovered), '已完成')
+  assert.equal(await composer(page).inputValue(), '另一会话草稿')
+  await sessionButton(page, recovered).click()
+  await expectText(page.locator('.timeline-chat'), '后台断线 LAB_DELAY')
+  await page.locator('.input-area .advice').waitFor({ state: 'hidden' })
+  assert.equal(await composer(page).inputValue(), '原会话草稿')
+  assert.equal(await page.locator('.chat-message[data-role="user"]').count(), 4)
+  await page.close()
+  console.log('checked native thread recovery, mismatched pages and background drafts')
+}
 async function checkResult(page, command, text) {
   const before = page.url()
   await composer(page).fill(command)
@@ -325,6 +407,7 @@ try {
   const docs = await add(p, east, 'docs', '部署手册')
   const a = Object.values(east.agents)
   const b = Object.values(west.agents)
+  await checkDisconnect(docs, a[0])
   const host = field(p, '工作台主机'),
     agent = field(p, '工作台 Agent')
   const rows = p.locator('[data-directory-id]')
@@ -880,6 +963,8 @@ try {
   await composer(mobile).fill('断线草稿')
   await composer(mobile).press('Enter')
   await expectText(mobile.locator('.input-area .error'), '连接中断')
+  assert.equal(await composer(mobile).inputValue(), '')
+  await btn(mobile, '取回到空输入框').click()
   assert.equal(await composer(mobile).inputValue(), '断线草稿')
   // A cached conversation must disappear if its subscription is rejected.
   await mobile.routeWebSocket(/\/api\/native\/watch\?.*thread=/, (ws) => ws.close({ code: 4403 }))

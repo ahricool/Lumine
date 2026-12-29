@@ -14,6 +14,7 @@ export function deliver(chat: Chat, pending: Pending) {
     for (const message of pending.questions) {
       if (message.sent) continue
       if (!pending.ready) break
+      message.attempted = true
       await request('/native/steer', {
         ...binding(chat),
         client_id: pending.client_id,
@@ -30,6 +31,16 @@ export function deliver(chat: Chat, pending: Pending) {
       pending.delivery = undefined
     })
 }
+export class StreamInterrupted extends Error {
+  constructor() {
+    super('连接中断，请先核对主机上的会话记录。')
+  }
+}
+
+function interrupted(): never {
+  throw new StreamInterrupted()
+}
+
 export async function sendNative(chat: Chat, pending: Pending) {
   const uid = account.value!.uid
   const res = await fetch('/api/native/send', {
@@ -41,7 +52,7 @@ export async function sendNative(chat: Chat, pending: Pending) {
       client_id: pending.client_id,
       content: pending.questions[0].content,
     }),
-  })
+  }).catch(interrupted)
   if (!res.ok || !res.body) {
     if (res.status === 401 && account.value?.uid === uid) account.value = null
     throw new Error((await res.json().catch(() => null))?.detail || '发送失败')
@@ -49,8 +60,8 @@ export async function sendNative(chat: Chat, pending: Pending) {
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ''
   while (true) {
-    const { value, done } = await reader.read()
-    if (done) throw new Error('连接中断，请先核对主机上的会话记录。')
+    const { value, done } = await reader.read().catch(interrupted)
+    if (done) throw new StreamInterrupted()
     buffer += value
     const lines = buffer.split('\n')
     buffer = lines.pop()!
@@ -123,6 +134,10 @@ export function useConversation(
   }
   function apply(page: NativePage, previous = false) {
     if (disposed) return
+    if (page.session.thread !== target.thread) {
+      failed('会话标识不匹配，请重新读取。')
+      return
+    }
     error.value = ''
     if (!page.unchanged) {
       const rows = page.messages
