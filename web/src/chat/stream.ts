@@ -1,6 +1,6 @@
 import { account, request } from '../account'
-import { inject, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
-import { subscribe, transcriptKey, type NativePage } from './nativeSync'
+import { onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { subscribe, type NativePage } from './nativeSync'
 import type { Chat, ChatMessage, Pending, View } from './types'
 
 export function binding(chat: Chat) {
@@ -77,7 +77,8 @@ export async function sendNative(chat: Chat, pending: Pending) {
         pending.ready = true
         deliver(chat, pending)
       } else if (item.prompt) pending.prompt = item.prompt
-      else {
+      else if (item.shared) pending.detached = true
+      else if (!pending.detached) {
         // Older Workers have no position. Split at least at local follow-ups.
         const question = pending.questions[item.after] ?? pending.questions.at(-1)!
         const last = question.replies.at(-1)
@@ -91,42 +92,23 @@ export async function sendNative(chat: Chat, pending: Pending) {
   }
 }
 
-// Keep recent history as well as the latest Worker page. Bound both the
-// number of mounted messages on return and the text held for inactive chats.
-function recent(rows: ChatMessage[]) {
-  let start = rows.length
-  let size = 0
-  while (start > 0 && rows.length - start < 150) {
-    size += rows[start - 1].content.length
-    if (size > 450_000) break
-    start--
-  }
-  return start ? rows.slice(start) : rows
-}
-
 export function useConversation(
   target: Chat,
   view: View,
-  changed: (c: Chat, cached?: boolean) => void,
+  changed: (c: Chat) => void,
 ) {
-  const transcripts = inject(transcriptKey)!
-  const key = target.thread && !target.reason ? target.id : undefined
-  const saved = key ? transcripts.get(key) : undefined
-  const chat = ref<Chat>(saved?.session ?? target)
-  const messages = shallowRef<ChatMessage[]>(saved?.messages ?? [])
-  let version = saved?.version
+  const chat = ref<Chat>(target)
+  const messages = shallowRef<ChatMessage[]>([])
   const error = ref(''),
-    more = ref(saved?.more ?? false),
+    more = ref(false),
     paging = ref(false),
-    busy = ref(saved?.busy ?? false)
+    busy = ref(false)
   let live: ReturnType<typeof subscribe> | undefined
   let disposed = false
   function failed(message: string) {
     if (disposed) return
     error.value = message
-    if (key) transcripts.delete(key)
     view.finishing = undefined
-    version = undefined
     messages.value = []
     more.value = false
     chat.value = { ...target }
@@ -153,29 +135,16 @@ export function useConversation(
     }
     if (!previous) {
       view.awaitingPage = false
-      version = page.version
       busy.value = !!page.busy
       chat.value = { ...target, ...page.session }
       changed(chat.value)
-    }
-    if (key) {
-      const rows = recent(messages.value)
-      transcripts.delete(key)
-      transcripts.set(key, {
-        session: chat.value,
-        messages: rows,
-        more: more.value || rows.length < messages.value.length,
-        busy: busy.value,
-        version,
-      })
-      if (transcripts.size > 12) transcripts.delete(transcripts.keys().next().value!)
     }
   }
   function load() {
     if (disposed) return
     if (!target.thread) changed(target)
     else if (live) live.refresh()
-    else live = subscribe<NativePage>({ ...binding(target), thread: target.thread }, apply, failed, version)
+    else live = subscribe<NativePage>({ ...binding(target), thread: target.thread }, apply, failed)
   }
   async function older() {
     const before = messages.value[0]?.id
@@ -190,15 +159,7 @@ export function useConversation(
       paging.value = false
     }
   }
-  onMounted(() => {
-    if (key && saved) {
-      // A matching version can leave the socket silent until the next update.
-      transcripts.delete(key)
-      transcripts.set(key, saved)
-      changed(saved.session, true)
-    }
-    load()
-  })
+  onMounted(load)
   onBeforeUnmount(() => {
     disposed = true
     live?.close()

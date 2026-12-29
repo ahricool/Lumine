@@ -47,6 +47,63 @@ def details(data):
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
+class TurnPreview:
+    """Bounded display state, discarded with the running CLI request."""
+
+    def __init__(self, msg):
+        self.after_id = msg.get("after_id")
+        self.questions = []
+        self.remaining = 96_000
+        self.version = 0
+        self.truncated = False
+        self.question(msg["client_id"], msg["content"])
+
+    def take(self, text):
+        self.version += 1
+        value = text[: self.remaining]
+        # Also bound the number of tiny frames sent through the encrypted relay.
+        self.remaining = max(0, self.remaining - len(value) - 1)
+        if len(value) < len(text):
+            self.truncated = True
+        return value
+
+    def question(self, key, text):
+        if len(self.questions) >= 128 or self.truncated:
+            self.truncated = True
+            return
+        self.questions.append(
+            {"id": key, "content": self.take(text), "sent": True, "replies": []}
+        )
+
+    def append(self, kind, text, after=None, segment=None):
+        if self.truncated:
+            return
+        question = self.questions[-1 if after is None else after]
+        parts = question["replies"]
+        if (
+            kind == "text"
+            and parts
+            and parts[-1]["kind"] == kind
+            and parts[-1]["segment"] == segment
+        ):
+            parts[-1]["content"] += self.take(text)
+        else:
+            self.remaining = max(0, self.remaining - 128)
+            parts.append({"kind": kind, "content": self.take(text), "segment": segment})
+
+    def snapshot(self, known, ready):
+        version = self.version * 4 + 2 * int(self.truncated) + int(ready)
+        if known == version:
+            return {"unchanged": True}
+        return {
+            "version": version,
+            "questions": self.questions,
+            "afterId": self.after_id,
+            "ready": ready,
+            "truncated": self.truncated,
+        }
+
+
 class NativeTurn(project_codex.Transport):
     model = None
     provider = None
@@ -65,6 +122,7 @@ class NativeTurn(project_codex.Transport):
         self.agy_commands = None
         self.seen = set()
         self.acks = {}
+        self.inputs = {}
         self.prompts = set()
         self.replays = set()
 
@@ -103,6 +161,7 @@ class NativeTurn(project_codex.Transport):
         key = self.request["native_id"]
         text = [{"type": "text", "text": content}]
         if self.request["engine"] == "codex":
+            self.inputs[message_id] = content
             ack = self.acks[message_id] = asyncio.get_running_loop().create_future()
             try:
                 await self.send(
@@ -117,6 +176,7 @@ class NativeTurn(project_codex.Transport):
                 if not await ack:
                     raise ProjectError("Codex 未确认追加消息，请核对原生会话")
             finally:
+                self.inputs.pop(message_id, None)
                 self.acks.pop(message_id, None)
         elif self.request["engine"] == "agy":
             rpc_id = 3 + len(self.seen)
@@ -134,6 +194,9 @@ class NativeTurn(project_codex.Transport):
                 uuid=message_id,
                 message={"role": "user", "content": content},
             )
+
+        if self.request["engine"] != "codex" and "preview" in self.request:
+            self.request["preview"].question(message_id, content)
 
     @property
     def cwd(self):
@@ -286,7 +349,7 @@ class NativeTurn(project_codex.Transport):
                 "clientInfo": {
                     "name": "lumine",
                     "title": "Lumine",
-                    "version": "2.13.0",
+                    "version": "2.14.0",
                 },
                 "capabilities": {"experimentalApi": True},
             },
@@ -361,6 +424,10 @@ class NativeTurn(project_codex.Transport):
                     ok = (packet.get("result") or {}).get("turnId") == turn
                     if ok:
                         accepted += 1
+                        if "preview" in self.request:
+                            self.request["preview"].question(
+                                packet["id"], self.inputs[packet["id"]]
+                            )
                     ack.set_result(ok)
                 continue
             if "id" in packet and method:

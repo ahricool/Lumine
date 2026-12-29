@@ -44,11 +44,20 @@ class Control(Target):
     client_id: UUID
 
 
+class ThreadControl(Control):
+    thread: UUID | None = None
+
+
+class Preview(ThreadControl):
+    thread: UUID
+    known: int | None = Field(default=None, ge=0)
+
+
 class Stop(Control):
     from_reminder: bool = False
 
 
-class Steer(Control):
+class Steer(ThreadControl):
     message_id: UUID
     content: str = Field(min_length=1)
 
@@ -64,8 +73,17 @@ def can_control(db, uid, body, link):
         db.execute(
             """SELECT 1 FROM native_permits WHERE id=%s AND owner_id=%s
         AND directory_id=%s AND agent_id=%s AND link=%s
-        AND sent AND NOT uncertain AND NOT stopping AND (expires IS NULL OR expires>now())""",
-            (body.client_id, uid, body.directory_id, body.agent_id, link),
+        AND sent AND NOT uncertain AND NOT stopping AND (expires IS NULL OR expires>now())
+        AND (%s::uuid IS NULL OR thread=%s)""",
+            (
+                body.client_id,
+                uid,
+                body.directory_id,
+                body.agent_id,
+                link,
+                getattr(body, "thread", None),
+                getattr(body, "thread", None),
+            ),
         ).fetchone()
     )
 
@@ -109,13 +127,13 @@ def dispatchable(store, link, msg, connection):
                 or d["path"] != msg["project"]["path"]
             ):
                 return False
-            if msg["op"] in ("answer", "steer"):
-                return can_control(
-                    db,
-                    uid,
-                    Control(**body.model_dump(), client_id=msg["client_id"]),
-                    link,
+            if msg["op"] in ("answer", "steer", "preview"):
+                control = ThreadControl(
+                    **body.model_dump(),
+                    client_id=msg["client_id"],
+                    thread=msg.get("thread"),
                 )
+                return can_control(db, uid, control, link)
             if msg["op"] == "send":
                 return bool(
                     db.execute(
@@ -223,7 +241,11 @@ def prepare(store, uid, body, op):
         if op == "send":
             db.execute("SELECT pg_advisory_xact_lock(70701)")
         d, link = target(db, uid, body)
-        if op in ("answer", "steer") and not can_control(db, uid, body, link):
+        if op == "preview" and d["worker_minor"] < 14:
+            raise ValueError("实时进度恢复需要 Worker 2.14.0 或更高版本")
+        if op in ("answer", "steer", "preview") and not can_control(
+            db, uid, body, link
+        ):
             raise PermissionError
         if op in ("send", "steer"):
             if not body.content.strip():
@@ -262,6 +284,19 @@ def prepare(store, uid, body, op):
             timeout=timeout,
             **body.model_dump(mode="json"),
         )
+        if op == "send" and d["worker_minor"] >= 14:
+            # Presentation boundary only. Never take session identity or message
+            # offsets from the browser when reconstructing an ongoing turn.
+            packet["after_id"] = 0
+            if body.thread:
+                latest = db.execute(
+                    """SELECT payload->'messages'->-1->>'id' AS last_id FROM native_cache
+                       WHERE directory_id=%s AND agent_id=%s AND thread=%s""",
+                    native_cache.key(body),
+                ).fetchone()
+                packet["after_id"] = (
+                    int(latest["last_id"]) if latest and latest["last_id"] else None
+                )
         return link, d["route"], d["supervised"], packet
 
 
@@ -337,6 +372,8 @@ def finish(store, uid, body, link, outcome):
         directory, current = target(db, uid, body)
         if current != link:
             raise ValueError("Worker 连接已变化，请刷新核对")
+        if isinstance(body, Preview) and not can_control(db, uid, body, link):
+            raise PermissionError
         if isinstance(body, Read):
             outcome["busy"] = session_busy(
                 db, body, directory["spec"].get("engine", "codex")
@@ -348,14 +385,20 @@ def finish(store, uid, body, link, outcome):
 def permits(request: Request, user: User):
     with request.app.state.store.session() as db:
         rows = db.execute(
-            """SELECT p.id,p.directory_id,p.agent_id,p.thread,
+            """SELECT p.id,p.directory_id,p.agent_id,p.thread,p.owner_id=%s AS own,p.stopping,
           CASE WHEN p.owner_id=%s AND NOT p.uncertain AND NOT p.stopping THEN p.prompt END AS prompt,
           (p.uncertain OR coalesce(p.expires<now(),false) OR l.session IS NULL) AS review,
           (extract(epoch FROM now()-p.started_at)*1000)::bigint AS elapsed_ms,
           CASE WHEN p.owner_id=%s AND NOT p.stopping THEN p.remind_after END AS remind_after
           FROM native_permits p LEFT JOIN worker_links l ON p.link=l.session
           WHERE owner_id=%s OR %s""",
-            (user["uid"], user["uid"], user["uid"], user["role"] == "admin"),
+            (
+                user["uid"],
+                user["uid"],
+                user["uid"],
+                user["uid"],
+                user["role"] == "admin",
+            ),
         ).fetchall()
         for row in rows:
             if row["review"] or row["elapsed_ms"] is None:
@@ -421,9 +464,9 @@ async def exchange(store, uid, body, op, preview=None):
                     if not current:
                         break
                     if current != route and not (op == "send" and current == link):
-                        # Only the single-use answer token can be retried. Never
-                        # replay sends or follow-ups on an ambiguous handoff.
-                        if op != "answer" or not supervised:
+                        # A preview read and a single-use answer token can follow
+                        # a supervised reconnect. Never replay sends or follow-ups.
+                        if op not in ("answer", "preview") or not supervised:
                             break
                         relay.remove(address)
                         route = current
@@ -445,6 +488,9 @@ async def exchange(store, uid, body, op, preview=None):
                             "native_id": str(body.thread) if body.thread else None,
                         }
                     )
+                    continue
+                if item.get("kind") == "shared" and op == "send":
+                    preview.append({"shared": True})
                     continue
                 if "prompt" in item and op == "send":
                     preview.append({"prompt": scrub(item["prompt"])})
@@ -655,6 +701,18 @@ async def send(request: Request, user: User, body: Send):
     return StreamingResponse(
         stream(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"}
     )
+
+
+@router.post("/preview")
+async def preview(request: Request, user: User, body: Preview):
+    result = await exchange(request.app.state.store, user["uid"], body, "preview")
+    # Apply the same split-credential protection as the initial response.
+    stream = StreamFilter()
+    for question in result.get("questions", []):
+        for part in question["replies"]:
+            if part["kind"] == "text":
+                part["content"] = stream.text(part["content"])
+    return result
 
 
 @router.post("/steer")

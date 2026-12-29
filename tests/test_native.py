@@ -243,11 +243,33 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
                 c.post("/api/native/steer", json=dict(extra, content=" ")).status_code
                 == 409
             )
+            wrong_thread = dict(extra, thread=str(uuid4()))
+            assert c.post("/api/native/steer", json=wrong_thread).status_code == 403
             assert post("native/steer", **extra)["accepted"]
+            watch_turn = dict(chosen, client_id=message["client_id"])
+            snapshot = post("native/preview", **watch_turn)
+            assert snapshot["ready"]
+            assert snapshot["questions"][0]["content"] == "LAB_STEER"
+            assert "读取项目文件中" in snapshot["questions"][0]["replies"][0]["content"]
+            assert snapshot["questions"][1]["content"] == long_text
+            assert post("native/preview", **watch_turn, known=snapshot["version"]) == {
+                "unchanged": True
+            }
+            for wrong in (
+                dict(watch_turn, client_id=str(uuid4())),
+                dict(watch_turn, thread=str(uuid4())),
+                dict(watch_turn, **other),
+            ):
+                assert c.post("/api/native/preview", json=wrong).status_code == 403
             (permit,) = c.get("/api/native/permits").json()
             assert permit.pop("elapsed_ms") >= 0
             assert permit == dict(
-                chosen, id=message["client_id"], review=False, remind_after=3600
+                chosen,
+                id=message["client_id"],
+                review=False,
+                remind_after=3600,
+                own=True,
+                stopping=False,
             )
             assert c.post("/api/native/steer", json=extra).status_code == 409
             extra.update(message_id=str(uuid4()), content="two")
@@ -255,6 +277,7 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
             assert list(lines)[-1] == first
         assert not c.get("/api/native/permits").json()
         assert c.post("/api/native/steer", json=extra).status_code == 403
+        assert c.post("/api/native/preview", json=watch_turn).status_code == 403
         history = post("native/read", **chosen)["messages"]
         assert [m["content"] for m in history[-4:-1]] == ["LAB_STEER", long_text, "two"]
         assert history[-1]["content"].endswith(long_text + " + two")
@@ -264,7 +287,7 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
             "native/send", **chosen, client_id=failed, content="LAB_LOST"
         )
         held = c.get("/api/native/permits").json()
-        assert held == [dict(chosen, id=failed, review=True)]
+        assert held == [dict(chosen, id=failed, review=True, own=True, stopping=False)]
         independent = post(
             "native/send", **target, client_id=str(uuid4()), content="independent"
         )
@@ -772,3 +795,27 @@ def test_agy_history_reader_is_not_a_running_turn(tmp_path, monkeypatch):
         assert listing["sessions"][0]["state"] == "interrupted"
 
     asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+def test_live_preview_is_bounded_and_preserves_item_boundaries():
+    from lumine.native_turn import TurnPreview
+
+    turn = TurnPreview({"client_id": "one", "content": "first", "after_id": 8})
+    turn.append("text", "part", after=0, segment=1)
+    turn.question("two", "second")
+    turn.append("text", " two", after=0, segment=1)
+    turn.append("text", "third", after=1, segment=2)
+    view = turn.snapshot(None, True)
+    assert view["afterId"] == 8
+    assert [q["replies"][0]["content"] for q in view["questions"]] == [
+        "part two",
+        "third",
+    ]
+    assert not turn.snapshot(view["version"], False)["ready"]
+    turn.append("text", "x" * 150_000)
+    clipped = turn.snapshot(view["version"], True)
+    assert clipped["truncated"]
+    assert len(clipped["questions"][-1]["replies"][-1]["content"]) < 96_000
+    turn.question("three", "ignored")
+    turn.append("text", "omitted", after=2)
+    assert turn.snapshot(clipped["version"], True) == {"unchanged": True}

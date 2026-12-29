@@ -125,6 +125,25 @@ def test_agy_prompt_survives_loss_of_single_controller(dsn, tmp_path, monkeypatc
             )
             assert workers[0].poll() is None
             control = dict(target, client_id=msg["client_id"])
+
+            def preview_after_reconnect(control=control, thread=thread):
+                # The previous heartbeat and prompt can outlive the killed
+                # process. As in the UI, retry only this read during reconnect.
+                preview = c.post(
+                    "/api/native/preview", json=dict(control, thread=thread)
+                )
+                if (
+                    preview.status_code == 409
+                    and "Worker 离线" in preview.json()["detail"]
+                ):
+                    return None
+                assert preview.is_success, preview.text
+                return preview.json()
+
+            assert (
+                wait_for(preview_after_reconnect)["questions"][0]["content"]
+                == "LAB_RECONNECT"
+            )
             if stop:
                 c.post("/api/native/stop", json=control).raise_for_status()
             else:

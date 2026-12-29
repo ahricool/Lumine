@@ -27,7 +27,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.13.0"
+VERSION = "2.14.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -216,6 +216,8 @@ class Supervisor:
                 self.complete(client, packet)
 
         async def emit(kind, text, **position):
+            if kind != "ready":
+                msg["preview"].append(kind, text, **position)
             await reply({"delta": text, "kind": kind, **position})
 
         async def ask(prompt):
@@ -224,7 +226,7 @@ class Supervisor:
         try:
             timeout = msg["timeout"]
             async with asyncio.timeout(None if timeout is None else timeout + 5):
-                if msg["op"] == "steer":
+                if msg["op"] in ("steer", "preview"):
                     active = self.executing.get(msg["client_id"])
                     if (
                         not active
@@ -232,12 +234,28 @@ class Supervisor:
                         or active["agent_id"] != msg["agent_id"]
                         or active["engine"] != msg["engine"]
                         or active["project"]["path"] != msg["project"]["path"]
-                        or "steer" not in active
+                        or (msg["op"] == "steer" and "steer" not in active)
+                        or (
+                            msg.get("thread")
+                            and msg["thread"]
+                            != (active.get("native_id") or active.get("thread"))
+                        )
                     ):
                         raise project_tools.ProjectError("本轮已结束或会话已变化")
-                    await active["steer"](msg["message_id"], msg["content"])
-                    data = {"accepted": True}
+                    if msg["op"] == "preview":
+                        data = active["preview"].snapshot(
+                            msg.get("known"), "steer" in active
+                        )
+                    else:
+                        await active["steer"](msg["message_id"], msg["content"])
+                        # The originating stream cannot position another page's
+                        # input. Switch it to the same Worker view as its peers.
+                        if msg.get("thread"):
+                            await active["share"]()
+                        data = {"accepted": True}
                 elif msg["op"] == "send":
+                    msg["share"] = lambda: reply({"kind": "shared", "delta": ""})
+                    msg["preview"] = native_turn.TurnPreview(msg)
                     msg["ask"] = ask
                     data = await native_cli.perform(
                         msg, self.path, stop, emit, self.executing
