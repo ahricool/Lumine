@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowDown, ArrowUp, Plus, Square } from 'lucide-vue-next'
+import { ArrowDown, ArrowUp, Folder, Plus, Server, Square } from 'lucide-vue-next'
 import { account, request } from '../account'
-import AppSelect from '../ui/AppSelect.vue'
 import { draftKey, readDraft, writeDraft } from './draft'
 import type { Overview } from '../platform'
 
@@ -28,6 +27,7 @@ const p = defineProps<{
 const emit = defineEmits<{ refreshPermits: []; sent: []; new: [Chat]; agent: [number]; changed: [Chat, boolean?]; reset: [] }>()
 const projectKey = draftKey(account.value!.uid, p.target)
 const composing = computed(() => !p.target.thread && !p.view.submittedId && !p.view.pending)
+const welcome = computed(() => composing.value && !p.view.results?.length)
 const agentAvailable = computed(() => p.agentOptions.some((a) => a.value === p.target.agent_id && !a.disabled))
 if (composing.value) p.view.draft = readDraft(projectKey)
 
@@ -333,11 +333,11 @@ watch(
       }
       await nextTick()
       restore(saved)
-    } else bottom()
+    } else if (!welcome.value) bottom()
     if (!mounted || !contents.value) return
     observer?.disconnect()
     observer = new ResizeObserver(() => {
-      if (following.value) bottom()
+      if (following.value && !welcome.value) bottom()
     })
     observer.observe(contents.value)
     if (timeline.value) observer.observe(timeline.value)
@@ -350,7 +350,10 @@ onBeforeUnmount(() => {
   observer?.disconnect()
   if (timeline.value) p.view.scroll = following.value ? undefined : position()
 })
-defineExpose({ sync })
+function focusAgent() {
+  contents.value?.querySelector<HTMLInputElement>('.agent-choices input:checked')?.focus()
+}
+defineExpose({ sync, focusAgent })
 </script>
 <template>
   <section class="dialogue" aria-label="对话">
@@ -405,10 +408,28 @@ defineExpose({ sync })
             加载更早的消息
           </button>
           <slot v-if="composing" name="unfinished" />
-          <p v-if="!target.thread && !view.pending && !view.results?.length" class="welcome">
-            随时可以开始。
-          </p>
           <CommandResults :rows="results.get(0)" />
+          <div v-if="composing" class="draft-target">
+            <h2 v-if="welcome" class="welcome">随时可以开始。</h2>
+            <div class="agent-choices" role="radiogroup" aria-label="会话 Agent">
+              <label v-for="option in agentOptions" :key="option.value">
+                <input
+                  type="radio"
+                  name="session-agent"
+                  :value="option.value"
+                  :checked="target.agent_id === option.value"
+                  :disabled="option.disabled"
+                  @change="emit('agent', option.value)"
+                />
+                {{ option.label }}
+              </label>
+            </div>
+            <div class="destination">
+              <span><Server :size="15" aria-label="主机" />{{ target.host_name }}</span>
+              <span><Folder :size="15" aria-label="目录" />{{ target.path }}</span>
+            </div>
+            <small v-if="welcome">首条消息发出后，会话保存在主机上。拥有此目录和 Agent 权限的用户可查看并续聊。</small>
+          </div>
           <template v-for="(m, i) in history" :key="m.id">
             <Message
               :m="m"
@@ -487,13 +508,6 @@ defineExpose({ sync })
             @keydown="onKey"
           ></textarea>
           <div class="send-row">
-            <AppSelect
-              v-if="composing"
-              label="会话 Agent"
-              :model-value="target.agent_id"
-              :options="agentOptions"
-              @update:model-value="id => typeof id === 'number' && emit('agent', id)"
-            />
             <small><span v-if="target.thread && !view.pending">主机原生会话 · </span>{{ view.draft.length }} 字符</small>
             <button v-if="view.pending" class="btn push" @click="manage">
               <Square :size="13" />停止生成
@@ -607,10 +621,78 @@ defineExpose({ sync })
   display: flex;
   margin: 10px auto;
 }
-.welcome {
+.draft-target {
+  display: grid;
+  justify-items: center;
+  gap: var(--field-gap);
   text-align: center;
+  overflow-wrap: anywhere;
+}
+.welcome {
+  margin-top: clamp(24px, 14vh, 150px);
+  font-size: 21px;
+}
+.agent-choices,
+.destination {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 12px;
+  color: var(--body);
+}
+.agent-choices label,
+.destination span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.agent-choices label {
+  min-height: var(--field-height);
+  padding: 6px 12px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--field-radius);
+  cursor: pointer;
+}
+.agent-choices input {
+  margin: 0;
+}
+.agent-choices label:has(:focus-visible) {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.agent-choices label:has(:enabled):hover {
+  border-color: var(--brand);
+}
+.agent-choices label:has(:checked) {
+  color: var(--brand);
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+.agent-choices label:has(:disabled) {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.destination {
+  margin-top: 4px;
+}
+.destination svg {
+  flex: none;
   color: var(--muted);
-  margin: clamp(24px, 10vh, 150px) 0 0;
+}
+.draft-target small {
+  margin-top: -8px;
+  line-height: 1.6;
+  text-wrap: balance;
+}
+@media (max-width: 500px) {
+  .welcome {
+    margin-top: clamp(12px, 100dvh - 720px, 72px);
+  }
+  .agent-choices {
+    flex-direction: column;
+    width: min(100%, 250px);
+  }
 }
 .input-area {
   position: relative;
@@ -684,9 +766,6 @@ textarea {
   align-items: center;
   gap: 6px;
   margin-top: 8px;
-}
-.send-row .field-select {
-  max-width: min(48%, 210px);
 }
 .send-row small {
   min-width: 0;

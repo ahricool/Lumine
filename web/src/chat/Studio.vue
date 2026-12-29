@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import AppSelect from '../ui/AppSelect.vue'
-import { computed, inject, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   Archive,
   Folder,
@@ -555,11 +555,14 @@ function begin(current?: Chat) {
   directoryQuery.value = ''
   compose(d, id)
 }
-function switchAgent(id: number) {
+async function switchAgent(id: number) {
   const d = directory.value
   if (!d || !d.agent_ids.includes(id) || !installed(id) || nativeTarget.value?.thread || chatViews.value.pending) return
   if (agent.value && id !== agent.value) agent.value = ''
   compose(d, id)
+  // Switching the keyed conversation replaces the focused radio.
+  await nextTick()
+  chatPanel.value?.focusAgent()
 }
 onMounted(() => {
   loadDirs()
