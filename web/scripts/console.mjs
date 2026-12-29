@@ -200,15 +200,62 @@ try {
       await click('结束维护', host)
       await click('停止接单', host)
       await click('恢复接单', host)
+      assert.ok(await btn('归档', host).isDisabled())
       await click('停用', host)
+      await click('停用接入', dialog)
       await click('启用', host)
       assert.doesNotMatch(await host.innerText(), /账号池/)
       await click('编辑', host)
       assert.doesNotMatch(await dialog.innerText(), /最大并发|调用并发/)
       await label('描述', dialog).fill('demo')
       await click('保存', dialog)
+      await click('停用', host)
+      await click('停用接入', dialog)
+      // An isolated managed card exercises the destructive action without
+      // contacting a real host. SSH removal is covered in test_provision.py.
+      let removed = false
+      const updated_at = '2026-12-29T00:00:00Z'
+      const overview = async (route) => {
+        const response = await route.fetch()
+        const json = await response.json()
+        const example = json.hosts.find((h) => h.config.name === 'EAST')
+        json.hosts.push({
+          ...example, id: 999999, link: null, online: false, used: 0, active: 0, held: 0,
+          config: { ...example.config, name: '测试卸载', enabled: !removed },
+          deployment: { username: 'test', state: removed ? 'uninstalled' : 'ready', target: 'a'.repeat(40), updated_at },
+        })
+        await route.fulfill({ response, json })
+      }
+      await page.route('**/api/overview', overview)
+      await page.route('**/api/hosts/999999/disable', async (route) => {
+        assert.deepEqual(route.request().postDataJSON(), { updated_at })
+        removed = true
+        await route.fulfill({ status: 202, json: { ok: true } })
+      })
       await click('归档', host)
       await host.waitFor({ state: 'hidden' })
+      const managed = page.locator('article').filter({ hasText: '测试卸载' })
+      await click('停用', managed)
+      assert.match(await dialog.innerText(), /Lumine_work/)
+      await capture('uninstall')
+      if (width === 390) {
+        await page.emulateMedia({ colorScheme: 'dark' })
+        await scheme('dark')
+        await capture('uninstall-dark')
+        await page.emulateMedia({ colorScheme: 'light' })
+      }
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+      assert.ok(!removed && await btn('归档', managed).isDisabled())
+      await click('停用', managed)
+      await click('停用并卸载', dialog)
+      await managed.getByText('已卸载', { exact: true }).waitFor()
+      assert.ok(removed && await btn('归档', managed).isEnabled())
+      await click('启用', managed)
+      await btn('启用并安装', dialog).waitFor()
+      await click('取消', dialog)
+      await page.unroute('**/api/overview', overview)
+
       assert.equal(await page.getByRole('button', { name: 'Agent', exact: true }).count(), 0)
       await click('设置')
       await label('项目').fill('测试项目')

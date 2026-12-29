@@ -21,7 +21,7 @@ from .resources import Host
 from .worker import VERSION
 
 REPOSITORY = "https://github.com/ahricool/Lumine.git"
-BUSY = ("queued", "deploying", "connecting")
+BUSY = ("queued", "deploying", "connecting", "uninstall_queued", "uninstalling")
 
 
 def revision():
@@ -149,7 +149,11 @@ def configure(db, host, body, old):
     ):
         raise ValueError("纳管主机的地址和引用已绑定，更换设备请新增主机")
     if row and row["state"] in BUSY:
-        raise ValueError("请等待 Worker 部署结束")
+        raise ValueError("请等待 Worker 部署或卸载结束")
+    if row and body.enabled != old["config"]["enabled"]:
+        raise ValueError("请使用主机的停用卸载或启用安装操作")
+    if row and body.archived and row["state"] != "uninstalled":
+        raise ValueError("请先完成 Worker 卸载，再归档")
     if not data:
         return
     if not row and "reference" in body.model_fields_set:
@@ -187,7 +191,7 @@ def configure(db, host, body, old):
             origin,codex_path,state,target) VALUES(%s,%s,%s,%s,%s,%s,'queued',%s)
         ON CONFLICT (host_id) DO UPDATE SET username=excluded.username,
             host_key=excluded.host_key,password_ciphertext=excluded.password_ciphertext,
-            origin=excluded.origin,codex_path=excluded.codex_path
+            origin=excluded.origin,codex_path=excluded.codex_path,updated_at=now()
     """,
         (
             host,
@@ -201,24 +205,58 @@ def configure(db, host, body, old):
     )
 
 
-def enqueue(db, host, target):
+def disable(db, host, updated_at):
+    # Same allocation lock as deploy and native send, held by guard_admin.
+    row = db.execute(
+        """SELECT h.config,d.state,d.updated_at FROM hosts h
+           JOIN worker_deployments d ON d.host_id=h.id WHERE h.id=%s FOR UPDATE""",
+        (host,),
+    ).fetchone()
+    if not row or row["config"]["archived"]:
+        raise ValueError("请先恢复已归档主机，仅支持卸载纳管 Worker")
+    if (
+        row["state"] not in ("ready", "failed", "uninstall_failed")
+        or row["updated_at"] != updated_at
+    ):
+        raise ValueError("Worker 状态已变化，请刷新主机列表")
+    if in_use(db, host):
+        raise ValueError("请先停止接单，等待运行结束并核对未知调用")
+    db.execute(
+        """UPDATE hosts SET config=jsonb_set(config,'{enabled}','false'),
+           health='{}',checked_at=NULL,updated_at=now() WHERE id=%s""",
+        (host,),
+    )
+    db.execute("DELETE FROM worker_links WHERE host_id=%s", (host,))
+    db.execute(
+        """UPDATE worker_deployments SET state='uninstall_queued',error=NULL,
+           updated_at=now() WHERE host_id=%s""",
+        (host,),
+    )
+
+
+def enqueue(db, host, target, *, reinstall=False):
     if not REVISION or target != REVISION:
         raise ValueError("后端版本已变化或不可用，请刷新页面")
     cfg = db.execute(
         "SELECT config FROM hosts WHERE id=%s FOR UPDATE", (host,)
     ).fetchone()
-    if not cfg or not cfg["config"]["enabled"] or cfg["config"]["archived"]:
+    if not cfg or cfg["config"]["enabled"] == reinstall or cfg["config"]["archived"]:
         raise ValueError("请先启用主机")
     if in_use(db, host):
         raise ValueError("请先停止接单，等待运行结束并核对未知调用")
     if not db.execute(
         """
         UPDATE worker_deployments SET state='queued',target=%s,updated_at=now(),error=NULL,pending_hash=NULL
-        WHERE host_id=%s AND state IN ('ready','failed')
+        WHERE host_id=%s AND state=ANY(%s)
     """,
-        (target, host),
+        (target, host, ["uninstalled"] if reinstall else ["ready", "failed"]),
     ).rowcount:
         raise ValueError("主机未纳管或已有部署任务")
+    if reinstall:
+        db.execute(
+            "UPDATE hosts SET config=jsonb_set(config,'{enabled}','true'),updated_at=now() WHERE id=%s",
+            (host,),
+        )
 
 
 def overview(db):
@@ -263,13 +301,44 @@ def claim(store):
             WHERE (state='deploying' AND updated_at<now()-interval '6 minutes')
                OR (state='connecting' AND updated_at<now()-interval '90 seconds')
         """)
+        db.execute("""
+            UPDATE worker_deployments SET state='uninstall_failed',updated_at=now(),
+                error='卸载超时或控制中心中断，请核对后重试'
+            WHERE state='uninstalling' AND updated_at<now()-interval '6 minutes'
+        """)
         row = db.execute("""
             SELECT d.*,h.config FROM worker_deployments d JOIN hosts h ON h.id=d.host_id
-            WHERE d.state='queued' ORDER BY d.updated_at LIMIT 1 FOR UPDATE OF d
+            WHERE d.state IN ('queued','uninstall_queued') ORDER BY d.updated_at LIMIT 1 FOR UPDATE OF d
         """).fetchone()
         if not row:
             return
         host = row["host_id"]
+        if row["state"] == "uninstall_queued":
+            if (
+                row["config"]["enabled"]
+                or row["config"]["archived"]
+                or in_use(db, host)
+            ):
+                db.execute(
+                    """UPDATE worker_deployments SET state='uninstall_failed',
+                    error='主机状态已变化或仍有调用，请检查后重试',updated_at=now()
+                    WHERE host_id=%s""",
+                    (host,),
+                )
+                return
+            row["claim"] = db.execute(
+                """UPDATE worker_deployments
+                SET state='uninstalling',updated_at=clock_timestamp()
+                WHERE host_id=%s RETURNING updated_at""",
+                (host,),
+            ).fetchone()["updated_at"]
+            row["projects"] = [
+                p["path"]
+                for p in db.execute(
+                    "SELECT path FROM work_directories WHERE host_id=%s", (host,)
+                )
+            ]
+            return row
         if (
             not REVISION
             or row["target"] != REVISION
@@ -335,6 +404,23 @@ def bootstrap(row):
     )
 
 
+def uninstall_command():
+    # Send the controller's implementation so old installations can be removed.
+    code = Path(__file__).with_name("uninstall_worker.py").read_text()
+    return (
+        "exec sh -ec "
+        + shlex.quote("""
+        export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+        if python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+            exec python3 -I -c "$1"
+        fi
+        exec uv run --offline --no-project --python 3.13 python -I -c "$1"
+    """)
+        + " lumine "
+        + shlex.quote(code)
+    )
+
+
 async def install(row):
     cfg = row["config"]
     host = row["host_id"]
@@ -350,14 +436,37 @@ async def install(row):
             raise InvalidToken
     except (InvalidToken, ValueError):
         return "无法解密，请检查部署密钥或重新填写密码"
-    payload = json.dumps(
-        {
-            "reference": cfg["reference"],
-            "url": f"{row['origin']}/api/worker/{host}",
-            "token": row["token"],
-            "path": row["codex_path"],
-        }
-    )
+    removing = row["state"] == "uninstall_queued"
+    if removing:
+        command = uninstall_command()
+        stdin = (
+            json.dumps(
+                {
+                    "reference": cfg["reference"],
+                    "host": host,
+                    "repo": REPOSITORY,
+                    "projects": row["projects"],
+                    "revisions": [row["installed"], row["target"]],
+                    "tokens": [row["token_hash"], row["pending_hash"]],
+                }
+            )
+            + "\n"
+        )
+    else:
+        command = bootstrap(row)
+        stdin = (
+            cfg["reference"]
+            + "\n"
+            + json.dumps(
+                {
+                    "reference": cfg["reference"],
+                    "url": f"{row['origin']}/api/worker/{host}",
+                    "token": row["token"],
+                    "path": row["codex_path"],
+                }
+            )
+            + "\n"
+        )
     try:
         async with (
             asyncio.timeout(300),
@@ -375,11 +484,19 @@ async def install(row):
             ) as conn,
         ):
             result = await conn.run(
-                bootstrap(row),
-                input=cfg["reference"] + "\n" + payload + "\n",
+                command,
+                input=stdin,
                 stdout=asyncssh.DEVNULL,
                 stderr=asyncssh.DEVNULL,
             )
+        if removing:
+            return {
+                0: None,
+                22: "安装目录有本地改动、额外文件或登记的项目，请移出后重试",
+                25: "无法确认 Worker 进程身份或退出状态，未删除目录",
+                26: "Worker 安装目录、凭据或主机身份不匹配，未删除目录",
+                27: "Worker 正在安装或启动，请稍后重试",
+            }.get(result.exit_status, "卸载未完成，请检查远端安装目录及权限")
         return {
             0: None,
             21: "Git 克隆或拉取失败，请检查 Git、网络和提交",
@@ -395,13 +512,31 @@ async def install(row):
     except asyncssh.HostKeyNotVerifiable:
         return "SSH 公钥不匹配，请核实设备身份"
     except TimeoutError:
-        return "SSH 连接或部署超时"
+        return "SSH 操作超时"
     except (OSError, asyncssh.Error, ValueError):
         return "SSH 连接失败，请检查地址和端口"
 
 
 def finish(store, row, error):
     with store.session() as db:
+        if row["state"] == "uninstall_queued":
+            db.execute(
+                """UPDATE worker_deployments SET state=%s,error=%s,updated_at=now(),
+                installed=CASE WHEN %s THEN NULL ELSE installed END,
+                token_hash=CASE WHEN %s THEN NULL ELSE token_hash END,
+                pending_hash=CASE WHEN %s THEN NULL ELSE pending_hash END
+                WHERE host_id=%s AND state='uninstalling' AND updated_at=%s""",
+                (
+                    "uninstall_failed" if error else "uninstalled",
+                    error,
+                    not error,
+                    not error,
+                    not error,
+                    row["host_id"],
+                    row["claim"],
+                ),
+            )
+            return
         db.execute(
             """UPDATE worker_deployments SET state=%s,error=%s,updated_at=now()
             WHERE host_id=%s AND pending_hash=%s AND state='deploying'""",
@@ -434,7 +569,7 @@ class Provisioner:
             job.add_done_callback(self.jobs.discard)
 
     async def run(self, row):
-        error = "部署中断，请检查主机后重试"
+        error = "操作中断，请检查主机后重试"
         try:
             error = await install(row)
         finally:

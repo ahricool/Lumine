@@ -100,6 +100,13 @@ def test_deploy_from_console(dsn, sign_in, monkeypatch):
             assert not provision.claim(store)
             h = (await c.get("/api/overview")).json()["hosts"][0]
             assert h["deployment"]["state"] == "failed"
+            update = f"/api/hosts?key={host}"
+            for enabled in (True, False):
+                direct = {**h["config"], "archived": True, "enabled": enabled}
+                assert (await c.post(update, json=direct)).status_code == 409
+            assert (
+                await c.post(update, json=dict(h["config"], enabled=False))
+            ).status_code == 409
             assert (await c.post(endpoint, json={"target": "a" * 40})).is_success
             assert not Link(store, host).attach(auth, 2, "2.0.0", "a" * 40)
             monkeypatch.setattr(provision, "REVISION", "b" * 40)
@@ -117,7 +124,36 @@ def test_deploy_from_console(dsn, sign_in, monkeypatch):
             assert (await c.get("/api/overview")).json()["hosts"][0]["deployment"][
                 "state"
             ] == "ready"
+            disable = f"/api/hosts/{host}/disable"
+            stamp = {"updated_at": h["deployment"]["updated_at"]}
+            assert (await c.post(disable, json=stamp)).status_code == 409
+            h = (await c.get("/api/overview")).json()["hosts"][0]
+            stamp = {"updated_at": h["deployment"]["updated_at"]}
+            assert (await c.post(disable, json=stamp)).status_code == 202
+            assert (await c.post(disable, json=stamp)).status_code == 409
+            assert not link.attach("Bearer " + second["token"], 2, "2.0.0", "b" * 40)
+            removal = provision.claim(store)
+            assert removal["state"] == "uninstall_queued"
+            assert not provision.claim(store)
+            archived = dict(h["config"], enabled=False, archived=True)
+            assert (await c.post(update, json=archived)).status_code == 409
+            provision.finish(store, removal, "SSH 连接失败")
+            assert (await c.post(update, json=archived)).status_code == 409
+            h = (await c.get("/api/overview")).json()["hosts"][0]
+            assert h["deployment"]["state"] == "uninstall_failed"
+            retry = {"updated_at": h["deployment"]["updated_at"]}
+            assert (await c.post(disable, json=retry)).status_code == 202
+            current = provision.claim(store)
+            provision.finish(store, removal, None)
+            assert (await c.post(update, json=archived)).status_code == 409
+            provision.finish(store, current, None)
+            assert (await c.post(update, json=archived)).is_success
             with store.session() as db:
+                row = db.execute("SELECT * FROM worker_deployments").fetchone()
+                assert row["state"] == "uninstalled"
+                assert not any(
+                    row[k] for k in ("token_hash", "pending_hash", "installed")
+                )
                 db.execute(
                     "INSERT INTO users(username,email,role,password_hash) VALUES('guest','guest@local','user',%s)",
                     (hash_password("test-only"),),
@@ -129,6 +165,7 @@ def test_deploy_from_console(dsn, sign_in, monkeypatch):
                     json={"email": "guest@local", "password": "test-only"},
                 )
             ).is_success
+            assert (await c.post(disable, json=stamp)).status_code == 403
             public = await c.get("/api/overview")
             assert public.json()["hosts"][0]["deployment"] is None
             assert (
@@ -380,8 +417,12 @@ def test_ssh_to_worker_and_explicit_upgrade(
                     if a["host_id"] == host and a["engine"] == "codex"
                 )
                 await until(c, await submit(c, agent), ["completed"])
+                disable = f"/api/hosts/{host}/disable"
                 active = await submit(c, agent, "SLOW")
                 await until(c, active, ["running"])
+                stamp = {"updated_at": h["deployment"]["updated_at"]}
+                assert (await c.post(disable, json=stamp)).status_code == 409
+                assert pidfile.read_text() == original
                 assert (
                     await c.post(endpoint, json={"target": first})
                 ).status_code == 409
@@ -458,6 +499,68 @@ def test_ssh_to_worker_and_explicit_upgrade(
                     password.strip()
                     not in (Path(pidfile.parent) / ".worker.log").read_text()
                 )
+
+                async def remove(expected):
+                    current = await status()
+                    response = await c.post(
+                        disable,
+                        json={"updated_at": current["deployment"]["updated_at"]},
+                    )
+                    assert response.status_code == 202, response.text
+                    async with asyncio.timeout(18):
+                        while True:
+                            h = await status()
+                            assert not h["config"]["enabled"]
+                            if h["deployment"]["state"] not in (
+                                "uninstalling",
+                                "uninstall_queued",
+                            ):
+                                assert h["deployment"]["state"] == expected, h[
+                                    "deployment"
+                                ]["error"]
+                                return h
+                            await asyncio.sleep(0.2)
+
+                pid = int(pidfile.read_text())
+                project = home / "project"
+                project.mkdir()
+                keep = project / "keep"
+                keep.write_text("safe")
+                (checkout / ".env").write_text("user data")
+                failure = await remove("uninstall_failed")
+                assert "本地改动" in failure["deployment"]["error"]
+                assert (checkout / ".env").read_text() == "user data"
+                os.kill(pid, 0)
+                (checkout / ".env").unlink()
+                git("-C", str(checkout), "switch", "-qc", "local-work")
+                git("-C", str(checkout), "commit", "--allow-empty", "-qm", "local")
+                failure = await remove("uninstall_failed")
+                assert "本地改动" in failure["deployment"]["error"]
+                git("-C", str(checkout), "checkout", "--detach", second)
+                await remove("uninstall_failed")  # Local branch still holds the commit.
+                os.kill(pid, 0)
+                git("-C", str(checkout), "branch", "-D", "local-work")
+                identity.write_text("OTHER")
+                failure = await remove("uninstall_failed")
+                assert "身份" in failure["deployment"]["error"]
+                os.kill(pid, 0)
+                identity.write_text(reference)
+                removed = await remove("uninstalled")
+                assert not checkout.exists() and not removed["link"]
+                with pytest.raises(ProcessLookupError):
+                    os.kill(pid, 0)
+                assert keep.read_text() == "safe"
+                update = f"/api/hosts?key={host}"
+                off = removed["config"]
+                assert (await c.post(update, json=dict(off, archived=True))).is_success
+                reinstall = {"target": second, "reinstall": True}
+                assert (await c.post(endpoint, json=reinstall)).status_code == 409
+                assert (await c.post(update, json=off)).is_success
+                assert (await c.post(endpoint, json=reinstall)).status_code == 202
+                await ready(second)
+                assert json.loads(config.read_text())["token"] != updated["token"]
+                await remove("uninstalled")
+                assert not checkout.exists()
         finally:
             if legacy and legacy.returncode is None:
                 legacy.terminate()
@@ -493,3 +596,57 @@ def test_legacy_default_is_archived_without_ssh(dsn, monkeypatch):
                 cfg = db.execute(f"SELECT config FROM {table}").fetchone()["config"]
                 assert cfg["archived"] and not cfg["enabled"]
         assert store.get(task["id"])["title"] == "old"
+
+
+def test_uninstall_migration(dsn, migration):
+    import psycopg
+    from alembic import command
+
+    command.downgrade(migration, "0013_native_timer")
+    with psycopg.connect(dsn) as db:
+        host = db.execute(
+            "INSERT INTO hosts(config) VALUES('{}') RETURNING id"
+        ).fetchone()[0]
+        db.execute(
+            """INSERT INTO worker_deployments
+            (host_id,username,host_key,password_ciphertext,origin,codex_path,state,target)
+            VALUES(%s,'test','test','test','test','test','ready','test')""",
+            (host,),
+        )
+    command.upgrade(migration, "head")
+    with psycopg.connect(dsn) as db:
+        assert db.execute("SELECT state FROM worker_deployments").fetchone() == (
+            "ready",
+        )
+        db.execute("UPDATE worker_deployments SET state='uninstalling'")
+    with pytest.raises(Exception, match="请先完成 Worker 卸载"):
+        command.downgrade(migration, "0013_native_timer")
+    with psycopg.connect(dsn) as db:
+        db.execute("UPDATE worker_deployments SET state='uninstalled'")
+    command.downgrade(migration, "0013_native_timer")
+    with psycopg.connect(dsn) as db:
+        assert db.execute("SELECT state FROM worker_deployments").fetchone() == (
+            "failed",
+        )
+
+
+def test_uninstall_does_not_signal_stale_pid(tmp_path):
+    import os
+
+    from lumine import uninstall_worker
+
+    base = tmp_path / "svr"
+    checkout = base / "Lumine_work"
+    base.mkdir()
+    data = {"reference": "TEST"}
+    uninstall_worker.remove(data, base)
+    checkout.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(SystemExit, match="26"):
+        uninstall_worker.remove(data, base)
+    checkout.unlink()
+    checkout.mkdir()
+    path = checkout / ".worker.pid"
+    path.write_text(str(os.getpid()))
+    with path.open() as pidfile:
+        uninstall_worker.stop(checkout, pidfile)
+    assert os.getpid() == int(path.read_text())
