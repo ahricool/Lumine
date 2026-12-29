@@ -1,22 +1,14 @@
 <script setup lang="ts">
 import DateField from './ui/DateField.vue'
 import AppSelect from './ui/AppSelect.vue'
-import { computed, defineAsyncComponent, provide, reactive, ref, onMounted, onUnmounted, watch } from 'vue'
+import { defineAsyncComponent, provide, reactive, ref, onMounted, onUnmounted, watch } from 'vue'
 import {
-  Bot,
   Server,
   LayoutDashboard,
   PanelsTopLeft,
   Settings,
   Layers,
   Plus,
-  Play,
-  Clock,
-  CheckCircle2,
-  AlertTriangle,
-  Hand,
-  Activity,
-  RefreshCw,
   ChevronRight,
 } from 'lucide-vue-next'
 import logo from './logo.svg'
@@ -26,7 +18,8 @@ import Profile from './Profile.vue'
 import Resources from './Resources.vue'
 import Workbench from './Workbench.vue'
 import NewTask from './NewTask.vue'
-import { fmt, kind, when, strategies, type Overview } from './platform'
+import OverviewPanel from './OverviewPanel.vue'
+import { when, strategies, type Overview } from './platform'
 import type { Chat, Directory, View } from './chat/types'
 import { transcriptKey } from './chat/nativeSync'
 const Studio = defineAsyncComponent(() => import('./chat/Studio.vue'))
@@ -78,35 +71,18 @@ const offset = ref(0),
   more = ref(false)
 const space = ref({ project: '', name: '' })
 const prefs = ref({ strategy: 'load' })
-const hosts = computed(() => data.value?.hosts.filter((h) => !h.config.archived) ?? [])
-const agents = computed(() => data.value?.agents.filter((a) => !a.config.archived) ?? [])
-const stats = computed(() => {
-  const s = data.value!.stats
-  return [
-    {
-      label: '在线主机',
-      value: hosts.value.filter((h) => h.online).length,
-      all: hosts.value.length,
-      icon: Server,
-      color: 'blue',
-    },
-    {
-      label: '可用 Agent',
-      value: agents.value.filter((a) => a.available).length,
-      all: agents.value.length,
-      icon: Bot,
-      color: 'highlight',
-    },
-    { label: '在途调用', value: s.active, icon: Activity, color: 'blue' },
-    { label: '结果未知', value: s.uncertain, icon: AlertTriangle, color: 'orange' },
-    { label: '运行中 Run', value: s.running, icon: Play, color: 'mint' },
-    { label: '排队任务', value: s.queued, icon: Clock, color: 'orange' },
-    { label: '待人工确认', value: s.waiting, icon: Hand, color: 'orange' },
-    { label: '今日完成', value: s.completed, icon: CheckCircle2, color: 'mint' },
-    { label: '今日失败', value: s.failed, icon: AlertTriangle, color: 'highlight' },
-    { label: '累计调用', value: s.calls, icon: Activity, color: 'blue' },
-  ]
-})
+const hostTarget = ref<number>()
+const permitTarget = ref<string>()
+const overviewFailed = ref(false)
+function enterHost(key?: number) {
+  go(1)
+  hostTarget.value = key
+}
+function enterSession(session?: string, directory?: number, requestId?: string) {
+  if (session && directory) selectChat(session, directory)
+  go(6)
+  permitTarget.value = requestId
+}
 let stream: EventSource | undefined,
   poll: number,
   debounce: number,
@@ -172,6 +148,8 @@ function enterDirectory(d: Directory) {
 }
 function go(n: number) {
   if ((page.value === 6 && n !== 6) || id.value) history.replaceState(null, '', location.pathname + location.search)
+  hostTarget.value = undefined
+  permitTarget.value = undefined
   page.value = n
   id.value = ''
   note.value = error.value = ''
@@ -249,12 +227,15 @@ async function refresh() {
   try {
     const result = await request('/overview')
     if (current !== seq) return
+    overviewFailed.value = false
     data.value = result
     error.value = ''
     if (!stream) connect()
     else online.value = stream.readyState === EventSource.OPEN
     if (page.value === 3 && !id.value) list()
   } catch (e) {
+    if (current !== seq) return
+    overviewFailed.value = true
     error.value = (e as Error).message
     online.value = false
   }
@@ -283,6 +264,8 @@ watch(
   { deep: true },
 )
 function disconnected() {
+  ++seq
+  overviewFailed.value = true
   stream?.close()
   stream = undefined
   online.value = false
@@ -290,7 +273,7 @@ function disconnected() {
 onMounted(() => {
   window.addEventListener('offline', disconnected)
   window.addEventListener('online', refresh)
-  refresh()
+  if (page.value !== 0) refresh()
   poll = window.setInterval(refresh, 15000)
 })
 onUnmounted(() => {
@@ -325,130 +308,22 @@ onUnmounted(() => {
     <div class="error" v-if="error">{{ error }}<button @click="refresh">重试</button></div>
     <p class="notice panel" v-if="data && !online">实时连接中断，正在重新连接…</p>
     <p class="notice panel" v-if="note">{{ note }}</p>
+    <OverviewPanel
+      v-if="page === 0"
+      :data="data"
+      :failed="overviewFailed"
+      :views="views"
+      @refresh="refresh"
+      @workbench="enterSession"
+      @hosts="enterHost"
+    />
     <template v-if="data">
       <NewTask :data="data" ref="editor" @created="created" />
-      <template v-if="page === 0">
-        <div class="row section">
-          <h1>运行总览</h1>
-          <button class="link push" @click="refresh"><RefreshCw :size="15" />刷新</button>
-        </div>
-        <div class="metrics">
-          <article v-for="x in stats" class="stat panel">
-            <span :class="['icon', x.color]"><component :is="x.icon" :size="21" /></span>
-            <div>
-              <small>{{ x.label }}</small>
-              <div class="value">
-                <strong>{{ fmt(x.value) }}</strong
-                ><span v-if="x.all != null">/ {{ x.all }}</span>
-              </div>
-            </div>
-          </article>
-        </div>
-        <div class="columns dashboard">
-          <div>
-            <article class="panel pad">
-              <div class="row">
-                <h2>执行资源</h2>
-                <button class="link push" @click="go(1)">管理主机<ChevronRight :size="15" /></button>
-              </div>
-              <div class="resource" v-for="h in hosts">
-                <div class="row">
-                  <strong>{{ h.config.name }}</strong
-                  ><span class="badge" :class="{ ok: h.online }">{{ h.online ? '在线' : '离线' }}</span
-                  ><small>{{ h.config.transport.toUpperCase() }}</small
-                  ><span class="push"
-                    >当前运行 {{ h.used }} · 在途调用 {{ h.active }}</span
-                  >
-                </div>
-                <small v-if="h.health.os"
-                  >{{ h.health.os }} · {{ h.health.arch }}　CPU {{ fmt(h.health.cpu) }}%　内存
-                  {{
-                    h.health.memory ? Math.round((100 * h.health.memory_used!) / h.health.memory) + '%' : '—'
-                  }}</small
-                >
-                <small class="negative" v-if="h.health.error">{{ h.health.error }}</small>
-              </div>
-              <p v-if="!hosts.length">还没有主机</p>
-              <div class="row foot">
-                <h2>累计用量</h2>
-                <span class="push">{{ fmt(data.stats.tokens) }} tokens　·　$ {{ fmt(data.stats.cost) }}</span>
-              </div>
-              <p>
-                今日 {{ fmt(data.stats.today_calls) }} 次调用 · {{ fmt(data.stats.today_tokens) }} tokens · $
-                {{ fmt(data.stats.today_cost) }}
-              </p>
-              <small>仅统计服务已返回的用量与费用，今日按新加坡时间计算。</small>
-              <details class="section">
-                <summary>Agent 负载 · {{ agents.length }}</summary>
-                <button class="link resource" v-for="a in agents" @click="filter(a.id, true, '')">
-                  {{ a.config.name }} · {{ data.hosts.find((h) => h.id === a.host_id)?.config.name }} ·
-                  当前运行 {{ a.used }} · 在途调用 {{ a.active }}
-                </button>
-              </details>
-            </article>
-            <article class="panel pad alerts">
-              <h2>异常提醒</h2>
-              <p
-                v-if="
-                  !data.alerts.length &&
-                  !data.stats.failed &&
-                  !data.stats.waiting &&
-                  !hosts.some(
-                    (h) =>
-                      h.config.enabled &&
-                      (!h.online || h.health.error || h.deployment?.outdated || h.deployment?.error),
-                  )
-                "
-              >
-                暂无异常
-              </p>
-              <p
-                v-for="h in hosts.filter(
-                  (h) => h.config.enabled && (h.deployment?.outdated || h.deployment?.error),
-                )"
-              >
-                <button class="link" @click="go(1)">
-                  {{ h.config.name }} · {{ h.deployment?.error || 'Worker 版本不一致，请手动更新' }} ›
-                </button>
-              </p>
-              <p v-for="h in hosts.filter((h) => h.config.enabled && (!h.online || h.health.error))">
-                <button class="link" @click="go(1)">
-                  {{ h.config.name }} · {{ h.health.error || '尚未建立连接' }} ›
-                </button>
-              </p>
-              <p v-for="a in data.alerts" :key="a.id">
-                <button class="link" @click="open(a.task_id)">
-                  #{{ a.id }} · {{ a.title }} · {{ a.reason || data.states[a.state] }} ›
-                </button>
-              </p>
-              <p v-if="data.stats.failed || data.stats.waiting">
-                {{ data.stats.waiting }} 次等待确认 · 今日失败 {{ data.stats.failed }} 次
-                <button @click="go(3)" class="link">查看任务</button>
-              </p>
-            </article>
-          </div>
-          <article class="panel pad">
-            <div class="row">
-              <h2>最近活动</h2>
-              <button @click="go(3)" class="link push">任务中心<ChevronRight :size="15" /></button>
-            </div>
-            <button class="event activity" v-for="e in data.events" @click="open(e.task_id)">
-              <span class="dot"></span
-              ><span class="truncate">{{ kind[e.kind] || e.kind }} · {{ e.message }}</span
-              ><small>{{ when(e.at).slice(-8) }}</small>
-            </button>
-            <div v-if="!data.events.length" class="empty">
-              <img :src="logo" width="46" alt="" />
-              <p>新建任务后，执行事件将在这里显示。</p>
-              <button class="btn primary" @click="editor?.show()">新建任务</button>
-            </div>
-          </article>
-        </div>
-      </template>
       <Studio
-        v-else-if="page === 6"
+        v-if="page === 6"
         :data="data"
         :chat-id="chatId"
+        :permit-target="permitTarget"
         :directory-id="directoryId"
         :previous-chat="previousChat"
         :views="views"
@@ -461,6 +336,7 @@ onUnmounted(() => {
         @directory="enterDirectory"
         v-else-if="page === 1"
         :key="page"
+        :target="hostTarget"
         :data="data"
         @refresh="refresh"
         @open="open"
@@ -576,7 +452,7 @@ onUnmounted(() => {
         @back="go(4)"
         @refresh="refresh"
       />
-      <template v-else>
+      <template v-else-if="page === 4">
         <h1 class="section">系统设置</h1>
         <div class="columns">
           <div>
@@ -612,6 +488,6 @@ onUnmounted(() => {
         </div>
       </template>
     </template>
-    <p v-else-if="!error" class="empty">正在加载控制台…</p>
+    <p v-else-if="page !== 0 && !error" class="empty">正在加载控制台…</p>
   </main>
 </template>

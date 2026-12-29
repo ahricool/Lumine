@@ -19,7 +19,7 @@ import {
   type Config,
 } from './platform'
 
-const p = defineProps<{ data: Overview }>()
+const p = defineProps<{ data: Overview; target?: number }>()
 const emit = defineEmits<{
   directory: [Directory]
   refresh: []
@@ -52,6 +52,11 @@ const scope = (cfg: Config) =>
         cfg.users.map((id) => members.value.find((u) => u.id === id)?.username || '#' + id).join('、')
       : '管理员专用'
 onMounted(async () => {
+  if (p.target) {
+    const card = document.getElementById('host-' + p.target)
+    card?.focus({ preventScroll: true })
+    card?.scrollIntoView({ block: 'center' })
+  }
   if (admin) {
     try {
       members.value = (await request('/users')).users
@@ -273,6 +278,8 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
   <div class="cards">
     <article
       class="panel pad"
+      :id="'host-' + x.id"
+      tabindex="-1"
       v-for="x in data.hosts.filter((r) => r.config.archived === archived)"
       :key="x.id"
     >
@@ -586,5 +593,9 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
   .row {
     row-gap: 0;
   }
+}
+.cards article:focus {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 </style>

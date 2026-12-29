@@ -25,7 +25,7 @@ import DirectoryEditor from './DirectoryEditor.vue'
 import Conversation from './Conversation.vue'
 import AgentRequest from './AgentRequest.vue'
 import type { Permit } from './types'
-import { active, clientId, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
+import { filterPermits, callLabel, active, clientId, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
 import { subscribe, transcriptKey, type NativeIndex } from './nativeSync'
 import { useDirectoryDrag } from './useDirectoryDrag'
 import './studio.css'
@@ -34,6 +34,7 @@ const p = defineProps<{
   data: Overview
   directoryId: number
   chatId: string
+  permitTarget?: string
   previousChat: (directory: Directory, agent: number | '') => Chat['id']
   views: Map<string, View>
   threadCreated: (chat: Chat, thread: string) => void
@@ -251,17 +252,11 @@ async function loadDirs() {
   }
 }
 const permits = ref<Permit[]>([])
-// Successful streams can finish after their Conversation unmounts. Keep
-// their IDs until both the displayed rows and any older poll are retired.
-function filterPermits(rows: Permit[], hidePending: boolean) {
-  const hidden = new Set<string>()
-  for (const view of p.views.values()) {
-    view.completedCalls?.forEach((id) => hidden.add(id))
-    if (hidePending && view.pending) hidden.add(view.pending.client_id)
-  }
-  return rows.filter((call) => call.review || !hidden.has(call.id))
-}
-const visiblePermits = computed(() => filterPermits(permits.value, true))
+const visiblePermits = computed(() => {
+  const rows = filterPermits(p.views, permits.value, true)
+  // Requests without a readable thread can still be handled in the workbench.
+  return p.permitTarget ? rows.sort((a, b) => Number(b.id === p.permitTarget) - Number(a.id === p.permitTarget)) : rows
+})
 let permitsTicket = 0
 let loadingPermits = false
 async function loadPermits() {
@@ -274,14 +269,14 @@ async function loadPermits() {
   for (const row of rows) {
     if (row.elapsed_ms !== undefined) row.startedAt = now - row.elapsed_ms
   }
-  permits.value = filterPermits(rows, false)
+  permits.value = filterPermits(p.views, rows, false)
   for (const view of p.views.values()) view.completedCalls?.clear()
 }
 // A newly created thread may not have its native ID yet. Never borrow a
 // concurrent turn's clock just because it uses the same directory and CLI.
 const currentPermit = computed(() => {
   const pending = p.views.get(p.chatId)?.pending
-  return filterPermits(permits.value, false).find((call) =>
+  return filterPermits(p.views, permits.value, false).find((call) =>
     !call.review && (pending
       ? call.id === pending.client_id
       : call.thread && p.chatId === [call.directory_id, call.agent_id, call.thread].join('.')),
@@ -290,9 +285,6 @@ const currentPermit = computed(() => {
 watch(() => p.views.get(p.chatId)?.pending?.ready, (ready) => {
   if (ready) loadPermits()
 })
-function callLabel(call: Permit) {
-  return call.thread ? '会话 ' + call.thread.slice(-8) : '请求 ' + call.id.slice(-8)
-}
 async function release(call: Permit) {
   const action = call.review
     ? `已核实${callLabel(call)} 的进程已终止、文件及费用无误？确认后不会自动重试。`
@@ -625,7 +617,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
       <button class="link standalone" @click="startRsi"><Workflow :size="16" />独立 RSI</button>
     </div>
     <div v-if="error" class="error">{{ error }}<button @click="refresh">刷新</button></div>
-    <div class="error permit" v-for="call in visiblePermits" :key="call.id">
+    <div class="error permit" v-for="call in visiblePermits" :key="call.id" :class="{ targeted: call.id === permitTarget }">
       {{ findAgent(call.agent_id) }} ·
       {{ directories.find((d) => d.id === call.directory_id)?.path || '目录 #' + call.directory_id }} ·
       {{ callLabel(call) }} ·
