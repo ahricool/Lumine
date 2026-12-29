@@ -21,10 +21,26 @@ class ProjectError(Exception):
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 MAX_FILE = 2 * 1024 * 1024
 TOOL_OUTPUT_LIMIT = 48000
-PRIVATE = {".git", ".ssh", ".codex", ".claude", ".claude.json", ".gemini", ".aws", ".gnupg", ".lumine"}
+PRIVATE = {
+    ".git",
+    ".ssh",
+    ".codex",
+    ".claude",
+    ".claude.json",
+    ".gemini",
+    ".aws",
+    ".gnupg",
+    ".lumine",
+}
 
 
-def validate(path, write):
+class MissingDirectory(ProjectError):
+    def __init__(self, path):
+        super().__init__("目录不存在或不可访问，请检查路径和权限")
+        self.path = str(path)
+
+
+def validate(path, write, *, create_missing=False, probe=False):
     if (
         not isinstance(path, str)
         or not path.strip()
@@ -48,7 +64,7 @@ def validate(path, write):
             source = Path("/private", *source.parts[1:])
         if any(protected(part) for part in source.parts):
             raise ProjectError("禁止登记私密配置目录")
-        real = source.resolve(strict=True)
+        real = source.resolve(strict=not (probe or create_missing))
         if real == Path("/") or Path(os.path.normpath(source)) != real:
             raise ProjectError("请直接登记项目真实路径，禁止根目录与符号链接")
         scope = os.environ.get("LUMINE_PROJECT_ROOTS", "")
@@ -58,17 +74,27 @@ def validate(path, write):
             if r.startswith("/")
         ):
             raise ProjectError("目录超出 Worker 管理员授权范围")
-        access = os.R_OK | os.X_OK | (os.W_OK if write else 0)
-        if not real.is_dir() or not os.access(real, access):
-            raise ProjectError("项目目录不可访问，请检查读写权限")
-        # Walk the original components with O_NOFOLLOW, including those before "..".
-        with descend_root(source) as fd:
+        if len(str(real)) > 1024 or len(os.fsencode(real)) > 2000:
+            raise ProjectError("项目目录路径过长")
+        # Walk original components before simplifying "..". Only a missing suffix
+        # may be created, never during revalidation or Agent startup.
+        with descend_root(source, create=create_missing and write, probe=probe) as fd:
+            if fd is None:
+                raise MissingDirectory(real)
+            access = os.R_OK | os.X_OK | (os.W_OK if write else 0)
+            if not os.access(real, access):
+                raise ProjectError("项目目录不可访问，请检查读写权限")
             if sys.platform == "darwin":
                 # APFS accepts case aliases. Use the actual spelling of the path.
                 canonical = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
                 real = Path(os.fsdecode(canonical.split(b"\0", 1)[0]))
             # Protocol 2 and older controllers expect a short, unique identity.
+            status = {}
+            if probe:
+                with os.scandir(fd) as entries:
+                    status["empty"] = next(entries, None) is None
             return {
+                **status,
                 "path": str(real),
                 "identity": hashlib.sha256(os.fsencode(real)).hexdigest(),
             }
@@ -120,11 +146,23 @@ def tool_specs(write):
 
 
 @contextmanager
-def descend(fd, components):
+def descend(fd, components, *, create=False, probe=False):
     parent = os.dup(fd)
     try:
-        for part in components:
-            child = os.open(part, DIRECTORY, dir_fd=parent)
+        for index, part in enumerate(components):
+            try:
+                child = os.open(part, DIRECTORY, dir_fd=parent)
+            except FileNotFoundError:
+                if ".." in components[index:]:
+                    raise ProjectError("请确认 .. 之前的目录已存在") from None
+                if probe and not create:
+                    yield None
+                    return
+                if not create:
+                    raise
+                with suppress(FileExistsError):
+                    os.mkdir(part, mode=0o700, dir_fd=parent)
+                child = os.open(part, DIRECTORY, dir_fd=parent)
             os.close(parent)
             parent = child
         yield parent
@@ -297,10 +335,10 @@ class Project:
 
 
 @contextmanager
-def descend_root(path):
+def descend_root(path, *, create=False, probe=False):
     fd = os.open("/", DIRECTORY)
     try:
-        with descend(fd, Path(path).parts[1:]) as root:
+        with descend(fd, Path(path).parts[1:], create=create, probe=probe) as root:
             yield root
     finally:
         os.close(fd)

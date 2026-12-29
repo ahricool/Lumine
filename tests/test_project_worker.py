@@ -371,3 +371,34 @@ def test_full_replacement_requires_a_complete_current_read(tmp_path):
             assert target.read_text().endswith("updated the tail")
 
     asyncio.run(check())
+
+
+def test_directory_creation_checks_before_mkdir(tmp_path, monkeypatch):
+    from lumine.project_tools import ProjectError, validate
+
+    home = tmp_path.resolve() / "projects"
+    home.mkdir()
+    monkeypatch.setenv("LUMINE_PROJECT_ROOTS", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    (home / "link").symlink_to(home)
+    (home / "file").touch()
+    for entry in (
+        "~/link/new",
+        "~/link/../projects/new",
+        "../outside/sub",
+        "wrong/../new",
+        "file/new",
+        "new/.codex",
+        "new/.ssh",
+        "new/.lumine",
+    ):
+        with pytest.raises(ProjectError):
+            validate(entry, True, create_missing=True, probe=True)
+    assert sorted(p.name for p in home.iterdir()) == ["file", "link"]
+    assert not (home.parent / "outside").exists()
+    with pytest.raises(ProjectError):
+        validate("new", False, create_missing=True)
+    result = validate("~/new/sub", True, create_missing=True, probe=True)
+    assert result["empty"]
+    (home / "new/sub/file").touch()
+    assert not validate("new/sub", True, probe=True)["empty"]

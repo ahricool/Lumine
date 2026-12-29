@@ -27,7 +27,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.11.0"
+VERSION = "2.12.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -393,8 +393,12 @@ async def serve(ws, path, dirs, supervisor=None):
                             project_tools.validate,
                             msg.get("path"),
                             msg.get("write", False),
+                            probe=True,
+                            create_missing=msg.get("create_missing") is True,
                         )
                     )
+                except project_tools.MissingDirectory as exc:
+                    reply.update(error=str(exc), missing=exc.path)
                 except project_tools.ProjectError as exc:
                     reply["error"] = str(exc)
                 await ws.send(json.dumps(reply))

@@ -150,6 +150,7 @@ def verify(db, uid, req, *, admission=False):
         "path": directory["path"],
         "write": write,
         "identity": directory["identity"],
+        "auto_edit": directory["auto_edit"] and req["mode"] == "rsi",
     }
 
 
@@ -166,10 +167,15 @@ def available_host(db, host_id):
     return h
 
 
-def check_request(store, uid, host_id, path, write):
+def check_request(store, uid, host_id, path, write, creation=None):
     with store.session() as db:
         guard_admin(db, {"uid": uid})
         host = available_host(db, host_id)
+        if creation:
+            body, probe = creation
+            verify_link(db, host_id, probe)
+            check_bindings(db, body, None)
+            check_duplicate(db, host_id, path)
         if (not path.startswith("/") or ".." in path.split("/")) and int(
             host["worker_version"].split(".")[1]
         ) < 2:
@@ -178,9 +184,9 @@ def check_request(store, uid, host_id, path, write):
             "DELETE FROM directory_checks WHERE created_at<now()-interval '1 minute'"
         )
         row = db.execute(
-            """INSERT INTO directory_checks(session,path,writable)
-            SELECT session,%s,%s FROM worker_links WHERE host_id=%s RETURNING id""",
-            (path, write, host_id),
+            """INSERT INTO directory_checks(session,path,writable,create_missing)
+            SELECT session,%s,%s,%s FROM worker_links WHERE host_id=%s RETURNING id""",
+            (path, write, bool(creation), host_id),
         ).fetchone()
         if not row:
             raise ValueError("Worker 离线")
@@ -188,9 +194,15 @@ def check_request(store, uid, host_id, path, write):
         return row["id"]
 
 
-async def validate_path(store, uid, host_id, path, write):
+async def validate_path(store, uid, host_id, path, write, *, creation=None):
     key = await asyncio.to_thread(
-        check_request, store, uid, host_id, check_path(path, shorthand=True), write
+        check_request,
+        store,
+        uid,
+        host_id,
+        check_path(path, shorthand=not creation),
+        write,
+        creation,
     )
 
     def read():
@@ -272,6 +284,45 @@ def verify_link(db, host_id, result):
         raise ValueError("Worker 连接已变化，请重新校验")
 
 
+def check_bindings(db, body, key):
+    if not body.agent_ids and key is None:
+        raise ValueError("请选择至少一个 Agent")
+    selected = db.execute(
+        "SELECT id,config FROM agents WHERE host_id=%s AND id=ANY(%s)",
+        (body.host_id, body.agent_ids),
+    ).fetchall()
+    if len(selected) != len(body.agent_ids):
+        raise ValueError("请选择同一主机上的 Agent，不能重复绑定")
+    # Allow archiving and unbinding offline. New bindings need a current probe.
+    previous = (
+        {
+            r["agent_id"]
+            for r in db.execute(
+                "SELECT agent_id FROM directory_agents WHERE directory_id=%s",
+                (key,),
+            )
+        }
+        if key is not None
+        else set()
+    )
+    added = [a["config"] for a in selected if a["id"] not in previous]
+    if added:
+        engines = available_engines(available_host(db, body.host_id)["health"])
+        if any(
+            not a["enabled"] or a["archived"] or a.get("engine", "codex") not in engines
+            for a in added
+        ):
+            raise ValueError("所选 CLI 已不可用，请刷新主机后重新选择")
+
+
+def check_duplicate(db, host_id, path):
+    if db.execute(
+        "SELECT 1 FROM work_directories WHERE host_id=%s AND path=%s",
+        (host_id, path),
+    ).fetchone():
+        raise ValueError("该主机已登记这个目录，请编辑或恢复已有目录")
+
+
 def save_directory(store, user, body, key, result):
     with store.session() as db:
         guard_admin(db, user)
@@ -282,53 +333,22 @@ def save_directory(store, user, body, key, result):
             ).fetchone()
             if not old or (old["host_id"], old["path"]) != (body.host_id, body.path):
                 raise ValueError("不能更改主机或目录路径，请新增目录")
-        if not body.agent_ids and not old:
-            raise ValueError("请选择至少一个 Agent")
-        selected = db.execute(
-            "SELECT id,config FROM agents WHERE host_id=%s AND id=ANY(%s)",
-            (body.host_id, body.agent_ids),
-        ).fetchall()
-        if len(selected) != len(body.agent_ids):
-            raise ValueError("请选择同一主机上的 Agent，不能重复绑定")
+        check_bindings(db, body, key)
         if result:
             if result["error"]:
                 raise ValueError(result["error"])
             verify_link(db, body.host_id, result)
-        # Allow archiving and unbinding offline. New bindings need a current probe.
-        previous = (
-            {
-                r["agent_id"]
-                for r in db.execute(
-                    "SELECT agent_id FROM directory_agents WHERE directory_id=%s",
-                    (key,),
-                )
-            }
-            if old
-            else set()
-        )
-        added = [a["config"] for a in selected if a["id"] not in previous]
-        if added:
-            engines = available_engines(available_host(db, body.host_id)["health"])
-            if any(
-                not a["enabled"]
-                or a["archived"]
-                or a.get("engine", "codex") not in engines
-                for a in added
-            ):
-                raise ValueError("所选 CLI 已不可用，请刷新主机后重新选择")
         if not old:
-            if (
-                db.execute(
-                    "SELECT FROM work_directories WHERE host_id=%s AND path=%s",
-                    (body.host_id, result["path"]),
-                ).fetchone()
-                is not None
-            ):
-                raise ValueError("该主机已登记这个目录，请编辑或恢复已有目录")
+            check_duplicate(db, body.host_id, result["path"])
             key = db.execute(
-                """INSERT INTO work_directories(host_id,path,identity)
-                VALUES(%s,%s,%s) RETURNING id""",
-                (body.host_id, result["path"], result["identity"]),
+                """INSERT INTO work_directories(host_id,path,identity,auto_edit)
+                VALUES(%s,%s,%s,%s) RETURNING id""",
+                (
+                    body.host_id,
+                    result["path"],
+                    result["identity"],
+                    result.get("empty", False),
+                ),
             ).fetchone()["id"]
         db.execute(
             """UPDATE work_directories SET alias=%s,shared=true,users='{}',writable=true,
@@ -362,6 +382,10 @@ def save_directory(store, user, body, key, result):
 async def add(request: Request, user: Admin, body: Directory):
     store = request.app.state.store
     result = await validate_path(store, user["uid"], body.host_id, body.path, True)
+    if missing := result.get("missing"):
+        result = await validate_path(
+            store, user["uid"], body.host_id, missing, True, creation=(body, result)
+        )
     return await asyncio.to_thread(save_directory, store, user, body, None, result)
 
 
