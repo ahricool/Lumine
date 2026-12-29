@@ -650,3 +650,69 @@ def test_uninstall_does_not_signal_stale_pid(tmp_path):
     with path.open() as pidfile:
         uninstall_worker.stop(checkout, pidfile)
     assert os.getpid() == int(path.read_text())
+
+
+@pytest.mark.parametrize("case", ["release", "release_file", "during_stop", "identity"])
+def test_uninstall_preserves_unexpected_files(tmp_path, monkeypatch, case):
+    import subprocess
+
+    from lumine import uninstall_worker
+
+    root = tmp_path / "Lumine_work"
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=root,
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    git("remote", "add", "origin", "file:///example")
+    (root / ".gitignore").write_text(
+        "/.lumine/\n/.worker-releases/\n/.worker-launch.lock\n/.worker.pid\n"
+    )
+    git("add", ".gitignore")
+    git("commit", "-qm", "initial")
+    revision = git("rev-parse", "HEAD")
+    private = root / ".lumine"
+    private.mkdir()
+    (private / "identity").write_text("TEST")
+    release = root / ".worker-releases" / revision
+    release.mkdir(parents=True)
+    data = {
+        "reference": "TEST",
+        "projects": [],
+        "tokens": [],
+        "repo": "file:///example",
+        "revisions": [revision],
+    }
+    if case == "identity":
+        extra = private / "identity"
+        monkeypatch.setattr(
+            uninstall_worker, "stop", lambda *_: extra.write_text("keep")
+        )
+    elif case == "during_stop":
+        extra = root / "new.txt"
+        monkeypatch.setattr(
+            uninstall_worker, "stop", lambda *_: extra.write_text("keep")
+        )
+    else:
+        extra = (release if case == "release_file" else release.parent) / "notes.txt"
+        extra.write_text("keep")
+        monkeypatch.setattr(
+            uninstall_worker, "stop", lambda *_: pytest.fail("unexpected stop")
+        )
+    with pytest.raises(SystemExit, match="26" if case == "identity" else "22"):
+        uninstall_worker.remove(data, tmp_path)
+    assert extra.read_text() == "keep"

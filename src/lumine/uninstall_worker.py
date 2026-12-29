@@ -55,19 +55,7 @@ def stop(root, pidfile):
     raise SystemExit(25)
 
 
-def remove(data, base):
-    root = base / "Lumine_work"
-    reference = data["reference"]
-    require(re.fullmatch("[A-Z][A-Z0-9_]{0,31}", reference))
-    require(not os.path.lexists(base / ("Lumine-worker-" + reference)))
-    if not os.path.lexists(root):
-        require(not managed_processes(root), 25)
-        return
-    require(root.is_dir() and not root.is_symlink())
-    require(
-        not any(Path(p) == root or root in Path(p).parents for p in data["projects"]),
-        22,
-    )
+def check_contents(root, data, config_exists):
     for name in (
         ".git",
         ".lumine",
@@ -80,17 +68,47 @@ def remove(data, base):
         require(not (root / name).is_symlink())
     require((root / ".git").is_dir())
     private = root / ".lumine"
-    require((private / "identity").read_text().strip() == reference)
-    require({p.name for p in private.iterdir()} <= {"identity", "worker.json"}, 22)
+    require((private / "identity").read_text().strip() == data["reference"])
     config = private / "worker.json"
-    if config.exists():
+    require(config.exists() == config_exists)
+    if config_exists:
         saved = json.loads(config.read_text())
-        require(saved["reference"] == reference)
+        require(saved["reference"] == data["reference"])
         require(saved["url"].endswith("/api/worker/" + str(data["host"])))
         # A delayed uninstall must not remove a subsequent installation.
         require(hashlib.sha256(saved["token"].encode()).hexdigest() in data["tokens"])
-    else:
-        require(not any(data["tokens"]) or not (root / ".worker.pid").exists())
+    require({p.name for p in private.iterdir()} <= {"identity", "worker.json"}, 22)
+    # Git collapses the entire ignored releases directory into a single line.
+    # Only venv and bytecode caches are opaque, disposable runtime data.
+    releases = root / ".worker-releases"
+    if releases.exists():
+        modules = {
+            "worker.py",
+            "probe.py",
+            "codex_host.py",
+            "project_tools.py",
+            "project_codex.py",
+            "cli_turn.py",
+            "native_cli.py",
+            "native_turn.py",
+            "slash.py",
+        }
+        for release in releases.iterdir():
+            require(
+                re.fullmatch("[0-9a-f]{40}", release.name)
+                and not release.is_symlink()
+                and release.is_dir(),
+                22,
+            )
+            for entry in release.iterdir():
+                require(
+                    not entry.is_symlink()
+                    and (
+                        (entry.name in modules and entry.is_file())
+                        or (entry.name in {"venv", "__pycache__"} and entry.is_dir())
+                    ),
+                    22,
+                )
 
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root, text=True).rstrip()
@@ -119,6 +137,26 @@ def remove(data, base):
         ),
         22,
     )
+
+
+def remove(data, base):
+    root = base / "Lumine_work"
+    reference = data["reference"]
+    require(re.fullmatch("[A-Z][A-Z0-9_]{0,31}", reference))
+    require(not os.path.lexists(base / ("Lumine-worker-" + reference)))
+    if not os.path.lexists(root):
+        require(not managed_processes(root), 25)
+        return
+    require(root.is_dir() and not root.is_symlink())
+    require(
+        not any(Path(p) == root or root in Path(p).parents for p in data["projects"]),
+        22,
+    )
+    config_exists = (root / ".lumine/worker.json").exists()
+    if not config_exists:
+        require(not any(data["tokens"]) or not (root / ".worker.pid").exists())
+
+    check_contents(root, data, config_exists)
     with (
         locked(root / ".worker-launch.lock") as guard,
         locked(root / ".worker.pid") as pidfile,
@@ -129,6 +167,9 @@ def remove(data, base):
             not root.is_symlink()
             and os.path.samefile(guard.fileno(), root / ".worker-launch.lock")
         )
+        # SIGTERM can take up to ten seconds. Check again for files created
+        # while the Worker was shutting down, with both locks still held.
+        check_contents(root, data, config_exists)
         shutil.rmtree(root)
 
 
