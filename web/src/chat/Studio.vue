@@ -26,7 +26,7 @@ import { account, request } from '../account'
 import DirectoryEditor from './DirectoryEditor.vue'
 import Conversation from './Conversation.vue'
 import AgentRequest from './AgentRequest.vue'
-import type { AgentPrompt } from './types'
+import type { Permit } from './types'
 import { active, clientId, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
 import { subscribe, transcriptKey, type NativeIndex } from './nativeSync'
 import { useDirectoryDrag } from './useDirectoryDrag'
@@ -234,14 +234,6 @@ async function loadDirs() {
     if (n === dirsTicket) loading.value = false
   }
 }
-interface Permit {
-  id: string
-  agent_id: number
-  directory_id: number
-  thread?: string
-  review: boolean
-  prompt?: AgentPrompt
-}
 const permits = ref<Permit[]>([])
 // Successful streams can finish after their Conversation unmounts. Keep
 // their IDs until both the displayed rows and any older poll are retired.
@@ -262,9 +254,26 @@ async function loadPermits() {
   const rows: Permit[] = await request('/native/permits').catch(() => [])
   if (ticket !== permitsTicket) return
   loadingPermits = false
+  const now = performance.now()
+  for (const row of rows) {
+    if (row.elapsed_ms !== undefined) row.startedAt = now - row.elapsed_ms
+  }
   permits.value = filterPermits(rows, false)
   for (const view of p.views.values()) view.completedCalls?.clear()
 }
+// A newly created thread may not have its native ID yet. Never borrow a
+// concurrent turn's clock just because it uses the same directory and CLI.
+const currentPermit = computed(() => {
+  const pending = p.views.get(p.chatId)?.pending
+  return filterPermits(permits.value, false).find((call) =>
+    !call.review && (pending
+      ? call.id === pending.client_id
+      : call.thread && p.chatId === [call.directory_id, call.agent_id, call.thread].join('.')),
+  )
+})
+watch(() => p.views.get(p.chatId)?.pending?.ready, (ready) => {
+  if (ready) loadPermits()
+})
 function callLabel(call: Permit) {
   return call.thread ? '会话 ' + call.thread.slice(-8) : '请求 ' + call.id.slice(-8)
 }
@@ -824,6 +833,8 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         @sent="refreshIndexes"
         :data="data"
         :view="chatViews"
+        :permit="currentPermit"
+        @refresh-permits="loadPermits"
         :filtered="outOfScope"
         @changed="changed"
         @new="begin"

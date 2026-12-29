@@ -68,7 +68,19 @@ export type AgentPrompt = {
   options: string[]
   token: string
 }
+export interface Permit {
+  id: string
+  agent_id: number
+  directory_id: number
+  thread?: string
+  review: boolean
+  prompt?: AgentPrompt
+  elapsed_ms?: number
+  remind_after?: number | null
+  startedAt?: number
+}
 export type Pending = {
+  startedAt: number
   client_id: string
   nativeId?: string
   content: string

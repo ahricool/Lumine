@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections import deque
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -43,6 +44,10 @@ class Control(Target):
     client_id: UUID
 
 
+class Stop(Control):
+    from_reminder: bool = False
+
+
 class Steer(Control):
     message_id: UUID
     content: str = Field(min_length=1)
@@ -59,7 +64,7 @@ def can_control(db, uid, body, link):
         db.execute(
             """SELECT 1 FROM native_permits WHERE id=%s AND owner_id=%s
         AND directory_id=%s AND agent_id=%s AND link=%s
-        AND sent AND NOT uncertain AND NOT stopping AND expires>now()""",
+        AND sent AND NOT uncertain AND NOT stopping AND (expires IS NULL OR expires>now())""",
             (body.client_id, uid, body.directory_id, body.agent_id, link),
         ).fetchone()
     )
@@ -114,7 +119,8 @@ def dispatchable(store, link, msg, connection):
             if msg["op"] == "send":
                 return bool(
                     db.execute(
-                        """UPDATE native_permits SET sent=true, rpc_id=%s
+                        """UPDATE native_permits SET sent=true, rpc_id=%s, started_at=now(),
+                    expires=CASE WHEN remind_after IS NULL THEN expires END
                     WHERE id=%s AND owner_id=%s AND directory_id=%s AND agent_id=%s
                     AND engine=%s AND thread IS NOT DISTINCT FROM %s::uuid
                     AND link=%s AND NOT sent AND NOT uncertain AND expires>now()
@@ -163,7 +169,7 @@ def bind_thread(store, uid, body, link, thread):
             raise ValueError("无法关联原生会话，请核对调用记录")
 
 
-def permit(db, uid, d, body, link):
+def permit(db, uid, d, body, link, reminder):
     host = d["host_id"]
     cfg = d["config"]
     if (
@@ -194,8 +200,8 @@ def permit(db, uid, d, body, link):
     ).fetchone():
         raise ValueError("该请求已提交，请刷新原生记录核对结果")
     db.execute(
-        """INSERT INTO native_permits(id,owner_id,host_id,agent_id,directory_id,engine,thread,link,expires)
-       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,now()+make_interval(secs=>%s))""",
+        """INSERT INTO native_permits(id,owner_id,host_id,agent_id,directory_id,engine,thread,link,expires,remind_after)
+       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,now()+make_interval(secs=>%s),%s)""",
         (
             body.client_id,
             uid,
@@ -206,6 +212,7 @@ def permit(db, uid, d, body, link):
             body.thread,
             link,
             d["spec"]["seconds"] + 20,
+            reminder,
         ),
     )
     audit(db, {"uid": uid}, "native.send", host, {"request": str(body.client_id)})
@@ -233,8 +240,13 @@ def prepare(store, uid, body, op):
                 raise ValueError(
                     "斜杠命令需要管理员手动更新 Worker 至 2.9.0 或更高版本"
                 )
+        timeout = 25
         if op == "send":
-            permit(db, uid, d, body, link)
+            # Only supervised 2.11+ Workers accept an open-ended native turn.
+            seconds = d["spec"]["seconds"]
+            reminder = seconds if d["supervised"] and d["worker_minor"] >= 11 else None
+            permit(db, uid, d, body, link, reminder)
+            timeout = None if reminder is not None else seconds
         packet = dict(
             type=f"native_{op}" if op in ("answer", "steer") else "native",
             uid=uid,
@@ -246,7 +258,7 @@ def prepare(store, uid, body, op):
                 "identity": d["identity"],
                 "write": op == "send",
             },
-            timeout=d["spec"]["seconds"] if op == "send" else 25,
+            timeout=timeout,
             **body.model_dump(mode="json"),
         )
         return link, d["route"], d["supervised"], packet
@@ -337,12 +349,17 @@ def permits(request: Request, user: User):
         rows = db.execute(
             """SELECT p.id,p.directory_id,p.agent_id,p.thread,
           CASE WHEN p.owner_id=%s AND NOT p.uncertain AND NOT p.stopping THEN p.prompt END AS prompt,
-          (p.uncertain OR p.expires<now() OR l.session IS NULL) AS review
+          (p.uncertain OR coalesce(p.expires<now(),false) OR l.session IS NULL) AS review,
+          (extract(epoch FROM now()-p.started_at)*1000)::bigint AS elapsed_ms,
+          CASE WHEN p.owner_id=%s AND NOT p.stopping THEN p.remind_after END AS remind_after
           FROM native_permits p LEFT JOIN worker_links l ON p.link=l.session
           WHERE owner_id=%s OR %s""",
-            (user["uid"], user["uid"], user["role"] == "admin"),
+            (user["uid"], user["uid"], user["uid"], user["role"] == "admin"),
         ).fetchall()
         for row in rows:
+            if row["review"] or row["elapsed_ms"] is None:
+                row.pop("elapsed_ms")
+                row.pop("remind_after")
             if not row["prompt"] or row["review"]:
                 row.pop("prompt")
             else:
@@ -372,7 +389,7 @@ def live_route(store, link, msg):
         if msg["op"] == "send":
             permit = db.execute(
                 """SELECT sent, rpc_id FROM native_permits WHERE id=%s AND link=%s
-                    AND NOT uncertain AND expires>now()""",
+                    AND NOT uncertain AND (expires IS NULL OR expires>now())""",
                 (msg["client_id"], link),
             ).fetchone()
             if not permit:
@@ -393,7 +410,8 @@ async def exchange(store, uid, body, op, preview=None):
     outcome = {"unknown": True, "error": "Worker 未确认结果，请刷新原生会话核对"}
     try:
         await relay.deliver(store, route, msg, to_worker=True)
-        async with asyncio.timeout(msg["timeout"] + 12):
+        timeout = msg["timeout"]
+        async with asyncio.timeout(None if timeout is None else timeout + 12):
             while True:
                 try:
                     item = await asyncio.wait_for(queue.get(), 3)
@@ -420,7 +438,7 @@ async def exchange(store, uid, body, op, preview=None):
                                 bind_thread, store, uid, body, link, thread
                             )
                         body.thread = thread
-                    await preview.put(
+                    preview.append(
                         {
                             "ready": True,
                             "native_id": str(body.thread) if body.thread else None,
@@ -428,19 +446,19 @@ async def exchange(store, uid, body, op, preview=None):
                     )
                     continue
                 if "prompt" in item and op == "send":
-                    await preview.put({"prompt": scrub(item["prompt"])})
+                    preview.append({"prompt": scrub(item["prompt"])})
                     continue
                 if "delta" not in item:
                     outcome = item
                     break
-                if preview is not None and not preview.full():
+                if preview is not None and len(preview) < preview.maxlen - 2:
                     text = (
                         stream.text(item["delta"])
                         if item["kind"] == "text"
                         else scrub(item["delta"])
                     )
                     if text:
-                        preview.put_nowait({"delta": text, "kind": item["kind"]})
+                        preview.append({"delta": text, "kind": item["kind"]})
     except PacketTooLarge as exc:
         outcome = {"error": str(exc)}
     except (TimeoutError, asyncio.QueueFull):
@@ -603,7 +621,9 @@ async def read(request: Request, user: User, body: Read, prefer_cache: bool = Fa
 async def send(request: Request, user: User, body: Send):
     # Keep the turn alive across browser disconnects. Whitespace keeps proxies alive.
     store = request.app.state.store
-    preview = asyncio.Queue(256)
+    # Never wait on a detached browser. Leave room for ready and prompt
+    # packets even when the live text buffer is full. The Worker owns history.
+    preview = deque(maxlen=256)
     job = asyncio.create_task(exchange(store, user["uid"], body, "send", preview))
     jobs = store.signals.native_jobs
     jobs.add(job)
@@ -618,8 +638,8 @@ async def send(request: Request, user: User, body: Send):
     async def stream():
         while not job.done():
             await asyncio.wait([job], timeout=0.2)
-            while not preview.empty():
-                yield json.dumps(preview.get_nowait()) + "\n"
+            while preview:
+                yield json.dumps(preview.popleft()) + "\n"
             if not job.done():
                 yield "\n"
         try:
@@ -654,24 +674,47 @@ async def answer(request: Request, user: User, body: Answer):
     return {"accepted": True}
 
 
+@router.post("/continue")
+def dismiss_reminder(request: Request, user: User, body: Control):
+    # Acknowledging the reminder never sends input to the CLI.
+    with request.app.state.store.session() as db:
+        _, link = target(db, user["uid"], body)
+        if not db.execute(
+            """UPDATE native_permits SET remind_after=NULL
+               WHERE id=%s AND owner_id=%s AND directory_id=%s AND agent_id=%s AND link=%s
+                 AND sent AND NOT uncertain AND NOT stopping AND expires IS NULL
+               RETURNING id""",
+            (body.client_id, user["uid"], body.directory_id, body.agent_id, link),
+        ).fetchone():
+            raise PermissionError
+    return {"continued": True}
+
+
 @router.post("/stop")
-async def stop(request: Request, user: User, body: Control):
+async def stop(request: Request, user: User, body: Stop):
     store = request.app.state.store
     with store.session() as db:
         d, link = target(db, user["uid"], body)
         row = db.execute(
             """UPDATE native_permits SET stopping=true WHERE id=%s AND directory_id=%s AND agent_id=%s
-            AND link=%s AND (owner_id=%s OR %s) RETURNING id""",
+            AND link=%s AND (owner_id=%s OR %s)
+            AND (NOT %s OR (sent AND expires IS NULL AND remind_after IS NOT NULL
+                            AND NOT uncertain AND NOT stopping))
+            RETURNING id""",
             (
                 body.client_id,
                 body.directory_id,
                 body.agent_id,
                 link,
                 user["uid"],
-                d["role"] == "admin",
+                d["role"] == "admin" and not body.from_reminder,
+                body.from_reminder,
             ),
         ).fetchone()
         if row is None:
+            # A stale tab must not override a previous choice to continue.
+            if body.from_reminder:
+                return {"requested": False}
             raise PermissionError
     await store.signals.relay.deliver(
         store, d["route"], {"type": "native_stop", "id": str(body.client_id)}

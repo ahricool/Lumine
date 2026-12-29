@@ -215,8 +215,12 @@ def test_native_permits_upgrade_and_downgrade(empty_dsn, migration):
         db.execute("""INSERT INTO native_permits
             (id, owner_id, host_id, agent_id, directory_id, link, expires, uncertain)
             VALUES(gen_random_uuid(),1,1,1,1,'old',now(),true)""")
+    command.upgrade(migration, "0012_supervision")
     command.upgrade(migration, "head")
     with psycopg.connect(empty_dsn) as db:
+        assert db.execute(
+            "SELECT expires IS NOT NULL, started_at, remind_after FROM native_permits"
+        ).fetchone() == (True, None, None)
         assert db.execute(
             "SELECT engine,thread,uncertain FROM native_permits"
         ).fetchall() == [("codex", None, True)]
@@ -228,10 +232,21 @@ def test_native_permits_upgrade_and_downgrade(empty_dsn, migration):
             db.execute(start, (thread,))
         with pytest.raises(psycopg.errors.UniqueViolation), db.transaction():
             db.execute(start, (same,))
+        db.execute(
+            """UPDATE native_permits SET expires=NULL, sent=true, started_at=now(),
+               rpc_id='test', remind_after=1 WHERE thread=%s""",
+            (same,),
+        )
+    with pytest.raises(Exception, match="请先排空无截止时间"):
+        command.downgrade(migration, "0012_supervision")
+    with psycopg.connect(empty_dsn) as db:
+        assert (
+            db.execute("DELETE FROM native_permits WHERE expires IS NULL").rowcount == 1
+        )
     with pytest.raises(Exception, match="仍有原生调用"):
         command.downgrade(migration, "0009_native_cache")
     with psycopg.connect(empty_dsn) as db:
-        assert db.execute("DELETE FROM native_permits").rowcount == 5
+        assert db.execute("DELETE FROM native_permits").rowcount == 4
     command.downgrade(migration, "0009_native_cache")
     with psycopg.connect(empty_dsn) as db:
         assert db.execute(

@@ -6,10 +6,11 @@ import type { Overview } from '../platform'
 
 import CommandResults from './CommandResults.vue'
 import Message from './Message.vue'
+import TurnTimer from './TurnTimer.vue'
 import { continues } from './messageTime'
 import AgentRequest from './AgentRequest.vue'
 import { binding, deliver, sendNative, useConversation } from './stream'
-import { type Chat, type View, clientId, label, retryable, uncertain } from './types'
+import { type Chat, type Permit, type View, clientId, label, retryable, uncertain } from './types'
 
 const p = defineProps<{
   id: number | string
@@ -17,10 +18,11 @@ const p = defineProps<{
   listedRunning: boolean
   data: Overview
   view: View
+  permit?: Permit
   threadCreated: (chat: Chat, thread: string) => void
   filtered: boolean
 }>()
-const emit = defineEmits<{ sent: []; open: [string]; new: [Chat]; changed: [Chat, boolean?]; reset: [] }>()
+const emit = defineEmits<{ refreshPermits: []; sent: []; open: [string]; new: [Chat]; changed: [Chat, boolean?]; reset: [] }>()
 const { chat, messages, error, more, paging, busy, sync, older } = useConversation(
   p.id, p.target, p.view, (c, cached) => emit('changed', c, cached),
 )
@@ -115,7 +117,7 @@ async function send() {
     return
   }
   view.awaitingPage = false
-  view.pending = { client_id: clientId(), content, command, preview: '', tools: [], followups: [] }
+  view.pending = { startedAt: performance.now(), client_id: clientId(), content, command, preview: '', tools: [], followups: [] }
   const pending = view.pending
   let thread: string | undefined
   try {
@@ -312,6 +314,15 @@ defineExpose({ sync })
           >
             {{ chat.archived ? '已归档' : label(state, data.states) }}
           </span>
+          <TurnTimer
+            v-if="view.pending || permit?.startedAt !== undefined"
+            :key="view.pending?.client_id ?? permit?.id"
+            :permit="permit"
+            :fallback="view.pending?.startedAt"
+            @refresh="emit('refreshPermits')"
+            @stopping="view.pending && (view.pending.ready = false)"
+            @failure="view.issue = $event"
+          />
           <div class="location" tabindex="0" :title="chat.path">{{ chat.path }}</div>
         </div>
         <div class="inline">
@@ -326,6 +337,9 @@ defineExpose({ sync })
       <div class="advice" v-else-if="busy && !view.pending && !view.awaitingPage">该会话正在执行或等待核对。</div>
       <div v-if="target && workerMinor !== undefined && workerMinor < 5" class="advice">
         当前 Worker 仍使用旧版工具限制。请管理员更新至 2.5.0 或更高版本，以使用主机上的 Agent 配置。
+      </div>
+      <div v-if="view.pending && workerMinor !== undefined && workerMinor < 11" class="advice">
+        当前 Worker 到时会自动终止，请管理员更新到 2.11.0 或更高版本。
       </div>
       <div v-if="view.pending && workerMinor !== undefined && !canAppend" class="advice">
         连续发送需要管理员更新 Worker 至 2.7.0 或更高版本。
