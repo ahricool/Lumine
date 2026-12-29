@@ -59,6 +59,7 @@ export type Preview = {
   questions: {
     id: string
     content: string
+    attempted?: boolean
     sent?: boolean
     replies: { kind: string; segment?: number; content: string }[]
   }[]
@@ -80,6 +81,7 @@ export type View = {
   finishing?: Preview
   completedCalls?: Set<string>
   awaitingPage?: boolean
+  interrupted?: { thread: string; afterId: number; offset: number; count: number }
   recovery?: string[]
   issue?: string
   scroll?: { id: number; offset: number }
