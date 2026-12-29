@@ -76,7 +76,6 @@ function resize() {
 const directoryEditor = ref<InstanceType<typeof DirectoryEditor>>()
 const chatPanel = ref<InstanceType<typeof Conversation>>()
 const editor = ref<InstanceType<typeof NewTask>>()
-const modal = ref<HTMLDialogElement>()
 
 const hosts = computed(() =>
   p.data.hosts.filter((h) => !h.config.archived && h.config.transport === 'worker'),
@@ -148,10 +147,7 @@ const currentChat = ref<Chat>()
 const listedRunning = computed(() =>
   sessions.value.some((chat) => chat.thread && chat.id === p.chatId && chat.state === 'running'),
 )
-function hasLocalContent(view?: View) {
-  return !!(view?.pending || view?.draft.trim() || view?.recovery?.length || view?.results?.length)
-}
-// Keep local drafts reachable after a stopped or failed first turn.
+// Show a submitted first turn until the native index takes over.
 const visibleSessions = computed(() => {
   const d = selected.value
   const starting: Chat[] = []
@@ -161,12 +157,12 @@ const visibleSessions = computed(() => {
       const [dir, id, suffix] = key.split('.')
       if (Number(dir) !== d.id || !suffix.startsWith('new') || !d.agent_ids.includes(Number(id))) continue
       if (agent.value && Number(id) !== agent.value) continue
-      if (key !== p.chatId && !hasLocalContent(view)) continue
-      const title = view.pending?.questions[0].content.slice(0, 80) || view.results?.at(-1)?.command
+      if (!view.pending || view.pending.command) continue
+      if (view.pending.nativeId) pendingThreads.add(dir + '.' + id + '.' + view.pending.nativeId)
+      const title = view.pending.questions[0].content.slice(0, 80)
       const chat = nativeChat(d, Number(id), { title })
       if (!chat.title.toLowerCase().includes(query.value.trim().toLowerCase())) continue
-      starting.push({ ...chat, id: key, state: view.pending ? 'running' : 'draft' })
-      if (view.pending?.nativeId) pendingThreads.add(dir + '.' + id + '.' + view.pending.nativeId)
+      starting.push({ ...chat, id: key, state: 'running' })
     }
   }
   const existing = sessions.value.slice(0, shown.value).filter((chat) => !pendingThreads.has(chat.id))
@@ -200,6 +196,7 @@ const chatViews = computed(() => {
 // The subscriptions already supply a complete index. Grow the rendered prefix
 // locally and leave the user's scroll position alone on background updates.
 const batch = 30
+const reading = ref(false)
 const shown = ref(batch)
 const sessionList = ref<HTMLElement>()
 function extendFeed() {
@@ -230,7 +227,6 @@ watch([sessionList, () => p.chatId, () => selectedIndex.value >= 0, () => readin
 const error = ref(''),
   busy = ref(false),
   loading = ref(true)
-const modalError = ref('')
 let dirsTicket = 0,
   poll: number
 async function loadDirs() {
@@ -313,7 +309,6 @@ async function release(call: Permit) {
   })
 }
 const listError = ref('')
-const reading = ref(false)
 function nativeChat(d: Directory, id: number, row?: Partial<Chat>): Chat {
   return {
     id: d.id + '.' + id + '.' + (row?.thread || 'new'),
@@ -436,16 +431,11 @@ function reset() {
   archivedDirs.value = false
 }
 function choose(d: Directory) {
-  if (p.directoryId !== d.id) {
-    const session = p.previousChat(d, agent.value)
-    emit('select', session, d.id)
+  if (p.directoryId !== d.id || !p.chatId) {
+    emit('select', p.previousChat(d, agent.value), d.id)
     query.value = ''
-    if (session && mobile.value) {
-      drawer.value = ''
-      return
-    }
   }
-  if (mobile.value) drawer.value = 'sessions'
+  if (mobile.value) drawer.value = ''
   else if (collapsed.value.sessions) toggle('sessions')
 }
 function openChat(chat: Chat) {
@@ -464,16 +454,14 @@ function changed(chat: Chat, cached = false) {
     loadDirs()
   }
 }
-async function work(fn: () => Promise<void>, inDialog = false) {
+async function work(fn: () => Promise<void>) {
   if (busy.value) return
   busy.value = true
-  error.value = modalError.value = ''
+  error.value = ''
   try {
     await fn()
   } catch (e) {
-    const msg = (e as Error).message
-    if (inDialog) modalError.value = msg
-    else error.value = msg
+    error.value = (e as Error).message
   } finally {
     busy.value = false
   }
@@ -495,8 +483,6 @@ async function validate(d: Directory) {
     refresh()
   })
 }
-const newDir = ref<Directory>(),
-  targetAgent = ref<number>()
 function installed(id: number) {
   const a = p.data.agents.find((item) => item.id === id)
   const h = hosts.value.find((item) => item.id === a?.host_id)
@@ -511,32 +497,51 @@ function installed(id: number) {
 function startRsi() {
   editor.value?.show(true, directory.value, nativeTarget.value?.agent_id || agent.value || undefined)
 }
+const agentOptions = computed(() => (directory.value?.agent_ids ?? []).map((id) => {
+  const disabled = !installed(id)
+  return { value: id, label: findAgent(id) + (disabled ? '（不可用）' : ''), disabled }
+}))
+function defaultAgent(d: Directory, preferred?: number | '') {
+  if (preferred && d.agent_ids.includes(preferred) && installed(preferred)) return preferred
+  return d.agent_ids.find(installed) ?? d.agent_ids[0]
+}
+function compose(d: Directory, id: number) {
+  const chat = nativeChat(d, id)
+  const previous = p.views.get(chat.id)
+  // A first turn may still be running in the background, or have its own
+  // unconfirmed input. Never repurpose that view for a different conversation.
+  if (previous?.pending || previous?.submitted) chat.id += '-' + clientId()
+  openChat(chat)
+}
+// Also covers opening the directory from Hosts before its index has arrived.
+watch([directory, () => p.chatId], ([d, id]) => {
+  if (!id && d && !d.archived && !d.reason && d.agent_ids.length) {
+    compose(d, defaultAgent(d, agent.value))
+  }
+})
 function begin(current?: Chat) {
   const d = current ? directory.value : selected.value
-  if (!d) {
-    error.value = '请先从工作目录中选择可用目录。'
-    return
+  if (!d || d.archived || d.reason || !d.agent_ids.length) return
+  const id = defaultAgent(d, current?.agent_id || agent.value)
+  // A fresh composer restores only unsent text, not earlier command output.
+  for (const agentId of d.agent_ids) {
+    const view = p.views.get(nativeChat(d, agentId).id)
+    if (view && !view.submitted && !view.pending) {
+      view.results = undefined
+      view.issue = ''
+    }
   }
-  if (!d.agent_ids.length) {
-    error.value = '没有可用的 Agent，请联系管理员绑定。'
-    return
-  }
-  newDir.value = d
-  const a = current?.agent_id || agent.value
-  targetAgent.value = a && d.agent_ids.includes(a) && installed(a) ? a : d.agent_ids.find(installed)
-  modalError.value = ''
-  modal.value?.showModal()
-}
-function create() {
-  if (!newDir.value || !targetAgent.value) return
-  modal.value?.close()
   query.value = ''
   resetFeed()
   host.value = agent.value = ''
   directoryQuery.value = ''
-  const chat = nativeChat(newDir.value, targetAgent.value)
-  if (hasLocalContent(p.views.get(chat.id))) chat.id += '-' + clientId()
-  openChat(chat)
+  compose(d, id)
+}
+function switchAgent(id: number) {
+  const d = directory.value
+  if (!d || !d.agent_ids.includes(id) || !installed(id) || nativeTarget.value?.thread || chatViews.value.pending) return
+  if (agent.value && id !== agent.value) agent.value = ''
+  compose(d, id)
 }
 onMounted(() => {
   loadDirs()
@@ -706,7 +711,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
           <h2>会话</h2>
           <button
             class="link push"
-            :disabled="!selected || !!selected.reason || selected.archived"
+            :disabled="!selected || !!selected.reason || selected.archived || !selected.agent_ids.length"
             @click="begin()"
           >
             <Plus :size="15" />新建会话
@@ -752,6 +757,8 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         :key="p.chatId"
         ref="chatPanel"
         :target="nativeTarget"
+        :agent-options="agentOptions"
+        @agent="switchAgent"
         :listed-running="listedRunning"
         :thread-created="threadCreated"
         @sent="refreshIndexes"
@@ -765,73 +772,36 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         @reset="reveal"
       />
       <section v-else class="start-chat" aria-label="对话">
-        <img :src="logo" width="46" alt="" />
-        <h2>{{ selected ? name(selected) : '项目工作台' }}</h2>
-        <template v-if="selected">
-          <p>{{ findHost(selected.host_id) }} · {{ selected.path }}</p>
-          <p v-if="selected.reason">{{ selected.reason }}</p>
-          <button v-if="!selected.reason && !selected.archived" class="btn primary" @click="begin()">
-            <Plus :size="16" />新会话
-          </button>
-          <button class="link" @click="startRsi"><Workflow :size="16" />启动独立 RSI</button>
-        </template>
-        <template v-else-if="!worker">
-          <p>项目会话需要支持目录访问的 Worker。外部 API 和 SSH 仅支持纯文本。</p>
-          <button class="btn primary" @click="emit('hosts')">查看主机</button>
-        </template>
-        <template v-else-if="!directories.length && !loading && !archivedDirs">
-          <p>
-            {{
-              admin
-                ? '手动添加远程主机上已有的项目目录，为它绑定一个或多个 Agent。'
-                : '暂无可用的项目目录，请联系管理员检查主机。'
-            }}
-          </p>
-          <button v-if="admin" class="btn primary" @click="directoryEditor?.show(host || undefined)">
-            <FolderPlus :size="16" />添加工作目录
-          </button>
-        </template>
+        <p v-if="selected">{{ selected.reason || '没有可用的 Agent，请联系管理员绑定。' }}</p>
         <template v-else>
-          <p>选择工作目录和 Agent，然后打开会话或开始新的对话。</p>
-          <button class="btn" @click="visible('dirs') ? reset() : toggle('dirs')">
-            {{ visible('dirs') ? '清除筛选' : '选择工作目录' }}
-          </button>
+          <img :src="logo" width="46" alt="" />
+          <h2>项目工作台</h2>
+          <template v-if="!worker">
+            <p>项目会话需要支持目录访问的 Worker。外部 API 和 SSH 仅支持纯文本。</p>
+            <button class="btn primary" @click="emit('hosts')">查看主机</button>
+          </template>
+          <template v-else-if="!directories.length && !loading && !archivedDirs">
+            <p>
+              {{
+                admin
+                  ? '手动添加远程主机上已有的项目目录，为它绑定一个或多个 Agent。'
+                  : '暂无可用的项目目录，请联系管理员检查主机。'
+              }}
+            </p>
+            <button v-if="admin" class="btn primary" @click="directoryEditor?.show(host || undefined)">
+              <FolderPlus :size="16" />添加工作目录
+            </button>
+          </template>
+          <template v-else>
+            <p>选择工作目录和 Agent，然后打开会话或开始新的对话。</p>
+            <button class="btn" @click="visible('dirs') ? reset() : toggle('dirs')">
+              {{ visible('dirs') ? '清除筛选' : '选择工作目录' }}
+            </button>
+          </template>
         </template>
       </section>
     </div>
     <DirectoryEditor v-if="admin" ref="directoryEditor" :data="data" @saved="saved" />
     <NewTask ref="editor" :data="data" @created="emit('open', $event)" />
-    <dialog ref="modal">
-      <form v-if="newDir" @submit.prevent="create" class="pad">
-        <div class="row">
-          <h2>新建会话</h2>
-          <button type="button" class="push" aria-label="关闭" @click="modal?.close()">
-            <X :size="16" />
-          </button>
-        </div>
-        <p>{{ findHost(newDir.host_id) }} · {{ newDir.path }}</p>
-        <label
-          >会话 Agent<AppSelect
-            v-model="targetAgent"
-            required
-            label="会话 Agent"
-            :options="
-              newDir.agent_ids.map((a) => ({
-                value: a,
-                label: findAgent(a) + (installed(a) ? '' : '（不可用）'),
-                disabled: !installed(a),
-              }))
-            "
-        /></label>
-        <p v-if="!targetAgent || !installed(targetAgent)" class="negative">
-          请检查主机连接、Worker 版本和已安装的 Agent。
-        </p>
-        <p>首条消息发出后，Agent 在主机上保存会话。拥有此目录和 Agent 权限的用户可查看并续聊。</p>
-        <p v-if="modalError" class="error">{{ modalError }}</p>
-        <button class="btn primary" :disabled="busy || !targetAgent || !installed(targetAgent)">
-          创建会话
-        </button>
-      </form>
-    </dialog>
   </div>
 </template>

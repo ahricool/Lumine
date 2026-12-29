@@ -45,7 +45,7 @@ const directoryId = ref(Number(route.split('.')[0]))
 const views = reactive(new Map<string, View>())
 const lastChats = new Map<number, Chat['id']>()
 if (directoryId.value) lastChats.set(directoryId.value, chatId.value)
-// Session.vue keys App by account. Never persist message content in browser storage.
+// Session.vue keys App by account. Only unsent first messages use tab storage.
 provide(transcriptKey, new Map())
 const page = ref(initial ? 6 : initialTask ? 3 : 0),
   data = ref<Overview>(),

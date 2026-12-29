@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, ArrowUp, Plus, Square } from 'lucide-vue-next'
-import { request } from '../account'
+import { account, request } from '../account'
+import AppSelect from '../ui/AppSelect.vue'
+import { draftKey, readDraft, writeDraft } from './draft'
 import type { Overview } from '../platform'
 
 import CommandResults from './CommandResults.vue'
@@ -15,6 +17,7 @@ import { type Chat, type Permit, type View, clientId, label, retryable, uncertai
 
 const p = defineProps<{
   target: Chat
+  agentOptions: { value: number; label: string; disabled: boolean }[]
   listedRunning: boolean
   data: Overview
   view: View
@@ -22,7 +25,21 @@ const p = defineProps<{
   threadCreated: (chat: Chat, thread: string) => void
   filtered: boolean
 }>()
-const emit = defineEmits<{ refreshPermits: []; sent: []; new: [Chat]; changed: [Chat, boolean?]; reset: [] }>()
+const emit = defineEmits<{ refreshPermits: []; sent: []; new: [Chat]; agent: [number]; changed: [Chat, boolean?]; reset: [] }>()
+const projectKey = draftKey(account.value!.uid, p.target)
+const composing = computed(() => !p.target.thread && !p.view.submitted && !p.view.pending)
+const agentAvailable = computed(() => p.agentOptions.some((a) => a.value === p.target.agent_id && !a.disabled))
+if (composing.value) p.view.draft = readDraft(projectKey)
+
+function remember(text: string) {
+  if (composing.value) writeDraft(projectKey, text)
+}
+function input(event: Event) {
+  remember((event.target as HTMLTextAreaElement).value)
+  suggest()
+  resize()
+}
+
 const { chat, messages, error, more, paging, busy, sync, older } = useConversation(
   p.target, p.view, (c, cached) => emit('changed', c, cached),
 )
@@ -55,7 +72,7 @@ const workerMinor = computed(() => {
 })
 const canAppend = computed(() => (workerMinor.value ?? 0) >= 7)
 const disabled = computed(() => {
-  if (p.target.reason) return true
+  if (p.target.reason || (composing.value && !agentAvailable.value)) return true
   const pending = p.view.pending
   if (pending) return pending.command || !canAppend.value || pending.ready === false || !!pending.failure
   return !!error.value || busy.value || state.value === 'running'
@@ -82,6 +99,7 @@ function suggest() {
 }
 function complete(name: string) {
   p.view.draft = name
+  remember(name)
   composer.value?.focus()
   suggesting.value = false
   nextTick(resize)
@@ -123,6 +141,8 @@ async function send() {
     view.issue = '请等待当前回复结束后再发送命令'
     return
   }
+  remember('')
+  if (!target.thread && !command) view.submitted = true
   // A later send must never confirm an older, identical prompt.
   view.interrupted = undefined
   view.issue = ''
@@ -336,7 +356,7 @@ defineExpose({ sync })
   <section class="dialogue" aria-label="对话">
     <div v-if="error" class="error">{{ error }} <button @click="sync">重试</button></div>
     <template v-if="chat">
-      <div class="current">
+      <div v-if="!composing" class="current">
         <div class="identity">
           <b>{{ chat.host_name }} · {{ chat.agent_name }}</b>
           <span
@@ -365,6 +385,7 @@ defineExpose({ sync })
           <button class="btn" @click="emit('new', chat)"><Plus :size="15" />新会话</button>
         </div>
       </div>
+      <div v-if="composing && !agentAvailable" class="advice">当前 Agent 不可用，请切换 Agent 或检查主机连接。</div>
       <div class="advice" v-if="filtered">
         当前对话在筛选范围外，发送目标不变。<button class="link" @click="emit('reset')">显示当前会话</button>
       </div>
@@ -461,11 +482,18 @@ defineExpose({ sync })
             rows="1"
             :disabled="disabled"
             :placeholder="view.pending && canAppend ? '继续输入，Enter 追加消息' : '输入 / 查看命令，Shift + Enter 换行'"
-            @input="suggest(); resize()"
+            @input="input"
             @keydown="onKey"
           ></textarea>
           <div class="send-row">
-            <small><span v-if="!view.pending">主机原生会话 · </span>{{ view.draft.length }} 字符</small>
+            <AppSelect
+              v-if="composing"
+              label="会话 Agent"
+              :model-value="target.agent_id"
+              :options="agentOptions"
+              @update:model-value="id => typeof id === 'number' && emit('agent', id)"
+            />
+            <small><span v-if="target.thread && !view.pending">主机原生会话 · </span>{{ view.draft.length }} 字符</small>
             <button v-if="view.pending" class="btn push" @click="manage">
               <Square :size="13" />停止生成
             </button>
@@ -655,6 +683,16 @@ textarea {
   align-items: center;
   gap: 6px;
   margin-top: 8px;
+}
+.send-row .field-select {
+  max-width: min(48%, 210px);
+}
+.send-row small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.send-row .btn {
+  flex-shrink: 0;
 }
 .jump {
   position: absolute;
