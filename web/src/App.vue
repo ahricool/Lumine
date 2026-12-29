@@ -37,12 +37,12 @@ const tabs = [
   { page: 3, title: '任务中心', icon: Layers },
   { page: 4, title: '设置', icon: Settings },
 ]
-const initial = /^#sessions(?:\/(\d+|\d+\.\d+\.(?:[a-f0-9-]{36}|new(?:-[a-f0-9-]{36})?)))?$/.exec(location.hash)
+const initial = /^#sessions(?:\/(\d+\.\d+\.(?:[a-f0-9-]{36}|new(?:-[a-f0-9-]{36})?)))?$/.exec(location.hash)
 const initialTask = /^#tasks\/([a-f0-9]{32})$/.exec(location.hash)?.[1] || ''
 const route = initial?.[1] || ''
-const chatId = ref<string | number>(route.includes('.') ? route : Number(route))
-const directoryId = ref(route.includes('.') ? Number(route.split('.')[0]) : 0)
-const views = reactive(new Map<string | number, View>())
+const chatId = ref(route)
+const directoryId = ref(Number(route.split('.')[0]))
+const views = reactive(new Map<string, View>())
 const lastChats = new Map<number, Chat['id']>()
 if (directoryId.value) lastChats.set(directoryId.value, chatId.value)
 // Session.vue keys App by account. Never persist message content in browser storage.
@@ -71,7 +71,6 @@ const items = ref<
     requested_agent_id?: number
     actual_host_id?: number
     actual_agent_id?: number
-    session_id?: number
   }[]
 >([])
 const filters = ref({ kind: '', state: '', q: '', host: '', agent: '', since: '', until: '', order: 'desc' })
@@ -130,11 +129,7 @@ async function list() {
   const n = ++ticket
   const query = new URLSearchParams({ offset: String(offset.value) })
   const { kind, ...fields } = filters.value
-  if (kind) {
-    const [mode, linked] = kind.split('/')
-    query.set('mode', mode)
-    query.set('linked', linked)
-  }
+  if (kind) query.set('mode', kind)
   for (const [key, v] of Object.entries(fields))
     if (v) query.set(key, ['since', 'until'].includes(key) ? new Date(v).toISOString() : v)
   try {
@@ -149,13 +144,12 @@ async function list() {
 }
 function previousChat(d: Directory, agent?: number | '') {
   const id = lastChats.get(d.id)
-  if (!id) return 0
-  if (typeof id === 'number') return agent ? 0 : id
+  if (!id) return ''
   const agentId = Number(id.split('.')[1])
-  if (d.reason || d.archived || !d.agent_ids.includes(agentId) || (agent && agentId !== agent)) return 0
+  if (d.reason || d.archived || !d.agent_ids.includes(agentId) || (agent && agentId !== agent)) return ''
   return id
 }
-function selectChat(session: number | string, directory = directoryId.value) {
+function selectChat(session: string, directory = directoryId.value) {
   if (directory && session) lastChats.set(directory, session)
   chatId.value = session
   directoryId.value = directory
@@ -171,10 +165,6 @@ function threadCreated(chat: Chat, thread: string) {
   views.delete(chat.id)
   if (lastChats.get(chat.directory_id) === chat.id) lastChats.set(chat.directory_id, id)
   if (chatId.value === chat.id) selectChat(id, chat.directory_id)
-}
-function enterChat(id: number) {
-  selectChat(id, 0)
-  go(6)
 }
 function enterDirectory(d: Directory) {
   selectChat(previousChat(d), d.id)
@@ -484,7 +474,6 @@ onUnmounted(() => {
           :signal="signal"
           :id="id"
           @back="go(3)"
-          @chat="enterChat"
           @refresh="refresh"
         />
         <template v-else>
@@ -499,10 +488,8 @@ onUnmounted(() => {
               label="任务类型"
               :options="[
                 { value: '', label: '全部类型' },
-                { value: 'direct/false', label: '直接执行' },
-                { value: 'direct/true', label: '会话对话' },
-                { value: 'rsi/false', label: '独立 RSI' },
-                { value: 'rsi/true', label: '会话 RSI' },
+                { value: 'direct', label: '直接执行' },
+                { value: 'rsi', label: 'RSI 探索' },
               ]"
             />
             <AppSelect
@@ -560,15 +547,7 @@ onUnmounted(() => {
                 ><strong>{{ t.title }}</strong
                 ><small>{{ t.reason }}</small></span
               >
-              <span>{{
-                t.mode === 'direct'
-                  ? t.session_id
-                    ? '对话'
-                    : '直接执行'
-                  : t.session_id
-                    ? '会话 RSI'
-                    : '独立 RSI'
-              }}</span>
+              <span>{{ t.mode === 'direct' ? '直接执行' : 'RSI 探索' }}</span>
               <span>
                 <small v-if="t.requested_host_id || t.requested_agent_id"
                   >指定 {{ target(t.requested_host_id, t.requested_agent_id) }}</small

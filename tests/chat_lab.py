@@ -222,7 +222,7 @@ uv run uvicorn src.main:app
 
             route = "/api/native/list"
             assert client.post(route, json=target(east)).json()["sessions"]
-            assert not client.get("/api/sessions").json()["sessions"]
+            assert client.get("/api/sessions").status_code == 404
             docker("kill", workers["EAST"])
             for _ in range(100):
                 response = client.post(route, json=target(east))
@@ -232,7 +232,9 @@ uv run uvicorn src.main:app
             else:
                 raise AssertionError("offline Worker was not detected")
             assert client.post(route, json=target(west)).json()["sessions"]
-            print("EAST offline, no unauthorized cache access or fallback, WEST still available")
+            print(
+                "EAST offline, no unauthorized cache access or fallback, WEST still available"
+            )
 
         yield {"url": url, "auth": auth, "hosts": fixtures}, check_offline
 

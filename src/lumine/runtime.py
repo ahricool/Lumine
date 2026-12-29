@@ -181,15 +181,15 @@ def fingerprint(client, spec, task, version, legacy=False):
     ):
         values.extend(["native-rsi-v1", task.get("host_id"), task.get("agent_id")])
     if task.get("directory_id"):
+        # Keep the two empty slots in existing standalone directory RSI signatures.
         values.extend(
-            task.get(k)
-            for k in (
-                "session_id",
-                "directory_id",
-                "directory_identity",
-                "project_write",
-                "context",
-            )
+            [
+                None,
+                task["directory_id"],
+                task.get("directory_identity"),
+                task.get("project_write"),
+                None,
+            ]
         )
     return digest(values)
 

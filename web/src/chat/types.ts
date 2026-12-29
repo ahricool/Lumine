@@ -12,15 +12,13 @@ export interface Directory extends DirectoryInput {
   running: number
 }
 export interface Chat {
-  id: number | string
+  id: string
   thread?: string
   revision?: string
   host_id: number
   directory_id: number
   agent_id: number
   title: string
-  pinned: boolean
-  archived: boolean
   updated_at: string
   state: string
   reason: string
@@ -31,32 +29,9 @@ export interface Chat {
 }
 export interface ChatMessage {
   id: number
-  session_id: number
-  abandoned?: boolean
-  role: 'assistant' | 'user' | 'rsi'
+  role: 'assistant' | 'user'
   content: string
   created_at: string
-  task_id: string
-  state?: string
-  reason: string
-  run_id: number | null
-  epoch: number | null
-  seq: number
-  events: { run_id: number; epoch: number; kind: 'file' | 'tool'; text: string }[]
-  rsi?: {
-    goal: string
-    rounds: number
-    completed: number
-    budget: number
-    calls: number
-    best: number | null
-  }
-}
-export interface HistoryPage {
-  session: Chat
-  messages: ChatMessage[]
-  more: boolean
-  cursor: number
 }
 
 // Only non-sensitive display preferences are persisted in browser storage.

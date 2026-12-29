@@ -2,7 +2,7 @@
 
 import os
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from uuid import uuid4
 
@@ -111,14 +111,8 @@ class Scheduler:
         action="run",
         expected=None,
         call_ids=None,
-        *,
-        connection=None,
     ):
-        with (
-            self.store.session()
-            if connection is None
-            else nullcontext(connection) as db
-        ):
+        with self.store.session() as db:
             db.execute(
                 "SELECT id FROM task_runs WHERE task_id=%s AND owner_id=%s ORDER BY id DESC LIMIT 1 FOR UPDATE",
                 (key, uid),
@@ -136,31 +130,7 @@ class Scheduler:
                     "UPDATE task_runs SET state='cancelled',reason='已人工核对并放弃任务' WHERE id=%s",
                     (expected,),
                 )
-                if task.get("session_id"):
-                    original = db.execute(
-                        "SELECT * FROM task_runs WHERE id=%s", (expected,)
-                    ).fetchone()
-                    event(db, original, "cancelled", "已人工核对并放弃任务")
                 return fetch(db, key, uid)
-            if sid := task.get("session_id"):
-                db.execute(
-                    "SELECT id FROM chat_sessions WHERE id=%s FOR NO KEY UPDATE", (sid,)
-                )
-                if state == "completed":
-                    raise ValueError("本轮已完成，请在原会话中追问或新建探索")
-                if (
-                    task["mode"] == "direct"
-                    and db.execute(
-                        """SELECT FROM chat_messages
-                    WHERE session_id=%s AND role='assistant' AND id>(
-                      SELECT id FROM chat_messages WHERE task_id=%s AND role='assistant')""",
-                        (sid, key),
-                    ).fetchone()
-                    is not None
-                ):
-                    raise ValueError("已有后续对话，请重新提问")
-                if task["mode"] == "rsi":
-                    rounds = task.get("remaining") or task["session_rounds"]
             allowed = {
                 "run": (
                     "pending",
@@ -219,7 +189,6 @@ class Scheduler:
                     {
                         k: task.get(k)
                         for k in (
-                            "session_id",
                             "directory_id",
                             "directory_path",
                             "project_write",
@@ -336,7 +305,7 @@ class Scheduler:
         req = row["requirements"]
         if req.get("directory_id"):
             try:
-                projects.verify(db, row["owner_id"], req, admission=True)
+                projects.verify(db, row["owner_id"], req)
             except PermissionError:
                 return None, "项目目录或 Agent 授权已撤销，请联系管理员"
             except ValueError as exc:

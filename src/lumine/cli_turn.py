@@ -1,21 +1,19 @@
-"""Isolated stream-json calls for legacy project and text-only jobs."""
+"""Isolated stream-json calls for text-only jobs."""
 
 import asyncio
 import json
 import os
 import re
-import secrets
 import shutil
 import tempfile
-from contextlib import nullcontext
 from pathlib import Path
 
 if __package__:
-    from .project_codex import Turn, run_turn, spawn
-    from .project_tools import Project, ProjectError, terminate
+    from .project_codex import Transport, run_turn, spawn
+    from .project_tools import ProjectError, terminate
 else:
-    from project_codex import Turn, run_turn, spawn
-    from project_tools import Project, ProjectError, terminate
+    from project_codex import Transport, run_turn, spawn
+    from project_tools import ProjectError, terminate
 
 
 def binary(engine, codex):
@@ -42,16 +40,13 @@ async def agy_model(cli, work):
         await terminate(proc)
 
 
-class StreamTurn(Turn):
-    def __init__(self, request, emit):
-        self.request, self.emit = request, emit
+class StreamTurn(Transport):
+    def __init__(self, request):
+        super().__init__(request, None)
         self.engine = request["engine"]
         self.model = request.get("model")
-        self.project = Project(request["project"]) if request.get("project") else None
-        self.sent = self.modified = False
         self.ready = False
         self.actual_model = None
-        self.marker = "LUMINE_" + secrets.token_hex(8) + " "
 
     async def command(self, work):
         cli = self.request["path"]
@@ -100,8 +95,6 @@ class StreamTurn(Turn):
 
     def prompt(self):
         prompt = self.request["prompt"]
-        if self.project:
-            return self.tool_instructions() + prompt
         if self.request.get("schema"):
             prompt += "\nOutput only a JSON object satisfying: " + json.dumps(
                 self.request["schema"]
@@ -115,12 +108,9 @@ class StreamTurn(Turn):
             msg = {"type": "user", "message": {"role": "user", "content": prompt}}
         self.sent = True
         await self.send(**msg)
-        preview = ""
-        visible = False
         while True:
             packet = await self.receive()
             kind = packet.get("event") if self.engine == "agy" else packet.get("type")
-            delta = ""
             if kind == "init":
                 init = packet["init"]
                 if (
@@ -129,10 +119,6 @@ class StreamTurn(Turn):
                 ):
                     raise ProjectError("agy 未确认工具隔离或指定模型")
                 self.ready = True
-            elif kind == "step_update":
-                step = packet["step_update"]
-                if step["step_type"] == "agent_response":
-                    delta = step.get("text_delta", "")
             elif kind == "system" and packet.get("subtype") == "init":
                 if packet.get("tools") or packet.get("mcp_servers"):
                     raise ProjectError("Claude Code 未禁用内置工具或 MCP")
@@ -144,8 +130,6 @@ class StreamTurn(Turn):
                 and packet.get("error_status") in (401, 403)
             ):
                 raise ProjectError("Claude Code 认证失败，请检查 Worker 账号和服务配置")
-            elif kind == "stream_event":
-                delta = packet["event"].get("delta", {}).get("text", "")
             elif kind == "assistant":
                 message = packet["message"]
                 if any(c.get("type") == "tool_use" for c in message.get("content", [])):
@@ -170,38 +154,17 @@ class StreamTurn(Turn):
                 if not self.model or not isinstance(answer, str) or not answer.strip():
                     raise ValueError
                 return answer.replace("\0", "�")
-            if delta and self.project:
-                if not visible:
-                    preview += delta
-                    if self.marker.startswith(
-                        preview.lstrip()
-                    ) or preview.lstrip().startswith(self.marker):
-                        if len(preview) > 3_000_000:
-                            raise ValueError
-                        continue
-                    visible, delta = True, preview
-                await self.emit("text", delta.replace("\0", "�"))
 
     async def run(self):
-        with (
-            self.project or nullcontext(),
-            tempfile.TemporaryDirectory(prefix="lumine-cli-") as work,
-        ):
-            if self.project:
-                await self.project.lock()
+        with tempfile.TemporaryDirectory(prefix="lumine-cli-") as work:
             args = await self.command(work)
             self.proc = await spawn(args, work)
             try:
-                prompt = self.prompt()
-                for _ in range(32):
-                    answer = await self.exchange(prompt)
-                    if not self.project or not answer.lstrip().startswith(self.marker):
-                        return [self.actual_model or self.model, self.engine, answer]
-                    prompt = await self.structured_result(answer)
-                raise ProjectError("已达到单次会话的工具交互上限")
+                answer = await self.exchange(self.prompt())
+                return [self.actual_model or self.model, self.engine, answer]
             finally:
                 await terminate(self.proc)
 
 
-async def execute(request, emit, stop):
-    return await run_turn(StreamTurn(request, emit), stop)
+async def execute(request, stop):
+    return await run_turn(StreamTurn(request), stop)

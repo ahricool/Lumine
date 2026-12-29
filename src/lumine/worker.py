@@ -27,7 +27,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.12.0"
+VERSION = "2.13.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -180,23 +180,13 @@ class Supervisor:
                     ask=ask,
                 )
                 output = await native_turn.execute(request, None, stop)
-            elif engine == "codex" and target is None:
+            elif target is not None:
+                raise project_tools.ProjectError("仅原生会话和 RSI 支持指定工作目录")
+            elif engine == "codex":
                 output = await invoke("codex_host.py", request, stop)
             else:
-                seq = 0
-
-                async def emit(kind, text):
-                    nonlocal seq
-                    seq += 1
-                    self.publish(
-                        {"type": "delta", **ids, "seq": seq, "kind": kind, "text": text}
-                    )
-
-                adapter = project_codex if engine == "codex" else cli_turn
                 request.update(engine=engine, path=cli_turn.binary(engine, self.path))
-                output = await adapter.execute(
-                    dict(request, project=target), emit, stop
-                )
+                output = await cli_turn.execute(request, stop)
             result = {"type": "result", "output": output}
         except (UnknownExit, project_codex.Unconfirmed, json.JSONDecodeError):
             result = {"type": "unknown"}

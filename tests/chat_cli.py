@@ -21,35 +21,6 @@ def read():
     return json.loads(input())
 
 
-def tool(name, arguments, key):
-    send(
-        id=key,
-        method="item/tool/call",
-        params=dict(IDS, tool=name, arguments=arguments, callId=str(key)),
-    )
-    result = read()["result"]
-    return result["success"], result["contentItems"][0]["text"]
-
-
-def answer(prompt):
-    action = (re.findall(r"LAB_[A-Z]+", prompt) or [""])[-1]
-    ok, body = tool("read_file", {"path": "README.md"}, 1)
-    assert ok
-    if action in ("LAB_WRITE", "LAB_LOST"):
-        time.sleep(0.4)
-        ok, _ = tool("write_file", {"path": "README.md", "content": body + "!"}, 2)
-        if action == "LAB_LOST":
-            sys.exit(1)
-        return "已写入" if ok else "只读"
-    if action == "LAB_LONG":
-        return "长回复" * 1000
-    if action == "LAB_MEMORY":
-        return (re.findall("MARK-[0-9a-f]{16}", prompt) or ["未找到"])[-1]
-    if action == "LAB_HTML":
-        return '<img src=x onerror="window.bad=1">[x](javascript:alert(1))'
-    return body
-
-
 def ordered_turn(prompt, row, dest):
     items = [{"type": "userMessage", "content": [{"type": "text", "text": prompt}]}]
     row["turns"].append({"items": items})
@@ -189,7 +160,8 @@ def app_server():
         elif method == "turn/start":
             prompt = req["params"]["input"][0]["text"]
             send(id=req["id"], result={"turn": {"id": TURN, "status": "inProgress"}})
-            if native and "LAB_ORDER" in prompt:
+            assert native
+            if "LAB_ORDER" in prompt:
                 ordered_turn(prompt, row, dest)
                 continue
             text = "读取项目文件中…\n\n"
@@ -199,7 +171,7 @@ def app_server():
             )
             actions = re.findall(r"LAB_[A-Z]+", prompt)
             action = actions[-1] if actions else ""
-            if "冻结的对话背景" in prompt or "独立评分员" in prompt:
+            if "独立评分员" in prompt:
                 action = ""
             additions = []
             if action == "LAB_STALE":
@@ -220,72 +192,69 @@ def app_server():
             delay = {"LAB_SLOW": 12, "LAB_DELAY": 1.8}.get(action, 0.08)
             if select.select([sys.stdin], [], [], delay)[0]:
                 return
-            if native:
-                assert Path.cwd() == Path(row["cwd"])
-                assert not prompt.startswith("The project is remote.")
-                assert "不使用任何工具" not in prompt
-                body = (
-                    Path("README.md").read_text()
-                    if Path("README.md").exists()
-                    else "scratch"
-                )
-                if action == "LAB_NEW":
-                    policy = req["params"]["sandboxPolicy"]
-                    assert policy["type"] == "workspaceWrite"
-                    assert policy["writableRoots"] == [str(Path.cwd())]
-                    with Path("created.txt").open("a") as f:
-                        f.write("x")
-                marker = Path("rsi.txt")
-                if "独立评分员" in prompt:
-                    body = json.dumps({"score": 85, "feedback": "check"})
-                    phase = "E"
-                elif "探索策略设计者" in prompt:
-                    body = json.dumps({"mode": "depth", "first": 1, "width": 1})
-                    phase = "R"
-                else:
-                    phase = "P"
-                if action == "LAB_RSI" and not marker.exists():
-                    send(
-                        id=77,
-                        method="item/commandExecution/requestApproval",
-                        params=dict(IDS, command="echo hello"),
-                    )
-                    assert read()["result"]["decision"] == "accept"
-                if marker.exists() or action == "LAB_RSI":
-                    with marker.open("a") as f:
-                        f.write(phase)
-                if action == "LAB_LOST":
-                    Path("README.md").write_text(body + "!")
-                    sys.exit(1)
-                if additions:
-                    body = " + ".join(a[0]["text"] for a in additions)
-                if action == "LAB_HTML":
-                    body = '<img src=x onerror="window.bad=1">[x](javascript:alert(1))'
-                if action == "LAB_APPROVE":
-                    send(
-                        id=77,
-                        method="item/commandExecution/requestApproval",
-                        params=dict(IDS, command="echo hello", cwd=row["cwd"]),
-                    )
-                    decision = read()["result"]["decision"]
-                    send(
-                        id=78,
-                        method="item/tool/requestUserInput",
-                        params=dict(
-                            IDS,
-                            questions=[
-                                {
-                                    "id": "q",
-                                    "question": "Which file?",
-                                    "options": [{"label": "README.md"}],
-                                }
-                            ],
-                        ),
-                    )
-                    choice = read()["result"]["answers"]["q"]["answers"][0]
-                    body = decision + " " + choice
+            assert Path.cwd() == Path(row["cwd"])
+            assert not prompt.startswith("The project is remote.")
+            assert "不使用任何工具" not in prompt
+            body = (
+                Path("README.md").read_text()
+                if Path("README.md").exists()
+                else "scratch"
+            )
+            if action == "LAB_NEW":
+                policy = req["params"]["sandboxPolicy"]
+                assert policy["type"] == "workspaceWrite"
+                assert policy["writableRoots"] == [str(Path.cwd())]
+                with Path("created.txt").open("a") as f:
+                    f.write("x")
+            marker = Path("rsi.txt")
+            if "独立评分员" in prompt:
+                body = json.dumps({"score": 85, "feedback": "check"})
+                phase = "E"
+            elif "探索策略设计者" in prompt:
+                body = json.dumps({"mode": "depth", "first": 1, "width": 1})
+                phase = "R"
             else:
-                body = answer(prompt)
+                phase = "P"
+            if action == "LAB_RSI" and not marker.exists():
+                send(
+                    id=77,
+                    method="item/commandExecution/requestApproval",
+                    params=dict(IDS, command="echo hello"),
+                )
+                assert read()["result"]["decision"] == "accept"
+            if marker.exists() or action == "LAB_RSI":
+                with marker.open("a") as f:
+                    f.write(phase)
+            if action == "LAB_LOST":
+                Path("README.md").write_text(body + "!")
+                sys.exit(1)
+            if additions:
+                body = " + ".join(a[0]["text"] for a in additions)
+            if action == "LAB_HTML":
+                body = '<img src=x onerror="window.bad=1">[x](javascript:alert(1))'
+            if action == "LAB_APPROVE":
+                send(
+                    id=77,
+                    method="item/commandExecution/requestApproval",
+                    params=dict(IDS, command="echo hello", cwd=row["cwd"]),
+                )
+                decision = read()["result"]["decision"]
+                send(
+                    id=78,
+                    method="item/tool/requestUserInput",
+                    params=dict(
+                        IDS,
+                        questions=[
+                            {
+                                "id": "q",
+                                "question": "Which file?",
+                                "options": [{"label": "README.md"}],
+                            }
+                        ],
+                    ),
+                )
+                choice = read()["result"]["answers"]["q"]["answers"][0]
+                body = decision + " " + choice
             send(
                 method="item/agentMessage/delta",
                 params=dict(IDS, itemId="msg", delta=body),

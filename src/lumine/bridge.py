@@ -6,14 +6,13 @@ import asyncio
 import os
 import re
 import secrets
-from collections import defaultdict
 from contextlib import suppress
 from uuid import uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from psycopg.types.json import Jsonb
 
-from . import chat_stream, native, projects
+from . import native, projects
 from .provision import in_use, token_hash
 from .resources import ensure_engines, scrub
 from .runtime import receipt
@@ -185,7 +184,6 @@ class Link:
         self.pending = None
         self.instance = None
         self.resuming = set()
-        self.streams = defaultdict(chat_stream.StreamFilter)
         self.projects = False
         self.multi_cli = False
 
@@ -428,7 +426,6 @@ class Link:
                     notify(db, f"check:{key}")
             elif msg["type"] in (
                 "question",
-                "delta",
                 "started",
                 "result",
                 "cancelled",
@@ -456,8 +453,6 @@ class Link:
                     FOR UPDATE OF q""",
                     params,
                 ).fetchone()
-                if not q or msg["type"] not in ("started", "delta"):
-                    self.streams.pop(msg["id"], None)
                 if not q:
                     if msg["type"] in ("result", "cancelled", "unknown", "failed"):
                         # Cleanup only. Never commit a late result to an expired Run.
@@ -489,9 +484,6 @@ class Link:
                             "question",
                             "Agent 等待确认或回答",
                         )
-                    return
-                if msg["type"] == "delta":
-                    chat_stream.delta(db, q, msg, self.streams)
                     return
                 if msg["type"] == "started":
                     db.execute(

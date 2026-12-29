@@ -627,7 +627,7 @@ try {
   assert.ok(Math.abs((await timeline.evaluate((el) => el.scrollTop)) - 110) < 2)
   assert.equal(nativeReads, readCount)
   console.log('checked relative times, grouped replies, cached history and reading position')
-  assert.equal((await get(p, 'sessions')).sessions.length, 0)
+  assert.equal((await p.request.get(url + '/api/sessions')).status(), 404)
   assert.equal((await get(p, 'tasks')).tasks.length, 0)
   await create(p, docs, a[0])
   await composer(p).fill('第一个新对话 LAB_STEER')
@@ -731,30 +731,73 @@ try {
   await expectText(answer(p), 'EAST · app')
   await sessionButton(p, first).waitFor()
   console.log('checked HTTP fallback after WebSocket failure')
-  // Put the real thread on page two without creating 30 additional CLI sessions.
-  await p.routeWebSocket(/\/api\/native\/watch\?/, (ws) => {
+  // Exercise several batches without writing synthetic threads to the Agent.
+  function mockIndex(ws) {
     const params = new URL(ws.url()).searchParams
     if (params.has('thread')) return ws.connectToServer()
     const sessions = []
     if (+params.get('directory_id') === eastId && +params.get('agent_id') === a[0]) {
-      for (let i = 0; i < 30; i++) sessions.push({ thread: 'item-' + i, title: '会话 ' + i })
+      for (let i = 0; i < 72; i++) sessions.push({ thread: 'item-' + i, title: '会话 ' + i })
       sessions.push({ thread: first.split('.').at(-1), title: marker })
     }
     ws.send(JSON.stringify({ sessions }))
-  })
+  }
+  async function scrollFeed(page) {
+    const list = page.locator('.conversations .side-list')
+    const buttons = list.locator('.session-open')
+    await buttons.first().waitFor()
+    assert.equal(await buttons.count(), 30)
+    assert.doesNotMatch(await page.locator('.conversations').innerText(), /旧版记录|第 1 页/)
+    assert.equal(await page.locator('.conversations [aria-label$="一页"]').count(), 0)
+    const input = page.getByPlaceholder('搜索会话')
+    await input.fill(marker)
+    await sessionButton(page, first).waitFor()
+    assert.equal(await buttons.count(), 1)
+    await input.clear()
+    await buttons.nth(29).waitFor()
+    for (const count of [60, 73]) {
+      await list.evaluate((el) => el.scrollTop = el.scrollHeight)
+      await buttons.nth(count - 1).waitFor()
+      assert.equal(await buttons.count(), count)
+      assert.ok(await list.evaluate((el) => el.scrollTop > 0))
+    }
+    assert.equal(new Set(await buttons.evaluateAll((rows) => rows.map((el) => el.dataset.sessionId))).size, 73)
+    await input.fill('会话 3')
+    assert.equal(await buttons.count(), 11)
+    assert.equal(await list.evaluate((el) => el.scrollTop), 0)
+    await input.clear()
+    await buttons.nth(29).waitFor()
+    assert.equal(await buttons.count(), 30)
+  }
+  await p.routeWebSocket(/\/api\/native\/watch\?/, mockIndex)
   await p.goto(url + '/#sessions')
   await p.reload()
   await directoryButton(p, eastId).click()
-  await btn(p, '下一页').click()
+  await scrollFeed(p)
+  const feed = p.locator('.conversations .side-list')
+  for (const i of [30, 60]) {
+    await feed.evaluate((el) => el.scrollTop = el.scrollHeight)
+    await feed.locator('article').nth(i).waitFor()
+  }
   await sessionButton(p, first).click()
   await expectText(answer(p), 'EAST · app')
   await directoryButton(p, docs).click()
   await directoryButton(p, eastId).click()
   assert.equal(new URL(p.url()).hash, '#sessions/' + first)
+  await p.waitForFunction(() => {
+    const list = document.querySelector('.conversations .side-list')
+    const row = list.querySelector('.chosen')
+    return row && row.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 1
+  })
   assert.equal(await p.locator('.conversations .chosen .session-open').getAttribute('data-session-id'), first)
-  await btn(p, '上一页').click()
-  assert.equal(await sessionButton(p, first).count(), 0)
   await p.close()
+  const phone = await enter(390, '#sessions')
+  await phone.routeWebSocket(/\/api\/native\/watch\?/, mockIndex)
+  await btn(phone, '展开目录').click()
+  await directoryButton(phone, eastId).click()
+  await scrollFeed(phone)
+  await phone.close()
+  console.log('checked continuous session scrolling, search and selection restoration')
   const mobile = await enter(390, '#sessions/' + first)
   await expectText(answer(mobile), 'EAST · app')
   await capture(mobile, 390)

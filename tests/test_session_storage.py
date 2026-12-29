@@ -30,10 +30,7 @@ def test_sessions_upgrade_keeps_old_data(empty_dsn, migration):
             db.execute(
                 "INSERT INTO directory_agents(directory_id,host_id,agent_id) VALUES(1,1,1)"
             )
-        with pytest.raises(psycopg.errors.ForeignKeyViolation), db.transaction():
-            db.execute(
-                "INSERT INTO chat_sessions(owner_id,directory_id,host_id,agent_id) VALUES(1,1,1,1)"
-            )
+        assert db.execute("SELECT to_regclass('chat_sessions')").fetchone() == (None,)
     with pytest.raises(Exception, match="拒绝删除"):
         command.downgrade(migration, "0006_workers")
 
@@ -63,7 +60,7 @@ def test_selected_resources_before_assignment(dsn):
             detail = c.get("/api/tasks/" + task["id"]).json()
             assert detail["requested_host_id"] == detail["requested_agent_id"] == 1
             assert detail["actual_host_id"] is detail["actual_agent_id"] is None
-        assert c.get("/api/sessions").is_success
+        assert c.get("/api/sessions").status_code == 404
 
 
 def test_stream_does_not_publish_split_secrets(monkeypatch):
@@ -303,3 +300,87 @@ def test_native_thread_binding_conflict(cache_store):
     with pytest.raises(ValueError, match="无法关联原生会话"):
         bind_thread(cache_store, 1, second, "worker", thread)
     bind_thread(cache_store, 1, second, "worker", uuid4())
+
+
+def test_retire_chats_only_removes_lumine_conversations(empty_dsn, migration):
+    command.upgrade(migration, "0015_directory_creation")
+    with psycopg.connect(empty_dsn) as db:
+        db.execute("""
+        INSERT INTO hosts(config) VALUES ('{}');
+        INSERT INTO agents(host_id,config) VALUES (1,'{}');
+        INSERT INTO work_directories(host_id,path,identity) VALUES (1,'/repo','repo');
+        INSERT INTO directory_agents(directory_id,host_id,agent_id) VALUES(1,1,1);
+        INSERT INTO native_cache(directory_id,agent_id,thread,payload,refresh_at)
+            VALUES (1,1,'','{"sessions":["native"]}',now());
+        INSERT INTO chat_sessions(owner_id,host_id,directory_id,agent_id,archived)
+            VALUES(1,1,1,1,true);
+        INSERT INTO tasks(id,owner_id,body) VALUES
+            ('chat',1,'{"mode":"direct","session_id":1,"goal":"old prompt"}'),
+            ('research',1,'{"mode":"rsi","session_id":1,"session_rounds":2,"signature":"prior",
+                            "context":[{"content":"old prompt"}],"goal":"keep"}'),
+            ('text',1,'{"mode":"direct","goal":"unrelated"}'),
+            ('standalone',1,'{"mode":"rsi","directory_id":1,"signature":"unchanged"}');
+        INSERT INTO chat_messages(session_id,task_id,role,content)
+            VALUES (1,'chat','user','old prompt'),(1,'chat','assistant','old answer'),
+                   (1,'research','rsi','result');
+        INSERT INTO task_runs(task_id,owner_id,state,priority,requirements,ended_at) VALUES
+            ('chat',1,'failed',0,'{"session_id":1}',now()),
+            ('chat',1,'completed',0,'{"session_id":1}',now()),
+            ('research',1,'completed',0,'{"session_id":1,"directory_id":1}',now()),
+            ('text',1,'completed',0,'{}',now());
+        INSERT INTO chat_events(session_id,message_id,run_id,epoch,seq,kind,text)
+            VALUES (1,2,2,1,1,'text','old answer');
+        INSERT INTO run_events(task_id,owner_id,kind,message) VALUES ('chat',1,'created','old prompt');
+        INSERT INTO run_allocations(run_id,epoch,host_id,agent_id,snapshot) VALUES (1,1,1,1,'{}');
+        INSERT INTO artifacts(run_id,content) VALUES (2,'old answer'),(3,'result'),(4,'other');
+        INSERT INTO usage_records(run_id,operation,state) VALUES
+            (1,'direct','unknown'),(2,'direct','committed'),(3,'evaluate','committed');
+        INSERT INTO worker_links(host_id,session,heartbeat) VALUES (1,'worker',now());
+        INSERT INTO worker_requests(session,run_id,epoch,call_id,payload)
+            VALUES ('worker',1,1,1,'{"prompt":"old prompt"}'),
+                   ('worker',3,1,3,'{"prompt":"old context"}');
+        INSERT INTO rsi_history(task_id,rounds,count) VALUES ('research','[{}]',1);
+        """)
+    with pytest.raises(Exception, match="请先排空"):
+        command.upgrade(migration, "head")
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute("SELECT count(*) FROM chat_messages").fetchone() == (3,)
+        db.execute("UPDATE usage_records SET state='confirmed' WHERE state='unknown'")
+        db.execute("UPDATE chat_messages SET task_id='text' WHERE role='user'")
+    with pytest.raises(Exception, match="归属不一致"):
+        command.upgrade(migration, "head")
+    with psycopg.connect(empty_dsn) as db:
+        db.execute("UPDATE chat_messages SET task_id='chat' WHERE role='user'")
+    command.upgrade(migration, "head")
+    with psycopg.connect(empty_dsn) as db:
+        for table in ("chat_sessions", "chat_messages", "chat_events"):
+            assert db.execute("SELECT to_regclass(%s)", (table,)).fetchone() == (None,)
+        assert dict(db.execute("SELECT id,body FROM tasks")) == {
+            "research": {
+                "mode": "rsi",
+                "goal": "keep",
+                "read_only_reason": "原始对话已清理，无法继续使用相同输入探索。",
+            },
+            "text": {"mode": "direct", "goal": "unrelated"},
+            "standalone": {"mode": "rsi", "directory_id": 1, "signature": "unchanged"},
+        }
+        assert db.execute(
+            "SELECT task_id,requirements FROM task_runs ORDER BY id"
+        ).fetchall() == [
+            ("research", {"directory_id": 1}),
+            ("text", {}),
+        ]
+        for table in ("worker_requests", "run_events", "run_allocations"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+        assert db.execute("SELECT run_id FROM usage_records").fetchall() == [(3,)]
+        assert db.execute(
+            "SELECT content FROM artifacts ORDER BY run_id"
+        ).fetchall() == [("result",), ("other",)]
+        assert db.execute("SELECT rounds FROM rsi_history").fetchone() == ([{}],)
+        assert db.execute("SELECT payload FROM native_cache").fetchone() == (
+            {"sessions": ["native"]},
+        )
+    command.downgrade(migration, "0015_directory_creation")
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute("SELECT count(*) FROM chat_sessions").fetchone() == (0,)
+    command.upgrade(migration, "head")

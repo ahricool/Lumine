@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-from contextlib import nullcontext
 from uuid import uuid4
 
 import psycopg
@@ -56,6 +55,8 @@ class Runner:
         )
 
     def incompatibility(self, task):
+        if reason := task.get("read_only_reason"):
+            return reason
         if self.worker_only and not task.get("strategy"):
             return "默认 SSH 执行已停用，请用 Worker 新建任务"
         prior = (
@@ -92,7 +93,7 @@ class Runner:
             self.signature(legacy=True),
         )
 
-    def create(self, params, *, uid, connection=None):
+    def create(self, params, *, uid):
         task = dict(
             scrub(params),
             owner_id=uid,
@@ -114,11 +115,7 @@ class Runner:
             if hasattr(self.agent, "ssh"):
                 ssh = self.agent.ssh
                 task["pin"] = [digest([ssh.host, ssh.port]), digest(ssh.host_key)]
-        with (
-            self.store.session()
-            if connection is None
-            else nullcontext(connection) as db
-        ):
+        with self.store.session() as db:
             user = db.execute(
                 "SELECT id,role,enabled FROM users WHERE id=%s", (uid,)
             ).fetchone()
@@ -135,7 +132,7 @@ class Runner:
                     directory_path=directory["path"],
                     project_write=True,
                 )
-            elif task.get("directory_id") and not task.get("session_id"):
+            elif task.get("directory_id"):
                 raise ValueError("仅 RSI 任务支持指定工作目录")
             authorize(db, user, task)
             db.execute(

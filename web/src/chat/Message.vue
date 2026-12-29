@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Workflow } from 'lucide-vue-next'
 import { messageTime } from './messageTime'
-import { type ChatMessage, active, label, uncertain, retryable } from './types'
+import type { ChatMessage } from './types'
 import { markdown } from './markdown'
 
 const p = defineProps<{
@@ -10,59 +9,19 @@ const p = defineProps<{
   author: string
   continuation: boolean
   now: number
-  states: Record<string, string>
 }>()
-const emit = defineEmits<{ open: [] }>()
 const rendered = computed(() => markdown(p.m))
 const time = computed(() => messageTime(p.m.created_at, p.now))
 </script>
 <template>
   <article class="chat-message" :class="{ continuation }" :data-role="m.role" :data-message-id="m.id">
-    <div v-if="!continuation || m.state" class="attribution">
-      <Workflow v-if="m.role === 'rsi'" :size="16" />
-      <b v-if="!continuation">{{ m.role === 'user' ? '我' : m.role === 'rsi' ? 'RSI 探索' : author }}</b>
-      <span
-        v-if="m.role !== 'user' && m.state"
-        class="badge"
-        :class="{ ok: m.state === 'completed', warn: uncertain(m.state) || retryable(m.state) }"
-        >{{ label(m.state, states) }}</span
-      >
+    <div v-if="!continuation" class="attribution">
+      <b>{{ m.role === 'user' ? '我' : author }}</b>
     </div>
-    <div v-if="m.rsi" class="summary">
-      <strong>{{ m.rsi.goal }}</strong>
-      <p>
-        <span v-if="active(m.state)"
-          >第 {{ Math.min(m.rsi.completed + 1, m.rsi.rounds) }} / {{ m.rsi.rounds }} 轮</span
-        >
-        <span v-else>已完成 {{ m.rsi.completed }} / {{ m.rsi.rounds }} 轮</span>
-        · 每轮 {{ m.rsi.budget }} 节点 · 已调用 {{ m.rsi.calls || 0 }} 次，预计最多
-        {{ (m.rsi.budget * 2 + 2) * m.rsi.rounds }} 次（重试另计）
-      </p>
-      <small>模型最高分 {{ m.rsi.best ?? '—' }} · 仅使用消息快照，未执行测试或应用更改</small>
-    </div>
-    <details v-if="m.events?.length">
-      <summary>工具与文件记录 · {{ m.events.length }}</summary>
-      <div v-for="(entry, i) in m.events" :key="i">
-        <small>运行 #{{ entry.run_id }} · 版本 {{ entry.epoch }} · </small>
-        <b>{{ entry.kind === 'file' ? '文件变更' : '工具' }}</b> {{ entry.text }}
-      </div>
-    </details>
     <div v-if="m.role === 'user'" data-content class="question">{{ m.content }}</div>
     <div v-else-if="m.content" data-content class="reply" v-html="rendered"></div>
-    <p v-else-if="active(m.state) && m.role === 'assistant'">
-      {{ m.state === 'queued' ? '等待调度…' : '正在处理…' }}
-    </p>
-    <template v-if="m.role !== 'user'">
-      <p v-if="uncertain(m.state)" class="negative">请在任务详情核对原调用的结果和费用，确认后才能重试。</p>
-      <p v-else-if="m.reason && m.state !== 'completed'" :class="{ negative: retryable(m.state) }">
-        {{ m.reason }}
-      </p>
-    </template>
-    <div v-if="time || (m.role !== 'user' && m.task_id)" class="links">
-      <time v-if="time" :datetime="m.created_at" :title="time.full">{{ time.label }}</time>
-      <button v-if="m.role !== 'user' && m.task_id" class="link" @click="emit('open')">
-        {{ uncertain(m.state) ? '前往核对' : '查看详情' }}
-      </button>
+    <div v-if="time" class="links">
+      <time :datetime="m.created_at" :title="time.full">{{ time.label }}</time>
     </div>
   </article>
 </template>
@@ -90,9 +49,6 @@ const time = computed(() => messageTime(p.m.created_at, p.now))
   margin-top: 2px;
   gap: 14px;
 }
-.links button:hover {
-  color: var(--brand);
-}
 .attribution {
   margin-bottom: 3px;
 }
@@ -113,36 +69,6 @@ const time = computed(() => messageTime(p.m.created_at, p.now))
   padding: 8px 14px;
   border-radius: 14px 3px 14px 14px;
   max-width: 90%;
-  white-space: pre-wrap;
-}
-[data-role='rsi'] {
-  padding: 15px 17px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--subtle);
-  margin: 8px 0;
-}
-.summary {
-  margin-bottom: 10px;
-}
-.summary p,
-.chat-message p {
-  margin: 4px 0;
-  font-size: 13px;
-}
-details {
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--muted);
-  background: var(--subtle);
-  border: none;
-  padding: 6px 12px;
-  border-radius: 8px;
-  margin-bottom: 10px;
-  max-height: 30vh;
-  overflow: auto;
-}
-details div {
   white-space: pre-wrap;
 }
 .reply {
