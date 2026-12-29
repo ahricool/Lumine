@@ -65,7 +65,7 @@ ONLINE = """coalesce(h.health->>'online'='true' AND h.checked_at>now()-interval 
     AND EXISTS(SELECT FROM worker_links w WHERE w.host_id=h.id AND w.heartbeat>now()-interval '20 seconds'),false)"""
 
 
-def allowed(db, uid, directory, agent):
+def allowed(db, uid, directory, agent, *, lock_host=False):
     """Read current grants, never trust the browser, task snapshot or previous lease."""
     row = db.execute(
         f"""SELECT d.*,h.config,h.health,{ONLINE} online,a.config spec,
@@ -73,7 +73,8 @@ def allowed(db, uid, directory, agent):
         FROM work_directories d JOIN hosts h ON h.id=d.host_id
         JOIN agents a ON a.id=%s AND a.host_id=h.id
         LEFT JOIN directory_agents da ON da.directory_id=d.id AND da.agent_id=a.id
-        JOIN users u ON u.id=%s AND u.enabled WHERE d.id=%s""",
+        JOIN users u ON u.id=%s AND u.enabled WHERE d.id=%s
+        {"FOR KEY SHARE OF h" if lock_host else ""}""",
         (agent, uid, directory),
     ).fetchone()
     if not row:

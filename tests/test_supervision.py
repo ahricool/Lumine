@@ -314,3 +314,60 @@ def test_direct_receipt_after_heartbeat_expiry(dsn):
         assert run["calls"] == 1 and run["actual_model"] == "test-cli", [
             (r["id"], r["operation"], r["state"]) for r in run["usage"]
         ]
+
+
+def test_native_send_does_not_deadlock_heartbeat(dsn, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from psycopg.types.json import Jsonb
+
+    from lumine import native
+    from lumine.bridge import Link
+    from lumine.resources import Host
+    from lumine.store import Store
+
+    store = Store(dsn)
+    token = uuid4().hex
+    monkeypatch.setenv("LUMINE_RESOURCE_SYNC_TOKEN", token)
+    host = Host(reference="SYNC", name="Sync", runtime="codex", transport="worker")
+    with store.connect() as db:
+        db.execute("INSERT INTO hosts(config) VALUES(%s)", (Jsonb(host.model_dump()),))
+        db.execute(
+            "INSERT INTO work_directories(host_id,path,identity) VALUES(1,'/tmp/project','1:2')"
+        )
+    link = Link(store, 1)
+    assert link.attach("Bearer " + token, "2", "2.10.0", instance=token * 2)
+    health = {"type": "health", "data": {"projects": True, "engines": {"agy": "1.6.4"}}}
+    link.accept(health)
+    with store.connect() as db:
+        db.execute("INSERT INTO directory_agents VALUES(1,1,1)")
+    send = native.Send(directory_id=1, agent_id=1, client_id=uuid4(), content="test")
+
+    # Pause after heartbeat locks hosts. Let send reach its first conflicting
+    # lock, then resume heartbeat and update worker_links in the same transaction.
+    locked = Event()
+    current = link.current
+
+    def interleave(db):
+        locked.set()
+        wait_for(
+            lambda: db.execute(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pg_backend_pid() "
+                "= ANY(pg_blocking_pids(pid)))"
+            ).fetchone()["exists"],
+            seconds=5,
+        )
+        return current(db)
+
+    monkeypatch.setattr(link, "current", interleave)
+    with ThreadPoolExecutor() as pool:
+        heartbeat = pool.submit(link.accept, health)
+        assert locked.wait(5)
+        result = native.prepare(store, 1, send, "send")
+        heartbeat.result(timeout=5)
+    assert result[0] == link.session
+    with store.connect() as db:
+        assert db.execute("SELECT id FROM native_permits").fetchall() == [
+            (send.client_id,)
+        ]
