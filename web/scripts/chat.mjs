@@ -135,6 +135,50 @@ async function send(page, content, reply = '') {
   await page.waitForURL('**/*' + last.thread)
   return new URL(page.url()).hash.split('/').at(-1)
 }
+async function checkOrder(page) {
+  const prompt = '重复提问 LAB_ORDER'
+  const follow = '相同的补充'
+  const timeline = page.locator('.timeline-chat')
+  const rows = timeline.locator('.pending-question, .live')
+  const visible = () => rows.evaluateAll((nodes) => nodes.map((node) => node.firstChild.textContent.trim()))
+  const start = [prompt, '首次进度。', follow, '第1次补充后。', '独立进度。']
+  const end = [...start, follow, '第2次补充后。']
+  const submit = async (text) => {
+    await composer(page).fill(text)
+    await composer(page).press('Enter')
+  }
+  await submit(prompt)
+  await submit(follow) // Queue before ready. Earlier deltas may arrive in the same HTTP chunk.
+  await expectText(timeline, '独立进度。')
+  await btn(page, '刷新工作台').click()
+  await expectText(page.locator('.dialogue .pending-question').last(), '已发送')
+  assert.equal((await timeline.innerText()).split('独立进度。').length - 1, 1)
+  assert.deepEqual(await visible(), start)
+  await timeline.evaluate((el) => {
+    window.gaps = []
+    window.orderObserver = new MutationObserver(() => {
+      const count = el.innerText.split('独立进度。').length - 1
+      if (count !== 1) window.gaps.push(count)
+    })
+    window.orderObserver.observe(el, { childList: true, subtree: true, characterData: true })
+  })
+  for (const width of [390, 1366]) {
+    await page.setViewportSize({ width, height: 860 })
+    await capture(page, width, '-order')
+  }
+  await submit(follow)
+  await expectText(timeline, '第2次补充后。')
+  assert.deepEqual(await visible(), end)
+  await expectText(answer(page), '本轮结论。')
+  assert.deepEqual(await page.evaluate(() => {
+    window.orderObserver.disconnect()
+    return window.gaps
+  }), [])
+  assert.equal(await rows.count(), 0)
+  assert.deepEqual((await timeline.locator('[data-content]').allInnerTexts()).slice(-8), [...end, '本轮结论。'])
+  console.log('checked Codex item boundaries, repeated follow-ups and continuous handoff to history')
+}
+
 async function checkTimer(page) {
   // Shorten only the browser's reminder threshold. The real server persists
   // "continue", routes "stop" and keeps the same Worker call across reloads.
@@ -633,6 +677,7 @@ try {
   await directoryButton(p, westId).click()
   await p.waitForURL('**/*' + thread)
   await expectText(answer(p), 'WEST · app')
+  await checkOrder(p)
   await checkTimer(p)
   await btn(p, '独立 RSI').click()
   const dialog = p.getByRole('dialog')

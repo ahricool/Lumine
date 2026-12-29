@@ -166,7 +166,7 @@ const visibleSessions = computed(() => {
       if (Number(dir) !== d.id || !suffix.startsWith('new') || !d.agent_ids.includes(Number(id))) continue
       if (agent.value && Number(id) !== agent.value) continue
       if (key !== p.chatId && !hasLocalContent(view)) continue
-      const title = view.pending?.content.slice(0, 80) || view.results?.at(-1)?.command
+      const title = view.pending?.questions[0].content.slice(0, 80) || view.results?.at(-1)?.command
       const chat = nativeChat(d, Number(id), { title })
       if (!chat.title.toLowerCase().includes(query.value.trim().toLowerCase())) continue
       starting.push({ ...chat, id: key, state: view.pending ? 'running' : 'draft' })

@@ -458,7 +458,11 @@ async def exchange(store, uid, body, op, preview=None):
                         else scrub(item["delta"])
                     )
                     if text:
-                        preview.append({"delta": text, "kind": item["kind"]})
+                        frame = {"delta": text, "kind": item["kind"]}
+                        for key in ("after", "segment"):
+                            if type(item.get(key)) is int and 0 <= item[key] < 2**31:
+                                frame[key] = item[key]
+                        preview.append(frame)
     except PacketTooLarge as exc:
         outcome = {"error": str(exc)}
     except (TimeoutError, asyncio.QueueFull):

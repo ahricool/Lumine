@@ -9,9 +9,9 @@ export function binding(chat: Chat) {
 // Buffer the initial burst until the CLI has a turn ID. Keep a single ordered
 // writer even if the conversation component unmounts while the stream is open.
 export function deliver(chat: Chat, pending: Pending) {
-  if (!pending.ready || pending.delivery || pending.failure || !pending.followups.length) return
+  if (!pending.ready || pending.delivery || pending.failure || pending.questions.length < 2) return
   pending.delivery = (async () => {
-    for (const message of pending.followups) {
+    for (const message of pending.questions) {
       if (message.sent) continue
       if (!pending.ready) break
       await request('/native/steer', {
@@ -39,7 +39,7 @@ export async function sendNative(chat: Chat, pending: Pending) {
       ...binding(chat),
       thread: chat.thread,
       client_id: pending.client_id,
-      content: pending.content,
+      content: pending.questions[0].content,
     }),
   })
   if (!res.ok || !res.body) {
@@ -66,8 +66,16 @@ export async function sendNative(chat: Chat, pending: Pending) {
         pending.ready = true
         deliver(chat, pending)
       } else if (item.prompt) pending.prompt = item.prompt
-      else if (item.kind === 'text') pending.preview += item.delta
-      else pending.tools.push(item.delta)
+      else {
+        // Older Workers have no position. Split at least at local follow-ups.
+        const question = pending.questions[item.after] ?? pending.questions.at(-1)!
+        const last = question.replies.at(-1)
+        if (item.kind === 'text' && last?.kind === 'text' && last.segment === item.segment) {
+          last.content += item.delta
+        } else {
+          question.replies.push({ kind: item.kind, segment: item.segment, content: item.delta })
+        }
+      }
     }
   }
 }
@@ -108,6 +116,7 @@ export function useConversation(
     error.value = message
     if (target) {
       if (key) transcripts.delete(key)
+      view.finishing = undefined
       version = undefined
       messages.value = []
       more.value = false

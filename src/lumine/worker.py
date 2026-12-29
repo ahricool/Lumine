@@ -225,8 +225,8 @@ class Supervisor:
             else:
                 self.complete(client, packet)
 
-        async def emit(kind, text):
-            await reply({"delta": text, "kind": kind})
+        async def emit(kind, text, **position):
+            await reply({"delta": text, "kind": kind, **position})
 
         async def ask(prompt):
             return await self.query(msg["client_id"], prompt, reply)

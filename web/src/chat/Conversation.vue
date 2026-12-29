@@ -26,6 +26,20 @@ const emit = defineEmits<{ refreshPermits: []; sent: []; open: [string]; new: [C
 const { chat, messages, error, more, paging, busy, sync, older } = useConversation(
   p.id, p.target, p.view, (c, cached) => emit('changed', c, cached),
 )
+// A watch snapshot can already contain part of the pending turn. Render
+// that range from one source until the completed native page takes over.
+const preview = computed(() => p.view.pending ?? p.view.finishing)
+const history = computed(() => {
+  const turn = preview.value
+  if (!turn || turn.command) return messages.value
+  return messages.value.filter((m) => m.id <= turn.afterId)
+})
+watch([() => p.view.finishing, messages, busy], ([turn, rows, running]) => {
+  const last = rows.at(-1)
+  if (turn && !running && last?.role === 'assistant' && last.id > turn.afterId) {
+    p.view.finishing = undefined
+  }
+}, { immediate: true })
 const composer = ref<HTMLTextAreaElement>()
 const timeline = ref<HTMLElement>()
 const following = ref(true)
@@ -111,13 +125,19 @@ async function send() {
   bottom()
   nextTick(resize)
   if (view.pending) {
-    view.pending.followups.push({ id: clientId(), content })
+    view.pending.questions.push({ id: clientId(), content, replies: [] })
     deliver(target, view.pending)
     composer.value?.focus()
     return
   }
   view.awaitingPage = false
-  view.pending = { startedAt: performance.now(), client_id: clientId(), content, command, preview: '', tools: [], followups: [] }
+  view.finishing = undefined
+  const id = clientId()
+  view.pending = {
+    startedAt: performance.now(), client_id: id, command,
+    afterId: messages.value.at(-1)?.id ?? 0,
+    questions: [{ id, content, sent: true, replies: [] }],
+  }
   const pending = view.pending
   let thread: string | undefined
   try {
@@ -145,10 +165,13 @@ async function send() {
     await pending.delivery
     // A successful write to the CLI does not guarantee a transcript entry
     // after a stop, broken connection or process failure.
-    const recoverable = pending.followups.filter((m) => !thread || !m.sent)
+    const recoverable = pending.questions.slice(1).filter((m) => !thread || !m.sent)
     if (recoverable.length) {
       (view.recovery ??= []).push(...recoverable.map((m) => m.content))
       view.issue ||= pending.failure || '本轮已结束，部分消息未发出。'
+    }
+    if (thread && target.engine === 'codex') {
+      view.finishing = { afterId: pending.afterId, questions: pending.questions, failure: pending.failure }
     }
     view.pending = undefined
     if (thread && !target.thread) p.threadCreated(target, thread)
@@ -334,7 +357,7 @@ defineExpose({ sync })
       </div>
       <div class="advice" v-if="!target">旧版记录仅供查阅。新对话由主机上的 Agent 保存。</div>
 
-      <div class="advice" v-else-if="busy && !view.pending && !view.awaitingPage">该会话正在执行或等待核对。</div>
+      <div class="advice" v-else-if="busy && !preview && !view.awaitingPage">该会话正在执行或等待核对。</div>
       <div v-if="target && workerMinor !== undefined && workerMinor < 5" class="advice">
         当前 Worker 仍使用旧版工具限制。请管理员更新至 2.5.0 或更高版本，以使用主机上的 Agent 配置。
       </div>
@@ -353,30 +376,31 @@ defineExpose({ sync })
             随时可以开始。
           </p>
           <CommandResults :rows="results.get(0)" />
-          <template v-for="(m, i) in messages" :key="m.id">
+          <template v-for="(m, i) in history" :key="m.id">
             <Message
               :m="m"
               :states="data.states"
               :author="chat.agent_name"
-              :continuation="continues(messages[i - 1], m)"
+              :continuation="continues(history[i - 1], m)"
               :now="now"
               @open="emit('open', m.task_id)"
             />
             <CommandResults :rows="results.get(m.id)" />
           </template>
-          <template v-if="view.pending">
-            <p
-              class="pending-question"
-              v-if="!messages.some((m) => m.role === 'user' && m.content === view.pending?.content)"
-            >
-              {{ view.pending.content }}
-            </p>
-            <small v-for="(tool, i) in view.pending.tools" :key="i">{{ tool }}<br /></small>
-            <p class="live">{{ view.pending.preview || (view.pending.command ? '正在执行命令…' : '等待 Agent 回复…') }}</p>
-            <p v-for="m in view.pending.followups" :key="m.id" class="pending-question">
-              {{ m.content }}
-              <small>{{ m.sent ? '已发送' : view.pending.failure ? '未确认' : '待发送' }}</small>
-            </p>
+          <template v-if="preview">
+            <template v-for="(question, index) in preview.questions" :key="question.id">
+              <p class="pending-question">
+                {{ question.content }}
+                <small v-if="index">{{ question.sent ? '已发送' : preview.failure ? '未确认' : '待发送' }}</small>
+              </p>
+              <template v-for="(part, i) in question.replies" :key="i">
+                <p v-if="part.kind === 'text'" class="live">{{ part.content }}</p>
+                <small v-else>{{ part.content }}<br /></small>
+              </template>
+              <p v-if="!index && !question.replies.length" class="live">
+                {{ preview.command ? '正在执行命令…' : '等待 Agent 回复…' }}
+              </p>
+            </template>
           </template>
         </div>
       </div>
@@ -458,6 +482,9 @@ defineExpose({ sync })
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin-block: 8px;
+}
+.pending-question small {
+  margin-left: 8px;
 }
 .pending-question {
   background: var(--brand-soft);
