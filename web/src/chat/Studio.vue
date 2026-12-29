@@ -332,6 +332,19 @@ const nativeTarget = computed(() => {
   if (thread.startsWith('new')) return { ...nativeChat(directory.value, Number(id)), id: p.chatId }
   return nativeChat(directory.value, Number(id), { thread })
 })
+// A failed first turn without a native ID has no history row. Keep an explicit
+// way back to its own view without copying any text into the new composer.
+const unfinished = computed(() => {
+  const target = nativeTarget.value
+  if (!target || target.thread || target.reason || !directory.value?.agent_ids.includes(target.agent_id)) return []
+  const prefix = target.directory_id + '.' + target.agent_id + '.new'
+  const requests: { id: string; request: string }[] = []
+  for (const [id, view] of p.views) {
+    if (!id.startsWith(prefix) || !view.submittedId || view.pending) continue
+    if (view.recovery?.length || view.draft) requests.push({ id, request: view.submittedId })
+  }
+  return requests
+})
 const indexes = new Map<string, NativeIndex>()
 const transcripts = inject(transcriptKey)!
 function pruneTranscripts(binding: string, sessions: Chat[] = []) {
@@ -507,10 +520,15 @@ function defaultAgent(d: Directory, preferred?: number | '') {
 }
 function compose(d: Directory, id: number) {
   const chat = nativeChat(d, id)
-  const previous = p.views.get(chat.id)
-  // A first turn may still be running in the background, or have its own
-  // unconfirmed input. Never repurpose that view for a different conversation.
-  if (previous?.pending || previous?.submitted) chat.id += '-' + clientId()
+  // Reuse the idle composer even if an earlier first turn still owns .new.
+  // Never reuse a running request or one with its own submitted input.
+  for (const [key, view] of p.views) {
+    if (key.startsWith(chat.id) && !view.pending && !view.submittedId) {
+      openChat({ ...chat, id: key })
+      return
+    }
+  }
+  if (p.views.has(chat.id)) chat.id += '-' + clientId()
   openChat(chat)
 }
 // Also covers opening the directory from Hosts before its index has arrived.
@@ -524,9 +542,9 @@ function begin(current?: Chat) {
   if (!d || d.archived || d.reason || !d.agent_ids.length) return
   const id = defaultAgent(d, current?.agent_id || agent.value)
   // A fresh composer restores only unsent text, not earlier command output.
-  for (const agentId of d.agent_ids) {
-    const view = p.views.get(nativeChat(d, agentId).id)
-    if (view && !view.submitted && !view.pending) {
+  for (const [key, view] of p.views) {
+    const [dir, , suffix] = key.split('.')
+    if (Number(dir) === d.id && suffix.startsWith('new') && !view.submittedId && !view.pending) {
       view.results = undefined
       view.issue = ''
     }
@@ -770,7 +788,15 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         @changed="changed"
         @new="begin"
         @reset="reveal"
-      />
+      >
+        <template #unfinished>
+          <div v-for="item in unfinished" :key="item.id">
+            <button class="link" @click="emit('select', item.id, nativeTarget.directory_id)">
+              查看未完成的请求 {{ item.request.slice(-8) }}
+            </button>
+          </div>
+        </template>
+      </Conversation>
       <section v-else class="start-chat" aria-label="对话">
         <p v-if="selected">{{ selected.reason || '没有可用的 Agent，请联系管理员绑定。' }}</p>
         <template v-else>

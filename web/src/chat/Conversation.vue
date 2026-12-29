@@ -27,7 +27,7 @@ const p = defineProps<{
 }>()
 const emit = defineEmits<{ refreshPermits: []; sent: []; new: [Chat]; agent: [number]; changed: [Chat, boolean?]; reset: [] }>()
 const projectKey = draftKey(account.value!.uid, p.target)
-const composing = computed(() => !p.target.thread && !p.view.submitted && !p.view.pending)
+const composing = computed(() => !p.target.thread && !p.view.submittedId && !p.view.pending)
 const agentAvailable = computed(() => p.agentOptions.some((a) => a.value === p.target.agent_id && !a.disabled))
 if (composing.value) p.view.draft = readDraft(projectKey)
 
@@ -142,7 +142,6 @@ async function send() {
     return
   }
   remember('')
-  if (!target.thread && !command) view.submitted = true
   // A later send must never confirm an older, identical prompt.
   view.interrupted = undefined
   view.issue = ''
@@ -158,6 +157,7 @@ async function send() {
   view.awaitingPage = false
   view.finishing = undefined
   const id = clientId()
+  if (!target.thread && !command) view.submittedId = id
   view.pending = {
     startedAt: performance.now(), client_id: id, command,
     afterId: messages.value.at(-1)?.id ?? 0,
@@ -404,6 +404,7 @@ defineExpose({ sync })
           <button v-if="more" class="link previous" :disabled="paging" @click="previous">
             加载更早的消息
           </button>
+          <slot v-if="composing" name="unfinished" />
           <p v-if="!target.thread && !view.pending && !view.results?.length" class="welcome">
             随时可以开始。
           </p>

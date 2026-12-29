@@ -367,6 +367,47 @@ async function checkDisconnect(directory, agent) {
   await page.close()
   console.log('checked native thread recovery, mismatched pages and background drafts')
 }
+async function checkMissingId(directory, otherDirectory, agent, otherAgent) {
+  // End a background send before the Worker supplies a native ID. The new
+  // composer must not inherit that request or make it impossible to recover.
+  const interrupted = await enter(1366, '#sessions')
+  await create(interrupted, directory, agent)
+  const original = interrupted.url()
+  let release
+  const paused = new Promise((resolve) => { release = resolve })
+  await interrupted.route('**/api/native/send', async (route) => {
+    await paused
+    await route.fulfill({ contentType: 'application/x-ndjson', body: '{"ready":true}\n' })
+  }, { times: 1 })
+  await composer(interrupted).fill('未收到编号')
+  await composer(interrupted).press('Enter')
+  await interrupted.locator('.pending-question').waitFor()
+  await create(interrupted, directory, agent)
+  const other = interrupted.url()
+  await composer(interrupted).fill('另一个输入')
+  release()
+  const unfinished = interrupted.getByRole('button', { name: /查看未完成的请求/ })
+  await unfinished.waitFor()
+  assert.equal(await interrupted.locator('.session-open[data-session-id*=".new"]').count(), 0)
+  assert.equal(await composer(interrupted).inputValue(), '另一个输入')
+  await choose(field(interrupted, '会话 Agent'), otherAgent)
+  assert.equal(await unfinished.count(), 0)
+  await directoryButton(interrupted, otherDirectory).click()
+  assert.equal(await unfinished.count(), 0)
+  await directoryButton(interrupted, directory).click()
+  await choose(field(interrupted, '会话 Agent'), agent)
+  assert.equal(interrupted.url(), other)
+  await unfinished.click()
+  assert.equal(interrupted.url(), original)
+  await btn(interrupted, '取回到空输入框').click()
+  assert.equal(await composer(interrupted).inputValue(), '未收到编号')
+  await composer(interrupted).fill('')
+  await create(interrupted, directory, agent)
+  assert.equal(await unfinished.count(), 0)
+  assert.equal(await composer(interrupted).inputValue(), '另一个输入')
+  await interrupted.close()
+  console.log('checked isolated recovery of a background first send without a native ID')
+}
 async function checkResult(page, command, text) {
   const before = page.url()
   await composer(page).fill(command)
@@ -406,6 +447,7 @@ try {
   const a = Object.values(east.agents)
   const b = Object.values(west.agents)
   await checkDisconnect(docs, a[0])
+  await checkMissingId(docs, eastId, a[0], a[1])
   const host = field(p, '工作台主机'),
     agent = field(p, '工作台 Agent')
   const rows = p.locator('[data-directory-id]')

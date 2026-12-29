@@ -76,7 +76,7 @@ export type Pending = Preview & {
 export type View = {
   results?: { id: string; command: string; content: string; after: number; time: string }[]
   draft: string
-  submitted?: boolean
+  submittedId?: string
   pending?: Pending
   finishing?: Preview
   completedCalls?: Set<string>
