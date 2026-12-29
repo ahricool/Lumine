@@ -17,7 +17,7 @@ import {
 } from 'lucide-vue-next'
 import { account, request } from './account'
 import { nativeSessions, type Host, type Overview } from './platform'
-import { callLabel, filterPermits, type Directory, type Permit, type View } from './chat/types'
+import { callLabel, filterPermits, pendingView, type Directory, type Permit, type View } from './chat/types'
 
 const props = defineProps<{ data?: Overview; failed: boolean; views: Map<string, View> }>()
 const emit = defineEmits<{
@@ -189,8 +189,7 @@ function row(call: Permit) {
     worker.host.health.engines?.[agent.engine || 'codex']
   // The first turn retains its draft key and stream controls until the final reply.
   const prefix = call.directory_id + '.' + call.agent_id + '.'
-  const local =
-    canOpen && [...props.views].find(([id, v]) => id.startsWith(prefix) && v.pending?.client_id === call.id)
+  const local = canOpen && pendingView(props.views, call)
   const session = local ? local[0] : canOpen && call.thread ? prefix + call.thread : undefined
   const pendingTitle =
     local && local[0].startsWith(prefix + 'new') && !local[1].pending?.command
@@ -209,7 +208,7 @@ function row(call: Permit) {
   }
 }
 const rows = computed(() =>
-  filterPermits(props.views, permits.value || [], false)
+  filterPermits(props.views, permits.value || [])
     .map(row)
     .sort(
       (a, b) =>

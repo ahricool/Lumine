@@ -24,16 +24,34 @@ main.wrap.studio {
   flex-direction: column;
 }
 .studio-inner .permit {
+  display: flex;
+  align-items: center;
+  gap: 9px 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border-radius: 10px;
   flex-wrap: wrap;
   overflow-wrap: anywhere;
   max-height: 45dvh;
   overflow-y: auto;
   flex-shrink: 0;
 }
+.permit:not(.error) {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+.permit-label {
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.permit > .link {
+  white-space: nowrap;
+}
 .permit.targeted {
   outline: 2px solid var(--brand);
 }
 .permit .agent-prompt {
+  order: 1;
   flex: 1 0 100%;
   min-width: 0;
   color: var(--text);

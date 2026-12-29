@@ -3,7 +3,7 @@ import { choose } from './selection.mjs'
 import { chromium } from 'playwright'
 import { readFileSync } from 'node:fs'
 import { strict as assert } from 'node:assert'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 
 const {
   url,
@@ -369,6 +369,48 @@ async function checkDisconnect(directory, agent) {
   await page.close()
   console.log('checked native thread recovery, mismatched pages and background drafts')
 }
+async function checkNotices(directory, agent) {
+  const page = await enter(1366)
+  const endpoint = '**/api/native/permits'
+  const call = { id: randomUUID(), directory_id: directory, agent_id: agent, thread: randomUUID(), own: true, review: false }
+  // The prompt proves that the same response containing the unrelated call
+  // was rendered. No ordinary call should be shown, including for an admin.
+  const prompt = { token: 'test', title: '允许访问？', detail: '操作说明', options: [] }
+  let rows = [call, { ...call, id: randomUUID(), thread: randomUUID(), own: false },
+    { ...call, id: randomUUID(), thread: randomUUID(), prompt }]
+  await page.route(endpoint, (route) => route.fulfill({ json: rows }))
+  const notice = page.locator('.permit')
+  await btn(page, '工作台').click()
+  await expectText(notice.filter({ hasText: '待答复' }), '允许访问？')
+  assert.equal(await notice.count(), 1)
+  for (const width of [1366, 390]) {
+    await page.setViewportSize({ width, height: 860 })
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme })
+      await page.waitForFunction((s) => getComputedStyle(document.documentElement).colorScheme === s, colorScheme)
+      const styles = await notice.evaluate((el) => {
+        const css = getComputedStyle(el)
+        return [css.display, css.backgroundColor, css.paddingTop, el.scrollWidth <= el.clientWidth]
+      })
+      assert.equal(styles[0], 'flex')
+      assert.notEqual(styles[1], 'rgba(0, 0, 0, 0)')
+      assert.notEqual(styles[2], '0px')
+      assert.ok(styles[3])
+      if (process.env.CAPTURE) await notice.screenshot({
+        path: process.env.CAPTURE + '/notice-' + width + '-' + colorScheme + '.png',
+      })
+    }
+  }
+  rows = [{ ...call, review: true }]
+  await page.reload()
+  await expectText(notice, '确认已终止')
+  rows = [{ ...call, thread: undefined }]
+  await btn(page, '总览').click()
+  await page.locator('button.request-row').click()
+  await expectText(page.locator('.permit.targeted'), '停止该调用')
+  await page.close()
+  console.log('checked background calls, prompt styling, review and overview fallback')
+}
 async function checkReattach(directory, agent) {
   const page = await enter(1366, '#sessions')
   await create(page, directory, agent)
@@ -484,6 +526,7 @@ try {
   const docs = await add(p, east, 'docs', '部署手册')
   const a = Object.values(east.agents)
   const b = Object.values(west.agents)
+  await checkNotices(docs, a[0])
   await checkReattach(docs, a[0])
   await checkDisconnect(docs, a[0])
   await checkMissingId(docs, eastId, a[0], a[1])
@@ -783,6 +826,13 @@ try {
   await btn(observer, '展开会话').click()
   await expectText(sessionButton(observer, first), '运行中')
   await expectText(sessionButton(observer, other), '已完成')
+  await sessionButton(observer, other).tap()
+  await observer.waitForURL(url + '/#sessions/' + other)
+  await expectText(observer.locator('.current .badge'), '已完成')
+  assert.equal(await observer.locator('.permit').count(), 0)
+  await btn(observer, '展开会话').click()
+  await sessionButton(observer, first).tap()
+  await expectText(observer.locator('.live'), '读取项目文件中')
   await sessionButton(p, other).click()
   assert.equal(await send(p, '并行会话 B'), other)
   await sessionButton(p, first).click()
@@ -793,6 +843,7 @@ try {
   await btn(p, '取回到空输入框').click()
   assert.equal(await composer(p).inputValue(), '停止前已送到进程')
   // The test CLI discarded the cancelled turn. The prior completed turn remains.
+  await btn(observer, '展开会话').click()
   await expectText(sessionButton(observer, first), '已完成')
   await expectText(observer.locator('.current .badge'), '已完成')
   await observer.close()
