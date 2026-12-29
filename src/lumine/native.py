@@ -66,7 +66,11 @@ def can_control(db, uid, body, link):
 
 
 def target(db, uid, body):
-    d = allowed(db, uid, body.directory_id, body.agent_id)
+    # The permit FK needs KEY SHARE on hosts. Lock it before worker_links,
+    # in the same order as heartbeat and reconnect.
+    d = allowed(
+        db, uid, body.directory_id, body.agent_id, lock_host=isinstance(body, Send)
+    )
     link = db.execute(
         "SELECT session,version,connection,instance FROM worker_links WHERE host_id=%s FOR SHARE",
         (d["host_id"],),

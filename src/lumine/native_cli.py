@@ -5,8 +5,10 @@ import fcntl
 import hashlib
 import json
 import os
+import platform
 import re
 import sqlite3
+import struct
 import sys
 import tempfile
 from contextlib import closing
@@ -212,6 +214,39 @@ def claude(root, key=None):
     return result
 
 
+def agy_session_open(home, key):
+    """Check the per-conversation SQLite WAL database without acquiring a lock."""
+    # ACP sessions may have no presence file. An open WAL connection holds
+    # a POSIX shared lock on the main DB even between statements. F_GETLK
+    # queries conflicting locks only. Never test by locking out the CLI.
+    if sys.platform == "darwin":
+        fmt = "qqihh"  # start, length, pid, type, whence
+        fields = (0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        kind = 3
+    elif (
+        sys.platform == "linux"
+        and platform.machine() in ("x86_64", "aarch64")
+        and sys.maxsize > 2**32
+    ):
+        fmt = "hhqqi4x"  # type, whence, start, length, pid
+        fields = (fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+        kind = 0
+    else:
+        return None
+    path = home / "conversations" / f"{key}.db"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as db:
+            header = db.read(20)
+            if not header.startswith(b"SQLite format 3\0") or header[18:] != b"\2\2":
+                return None
+            reply = fcntl.fcntl(db, fcntl.F_GETLK, struct.pack(fmt, *fields))
+            return struct.unpack(fmt, reply)[kind] != fcntl.F_UNLCK
+    except OSError:
+        return None
+
+
 def agy_index(root):
     path = Path.home() / ".gemini/antigravity-cli/conversation_summaries.db"
     if not path.is_file():
@@ -229,18 +264,44 @@ def agy_index(root):
                 continue
             if not isinstance(paths, list) or len(paths) != 1 or paths[0] not in uris:
                 continue
-            result.append(
-                session(
-                    key,
-                    title or preview,
-                    utc_time(updated).isoformat(),
-                    status.endswith(("RUNNING", "BUSY", "WAITING_FOR_USER")),
-                    f"v2-{updated}-{steps}-{status}",
-                )
+            row = session(
+                key,
+                title or preview,
+                utc_time(updated).isoformat(),
+                status.endswith(("RUNNING", "BUSY", "WAITING_FOR_USER")),
+                f"v2-{updated}-{steps}-{status}",
             )
+            if (
+                row["state"] == "running"
+                and agy_session_open(path.parent, key) is False
+            ):
+                row["state"] = "interrupted"
+            result.append(row)
         return result
     finally:
         db.close()
+
+
+# A history-only ACP process also holds a SQLite lock. Wait for that read
+# before deciding if an external session owns the lock, including on send.
+_agy_reads: dict[str, asyncio.Event] = {}
+
+
+async def agy_rows(root, key):
+    while True:
+        pending = _agy_reads.copy()
+        rows = await asyncio.to_thread(agy_index, root)
+        # A reader may have exited between the probe and this coroutine resuming.
+        pending.update(_agy_reads)
+        for row in rows:
+            thread = row["thread"]
+            if thread in pending and (
+                thread == key or (not key and row["state"] == "running")
+            ):
+                await pending[thread].wait()
+                break
+        else:
+            return rows
 
 
 async def agy_load(cli, root, key, work):
@@ -403,7 +464,7 @@ async def codex(request, key, work):
     )
     try:
         await turn.request_rpc(
-            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.10.0"}}
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.10.1"}}
         )
         await turn.send(method="initialized")
         cursor = None
@@ -523,7 +584,7 @@ async def history(request, work, executing=None):
     if engine == "claude":
         rows = await asyncio.to_thread(claude, root, key)
     elif engine == "agy":
-        rows = await asyncio.to_thread(agy_index, root)
+        rows = await agy_rows(root, key)
     elif engine == "codex":
         rows = await codex(request, key, work)
     else:
@@ -559,7 +620,11 @@ async def history(request, work, executing=None):
         row.pop("messages", None)
         return {"session": row, "unchanged": True}
     if engine == "agy":
-        row["messages"] = await agy_load(request["path"], root, key, work)
+        _agy_reads[key] = asyncio.Event()
+        try:
+            row["messages"] = await agy_load(request["path"], root, key, work)
+        finally:
+            _agy_reads.pop(key).set()
     messages = [m for m in row.pop("messages") if m["content"]]
     if not row["revision"]:
         row["revision"] = hashlib.sha256(json.dumps(messages).encode()).hexdigest()

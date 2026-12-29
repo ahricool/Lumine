@@ -654,3 +654,124 @@ def test_agy_finished_while_worker_is_still_reaping(tmp_path, monkeypatch):
     final = asyncio.run(native_cli.history(request, tmp_path, {}))
     assert final["session"]["state"] == "completed"
     assert final["messages"][-1]["content"] == "final reply"
+
+
+def test_agy_abandoned_turn_can_load_and_resume(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import sqlite3
+    import subprocess
+    import sys
+    from uuid import uuid4
+
+    import pytest
+
+    from lumine import native_cli
+
+    key = str(uuid4())
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = tmp_path / ".gemini/antigravity-cli"
+    (home / "conversations").mkdir(parents=True)
+    with sqlite3.connect(home / "conversation_summaries.db") as db:
+        db.execute("""CREATE TABLE conversation_summaries(conversation_id,title,preview,last_modified_time,
+                workspace_uris,status,step_count,nesting_depth,parent_conversation_id)""")
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES(?,'test','','2026-12-20 00:00:00',?,'CASCADE_RUN_STATUS_RUNNING',1025,0,'')",
+            (key, json.dumps([tmp_path.as_uri()])),
+        )
+    path = home / "conversations" / f"{key}.db"
+    request = {
+        "engine": "agy",
+        "thread": key,
+        "path": "agy",
+        "directory_id": 1,
+        "project": {"path": str(tmp_path)},
+    }
+
+    async def load(*args):
+        return [native_cli.message("assistant", "last reply")]
+
+    monkeypatch.setattr(native_cli, "agy_load", load)
+
+    def run(op, active=None):
+        params = dict(request, op=op)
+        if op == "list":
+            params.pop("thread")
+        return asyncio.run(native_cli.history(params, tmp_path, active))
+
+    # A separate process owns SQLite's shared locks while the session is open.
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("CREATE TABLE steps(idx INTEGER)")
+print("ready", flush=True)
+sys.stdin.readline()
+""",
+            str(path),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as proc:
+        try:
+            assert proc.stdout.readline() == b"ready\n"
+            assert run("read")["session"]["state"] == "running"
+            with pytest.raises(native_cli.ProjectError, match="正在执行"):
+                run("send")
+        finally:
+            proc.kill()
+    assert run("list")["sessions"][0]["state"] == "interrupted"
+    page = run("read")
+    assert page["session"]["state"] == "interrupted"
+    assert page["messages"][0]["content"] == "last reply"
+    assert run("send") == {}
+    active = {"worker": request}
+    assert run("read", active)["session"]["state"] == "running"
+    with pytest.raises(native_cli.ProjectError, match="正在执行"):
+        run("send", active)
+
+
+def test_agy_history_reader_is_not_a_running_turn(tmp_path, monkeypatch):
+    import asyncio
+    from uuid import uuid4
+
+    from lumine import native_cli
+
+    key = str(uuid4())
+    request = {"engine": "agy", "path": "agy", "project": {"path": str(tmp_path)}}
+
+    async def exercise():
+        opened = asyncio.Event()
+        probed = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def index(root):
+            row = native_cli.session(key, "chat", "")
+            if opened.is_set():
+                row["state"] = "running"
+                loop.call_soon_threadsafe(probed.set)
+            else:
+                row["state"] = "interrupted"
+            return [row]
+
+        async def load(*args):
+            opened.set()
+            await probed.wait()
+            opened.clear()
+            return []
+
+        monkeypatch.setattr(native_cli, "agy_index", index)
+        monkeypatch.setattr(native_cli, "agy_load", load)
+        read = asyncio.create_task(
+            native_cli.history(dict(request, op="read", thread=key), tmp_path)
+        )
+        await opened.wait()
+        listing = await native_cli.history(dict(request, op="list"), tmp_path)
+        await read
+        assert listing["sessions"][0]["state"] == "interrupted"
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
