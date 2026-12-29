@@ -243,7 +243,7 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
     assert c.post(
         "/api/sessions", json={"directory_id": directory, "agent_id": 4}
     ).status_code in (403, 409, 422)
-    for target in (repo / ".." / "..", repo / "missing", repo.parent.parent):
+    for target in (repo / ".." / "..", repo / ".ssh" / "missing", repo.parent.parent):
         refused = c.post("/api/directories", json=dict(cfg, path=str(target)))
         assert refused.status_code in (403, 409, 422) or refused.json()["reason"]
     with psycopg.connect(dsn) as db:
@@ -760,3 +760,54 @@ def test_native_parallel_sessions_same_agent(project):
         assert not page["busy"]
         assert page["messages"][-1]["content"].endswith(expected)
     assert not get(c, "native/permits")
+
+
+def test_add_creates_work_directory_only_on_registration(project, dsn):
+    c, _, cfg, repo, _, _ = project
+    target = repo.parent / "new" / "项目"
+    body = dict(cfg, path="~/repo/../new/项目")
+    refused = c.post("/api/directories", json=dict(body, agent_ids=[4]))
+    assert refused.status_code == 409 and not target.parent.exists()
+    saved = post(c, "directories", **body)
+    assert saved["path"] == str(target) and target.is_dir()
+    with psycopg.connect(dsn) as db:
+        assert db.execute(
+            "SELECT auto_edit FROM work_directories WHERE id=%s", (saved["id"],)
+        ).fetchone()[0]
+    call = {"directory_id": saved["id"], "agent_id": 2, "content": "LAB_NEW"}
+    for count in (1, 2):
+        response = c.post("/api/native/send", json=dict(call, client_id=str(uuid4())))
+        call["thread"] = json.loads(response.text.strip().splitlines()[-1])["thread"]
+        assert (target / "created.txt").read_text() == "x" * count
+    (target / "created.txt").unlink()
+    target.rmdir()
+    assert (
+        c.post(f"/api/directories/{saved['id']}/validate", json={}).status_code == 409
+    )
+    assert not target.exists()
+    assert c.post("/api/directories", json=body).status_code == 409
+    assert not target.exists()
+
+
+def test_directory_upgrade_does_not_opt_existing_projects_in(dsn, migration):
+    from alembic import command
+
+    command.downgrade(migration, "0014_uninstall")
+    with psycopg.connect(dsn) as db:
+        host = db.execute(
+            "INSERT INTO hosts(config) VALUES('{}') RETURNING id"
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO work_directories(host_id,path,identity) VALUES(%s,'/prior','legacy')",
+            (host,),
+        )
+    command.upgrade(migration, "head")
+    with psycopg.connect(dsn) as db:
+        assert db.execute("SELECT path,auto_edit FROM work_directories").fetchall() == [
+            ("/prior", False)
+        ]
+    command.downgrade(migration, "0014_uninstall")
+    with psycopg.connect(dsn) as db:
+        assert db.execute("SELECT path FROM work_directories").fetchall() == [
+            ("/prior",)
+        ]

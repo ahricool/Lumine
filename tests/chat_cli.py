@@ -229,6 +229,12 @@ def app_server():
                     if Path("README.md").exists()
                     else "scratch"
                 )
+                if action == "LAB_NEW":
+                    policy = req["params"]["sandboxPolicy"]
+                    assert policy["type"] == "workspaceWrite"
+                    assert policy["writableRoots"] == [str(Path.cwd())]
+                    with Path("created.txt").open("a") as f:
+                        f.write("x")
                 marker = Path("rsi.txt")
                 if "独立评分员" in prompt:
                     body = json.dumps({"score": 85, "feedback": "check"})

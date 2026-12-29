@@ -68,6 +68,8 @@ async function add(page, host, folder, alias, workbench = false) {
     String(host.id),
   )
   assert.doesNotMatch(await dialog.innerText(), /目录授权|允许项目写入/)
+  await expectText(dialog, '路径不存在时将自动创建目录')
+  assert.ok(await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth))
   await field(dialog, '项目路径').fill('/projects/' + folder)
   await field(dialog, '目录别名').fill(alias)
   for (const name of Object.keys(host.agents)) await field(dialog, name).check()
@@ -843,6 +845,15 @@ try {
   await expectText(mobile.locator('.dialogue .error'), '会话访问权限已变化')
   assert.equal(await mobile.locator('.chat-message').count(), 0)
   await mobile.close()
+  for (const width of [1366, 390]) {
+    const page = await enter(width)
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme })
+      await add(page, east, 'docs/new/' + width + '-' + colorScheme, '新建项目')
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0)
+    }
+    await page.close()
+  }
   assert.deepEqual(errors, [])
 } catch (e) {
   for (const context of browser.contexts()) {

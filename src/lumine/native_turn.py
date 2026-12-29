@@ -55,6 +55,12 @@ class NativeTurn(project_codex.Transport):
     def __init__(self, request, emit):
         super().__init__(request, emit)
         self.slash = request.get("slash")
+        self.auto_edit = bool(
+            self.project
+            and self.project.write
+            and not self.slash
+            and request["project"].get("auto_edit") is True
+        )
         self.usage = None
         self.agy_commands = None
         self.seen = set()
@@ -280,7 +286,7 @@ class NativeTurn(project_codex.Transport):
                 "clientInfo": {
                     "name": "lumine",
                     "title": "Lumine",
-                    "version": "2.11.0",
+                    "version": "2.12.0",
                 },
                 "capabilities": {"experimentalApi": True},
             },
@@ -314,12 +320,28 @@ class NativeTurn(project_codex.Transport):
                 self.final = await slash.codex_info(self, thread, key)
             return
         self.changes = {}
+        # Use the effective policy returned by the CLI, including on resume.
+        # Do not replace named profiles or downgrade an already writable session.
+        sandbox = thread.get("sandbox") or {}
+        profile = thread.get("activePermissionProfile") or {}
+        overrides = {}
+        if (
+            self.auto_edit
+            and sandbox.get("type") == "readOnly"
+            and profile.get("id") in (None, ":read-only")
+        ):
+            overrides["sandboxPolicy"] = {
+                "type": "workspaceWrite",
+                "writableRoots": [self.cwd],
+                "networkAccess": sandbox.get("networkAccess", False),
+            }
         self.sent = True
         started = await self.request_rpc(
             3,
             "turn/start",
             {
                 "threadId": key,
+                **overrides,
                 "input": [{"type": "text", "text": self.request["content"]}],
             },
         )
@@ -443,6 +465,20 @@ class NativeTurn(project_codex.Transport):
         self.identify(key)
         if self.project:
             self.project.check()
+        if self.auto_edit:
+            modes = (result or {}).get("modes") or {}
+            current = modes.get("currentModeId")
+            options = {m["id"] for m in modes.get("availableModes", [])}
+            if not current:
+                for option in (result or {}).get("configOptions", []):
+                    if option.get("id") == "mode":
+                        current = option.get("currentValue")
+                        options = {o["value"] for o in option.get("options", [])}
+                        break
+            if current == "default" and "accept-edits" in options:
+                await self.agy_rpc(
+                    4, "session/set_mode", sessionId=key, modeId="accept-edits"
+                )
         if self.slash == "/model":
             self.final = f"当前模型　{self.model or '未知'}"
             return
@@ -528,7 +564,30 @@ class NativeTurn(project_codex.Transport):
             response.update(subtype="error", error="Unsupported client request")
         await self.send(type="control_response", response=response)
 
+    async def claude_control(self, method, **params):
+        await self.send(
+            type="control_request",
+            request_id=method,
+            request={"subtype": method, **params},
+        )
+        while True:
+            packet = await self.receive()
+            if packet.get("type") == "control_request":
+                await self.claude_request(packet)
+            if packet.get("type") != "control_response":
+                continue
+            reply = packet["response"]
+            if reply.get("request_id") != method:
+                continue
+            if reply.get("subtype") != "success":
+                raise ProjectError("Claude Code 无法设置编辑模式，请检查版本和权限")
+            return reply.get("response") or {}
+
     async def claude(self):
+        if self.auto_edit:
+            init = await self.claude_control("initialize")
+            if init.get("current_permission_mode") in ("default", "manual"):
+                await self.claude_control("set_permission_mode", mode="acceptEdits")
         compacted = False
         self.sent = True
         content = (

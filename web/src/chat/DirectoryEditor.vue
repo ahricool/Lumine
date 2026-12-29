@@ -96,6 +96,12 @@ async function save() {
           required
       /></label>
       <p v-if="!original">~ 和相对路径以所选主机的 Worker 账号主目录为起点，.. 表示上一级目录。</p>
+      <p v-if="!original && host?.link">
+        <template v-if="Number(host.link.version.split('.')[1]) >= 12">
+          路径不存在时将自动创建目录。新登记的空目录允许 Agent 直接编辑文件。
+        </template>
+        <template v-else>当前 Worker 仅支持已有目录，自动创建需升级至 2.12.0。</template>
+      </p>
       <label
         >目录别名<input v-model.trim="fields.alias" placeholder="可选，默认显示目录名" maxlength="80"
       /></label>

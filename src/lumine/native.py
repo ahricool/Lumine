@@ -257,6 +257,7 @@ def prepare(store, uid, body, op):
                 "path": d["path"],
                 "identity": d["identity"],
                 "write": op == "send",
+                "auto_edit": d["auto_edit"],
             },
             timeout=timeout,
             **body.model_dump(mode="json"),

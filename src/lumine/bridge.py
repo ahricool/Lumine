@@ -415,7 +415,11 @@ class Link:
                     "path": path[:1024],
                     "identity": identity[:200],
                     "error": scrub(error[:300]),
+                    "empty": msg.get("empty") is True,
                 }
+                missing = msg.get("missing")
+                if error and isinstance(missing, str) and 0 < len(missing) <= 1024:
+                    result["missing"] = missing
                 if db.execute(
                     """UPDATE directory_checks SET result=%s WHERE id=%s AND session=%s
                     AND sent AND result IS NULL""",
@@ -582,7 +586,7 @@ class Link:
                 )
             checks = db.execute(
                 """UPDATE directory_checks SET sent=true WHERE session=%s AND NOT sent
-                AND created_at>now()-interval '10 seconds' RETURNING id,path,writable AS write""",
+                AND created_at>now()-interval '10 seconds' RETURNING id,path,writable AS write,create_missing""",
                 (self.session,),
             ).fetchall()
             stops = []

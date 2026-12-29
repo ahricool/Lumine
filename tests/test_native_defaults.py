@@ -36,7 +36,8 @@ def test_codex_resume_error_label(occupied):
 
 @pytest.mark.parametrize("engine", ["codex", "agy", "claude"])
 @pytest.mark.parametrize("resume", [False, True])
-def test_native_defaults(engine, resume, tmp_path, monkeypatch):
+@pytest.mark.parametrize("policy", ["original", "empty", "higher"])
+def test_native_defaults(engine, resume, policy, tmp_path, monkeypatch):
     root = tmp_path.resolve()
     key = str(uuid4())
     cli = root / engine
@@ -59,6 +60,7 @@ args = sys.argv[1:]
 Path(os.environ['CAPTURE']).write_text(json.dumps(args))
 assert Path.cwd() == Path(os.environ['CAPTURE']).parent
 engine = Path(sys.argv[0]).name
+policy = os.environ['TEST_POLICY']
 if engine == 'codex':
     assert args == ['app-server', '--stdio']
     result(read(), userAgent='codex')
@@ -69,8 +71,12 @@ if engine == 'codex':
     if resume:
         opts.update(threadId=key, excludeTurns=True)
     assert r['params'] == opts
-    result(r, thread={'id': key}, cwd=opts['cwd'], model='local', modelProvider='local', sandbox={'type':'workspaceWrite'})
+    result(r, thread={'id': key}, cwd=opts['cwd'], model='local', modelProvider='local', sandbox={'type':'dangerFullAccess' if policy == 'higher' else 'readOnly'})
     r = read()
+    if policy == 'empty':
+        assert r['params']['sandboxPolicy'] == dict(type='workspaceWrite', writableRoots=[str(Path.cwd())], networkAccess=False)
+    else:
+        assert 'sandboxPolicy' not in r['params']
     assert r['params']['input'][0]['text'] == '/skill fix'
     result(r, turn={'id':'turn'})
     ids = dict(threadId=key, turnId='turn')
@@ -86,7 +92,11 @@ elif engine == 'agy':
     assert r['params']['cwd'] == str(Path.cwd())
     if resume:
         assert r['params']['sessionId'] == key
-    result(r, sessionId=key)
+    result(r, sessionId=key, modes={'currentModeId': 'auto' if policy=='higher' else 'default', 'availableModes':[{'id':'accept-edits'}]})
+    if policy == 'empty':
+        r = read()
+        assert r['method']=='session/set_mode' and r['params']==dict(sessionId=key,modeId='accept-edits')
+        result(r)
     r = read()
     assert r['params'] == {'sessionId':key,'prompt':[{'type':'text','text':'/skill fix'}]}
     send(method='session/request_permission', id=77, params=dict(sessionId=key, toolCall={'title':'echo hello'},options=[{'optionId':'yes','kind':'allow_once','name':'once'}]))
@@ -94,6 +104,14 @@ elif engine == 'agy':
     result(r,stopReason='end_turn')
 else:
     assert args == ['-p','--verbose','--input-format','stream-json','--output-format','stream-json','--include-partial-messages','--permission-prompt-tool','stdio','--replay-user-messages'] + (['--resume',key] if resume else [])
+    if policy != 'original':
+        r = read()
+        assert r['request']['subtype']=='initialize'
+        send(type='control_response',response={'subtype':'success','request_id':r['request_id'],'response':{'current_permission_mode':'auto' if policy=='higher' else 'default'}})
+        if policy == 'empty':
+            r = read()
+            assert r['request']==dict(subtype='set_permission_mode',mode='acceptEdits')
+            send(type='control_response',response={'subtype':'success','request_id':r['request_id']})
     assert read()['message']['content'] == '/skill fix'
     send(type='system',subtype='init',session_id=key,tools=['Bash'],mcp_servers=[{'name':'local'}])
     send(type='assistant',message={'content':[{'type':'tool_use','name':'Bash'}]})
@@ -105,6 +123,7 @@ else:
     monkeypatch.setenv("LLM_CLI_" + engine.upper() + "_PATH", str(cli))
     monkeypatch.setenv("EXPECTED_KEY", key)
     monkeypatch.setenv("RESUME", str(resume))
+    monkeypatch.setenv("TEST_POLICY", policy)
     monkeypatch.setenv("CAPTURE", str(root / "args.json"))
 
     async def history(*args):
@@ -117,7 +136,9 @@ else:
         "client_id": str(uuid4()),
         "directory_id": 1,
         "agent_id": 1,
-        "project": dict(validate(str(root), True), write=True),
+        "project": dict(
+            validate(str(root), True), write=True, auto_edit=policy != "original"
+        ),
         "content": "/skill fix",
         "thread": key if resume else None,
         "timeout": 5,
@@ -314,3 +335,24 @@ else:
         assert not active
 
     asyncio.run(run())
+
+
+def test_unknown_claude_mode_is_not_downgraded(tmp_path):
+    from lumine.native_turn import NativeTurn
+
+    request = {
+        "project": {"path": str(tmp_path), "write": True, "auto_edit": True},
+        "content": "test",
+    }
+    turn = NativeTurn(request, None)
+    turn.claude_control = AsyncMock(return_value={})
+    turn.send = AsyncMock()
+    turn.receive = AsyncMock(
+        return_value={
+            "type": "result",
+            "subtype": "success",
+            "session_id": str(uuid4()),
+        }
+    )
+    asyncio.run(turn.claude())
+    turn.claude_control.assert_awaited_once_with("initialize")
