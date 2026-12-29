@@ -2,6 +2,7 @@
 import { onBeforeUnmount, ref, useId } from 'vue'
 import { CircleAlert } from 'lucide-vue-next'
 
+defineProps<{ cancelLabel?: string; confirmLabel?: string }>()
 const dialog = ref<HTMLDialogElement>()
 const heading = useId()
 const title = ref('')
@@ -36,8 +37,8 @@ defineExpose({ ask })
     <h2 class="inline" :id="heading"><CircleAlert :size="20" />{{ title }}</h2>
     <p :id="heading + '-message'">{{ message }}</p>
     <div class="row">
-      <button type="button" autofocus class="btn" @click="dialog?.close()">取消</button>
-      <button type="button" class="btn primary" @click="dialog?.close('confirm')">{{ title }}</button>
+      <button type="button" autofocus class="btn" @click="dialog?.close()">{{ cancelLabel || '取消' }}</button>
+      <button type="button" class="btn primary" @click="dialog?.close('confirm')">{{ confirmLabel || title }}</button>
     </div>
   </dialog>
 </template>

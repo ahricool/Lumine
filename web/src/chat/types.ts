@@ -68,23 +68,41 @@ export type AgentPrompt = {
   options: string[]
   token: string
 }
-export type Pending = {
+export interface Permit {
+  id: string
+  agent_id: number
+  directory_id: number
+  thread?: string
+  review: boolean
+  prompt?: AgentPrompt
+  elapsed_ms?: number
+  remind_after?: number | null
+  startedAt?: number
+}
+export type Preview = {
+  afterId: number
+  questions: {
+    id: string
+    content: string
+    sent?: boolean
+    replies: { kind: string; segment?: number; content: string }[]
+  }[]
+  failure?: string
+  command?: boolean
+}
+export type Pending = Preview & {
+  startedAt: number
   client_id: string
   nativeId?: string
-  content: string
-  command?: boolean
-  preview: string
-  tools: string[]
   prompt?: AgentPrompt
   ready?: boolean
-  followups: { id: string; content: string; sent?: boolean }[]
   delivery?: Promise<void>
-  failure?: string
 }
 export type View = {
   results?: { id: string; command: string; content: string; after: number; time: string }[]
   draft: string
   pending?: Pending
+  finishing?: Preview
   completedCalls?: Set<string>
   awaitingPage?: boolean
   recovery?: string[]

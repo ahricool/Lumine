@@ -249,9 +249,11 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
                 == 409
             )
             assert post("native/steer", **extra)["accepted"]
-            assert c.get("/api/native/permits").json() == [
-                dict(chosen, id=message["client_id"], review=False)
-            ]
+            (permit,) = c.get("/api/native/permits").json()
+            assert permit.pop("elapsed_ms") >= 0
+            assert permit == dict(
+                chosen, id=message["client_id"], review=False, remind_after=3600
+            )
             assert c.post("/api/native/steer", json=extra).status_code == 409
             extra.update(message_id=str(uuid4()), content="two")
             assert post("native/steer", **extra)["accepted"]

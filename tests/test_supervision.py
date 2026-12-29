@@ -351,9 +351,11 @@ def test_native_send_does_not_deadlock_heartbeat(dsn, monkeypatch):
 
     def interleave(db):
         locked.set()
+        # pg_stat_activity can cache a snapshot taken before the sender connects.
+        # Look up the actual pending lock in this transaction instead.
         wait_for(
             lambda: db.execute(
-                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pg_backend_pid() "
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() "
                 "= ANY(pg_blocking_pids(pid)))"
             ).fetchone()["exists"],
             seconds=5,
@@ -367,7 +369,71 @@ def test_native_send_does_not_deadlock_heartbeat(dsn, monkeypatch):
         result = native.prepare(store, 1, send, "send")
         heartbeat.result(timeout=5)
     assert result[0] == link.session
+    assert result[-1]["timeout"] == 3600  # Legacy Worker still needs a number.
     with store.connect() as db:
         assert db.execute("SELECT id FROM native_permits").fetchall() == [
             (send.client_id,)
         ]
+
+
+def test_agy_reminder_never_stops_execution(dsn, tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("HOME", str(root))
+    cli = Path(__file__).with_name("stream_cli.py").resolve()
+    with (
+        lab(dsn, port(), project_roots=str(root), cli_paths={"agy": str(cli)}) as (
+            c,
+            _,
+            _,
+        ),
+        psycopg.connect(dsn, autocommit=True) as db,
+    ):
+        agent = db.execute(
+            """UPDATE agents SET config=jsonb_set(config,'{seconds}','1')
+               WHERE host_id=2 AND config->>'engine'='agy' RETURNING id"""
+        ).fetchone()[0]
+        directory = (
+            c.post(
+                "/api/directories",
+                json={"host_id": 2, "path": str(root), "agent_ids": [agent]},
+            )
+            .raise_for_status()
+            .json()
+        )
+        target = {"directory_id": directory["id"], "agent_id": agent}
+        call = dict(target, client_id=str(uuid4()))
+        with c.stream(
+            "POST",
+            "/api/native/send",
+            json=dict(call, content="LAB_RECONNECT"),
+            timeout=35,
+        ) as stream:
+            lines = (json.loads(line) for line in stream.iter_lines() if line.strip())
+            thread = next(lines)["native_id"]
+            prompt = next(line["prompt"] for line in lines if "prompt" in line)
+            # Cross the old CLI, RPC and permit deadlines (1, 13 and 21 seconds).
+            time.sleep(22)
+            (row,) = c.get("/api/native/permits").json()
+            assert not row["review"] and row["prompt"] == prompt
+            assert row["remind_after"] == 1 and row["elapsed_ms"] >= 21000
+            assert c.post("/api/native/confirm", json=call).status_code == 403
+            assert (
+                c.post(
+                    "/api/native/continue", json=dict(call, client_id=str(uuid4()))
+                ).status_code
+                == 403
+            )
+            c.post("/api/native/continue", json=call).raise_for_status()
+            (row,) = c.get("/api/native/permits").json()
+            assert row["remind_after"] is None and row["elapsed_ms"] >= 21000
+            # A second tab still displaying the original reminder cannot stop it.
+            assert c.post(
+                "/api/native/stop", json=dict(call, from_reminder=True)
+            ).json() == {"requested": False}
+            c.post(
+                "/api/native/answer",
+                json=dict(call, token=prompt["token"], choice="allow"),
+            ).raise_for_status()
+            assert list(lines)[-1] == {"thread": thread}
+        assert (root / "approved").read_text() == thread
+        assert not c.get("/api/native/permits").json()

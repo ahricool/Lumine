@@ -27,7 +27,7 @@ else:
     import project_codex
     import project_tools
 
-VERSION = "2.10.1"
+VERSION = "2.11.0"
 PROTOCOL = "2"
 ROOT = Path(__file__).resolve().parent
 
@@ -225,14 +225,15 @@ class Supervisor:
             else:
                 self.complete(client, packet)
 
-        async def emit(kind, text):
-            await reply({"delta": text, "kind": kind})
+        async def emit(kind, text, **position):
+            await reply({"delta": text, "kind": kind, **position})
 
         async def ask(prompt):
             return await self.query(msg["client_id"], prompt, reply)
 
         try:
-            async with asyncio.timeout(msg["timeout"] + 5):
+            timeout = msg["timeout"]
+            async with asyncio.timeout(None if timeout is None else timeout + 5):
                 if msg["op"] == "steer":
                     active = self.executing.get(msg["client_id"])
                     if (

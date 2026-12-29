@@ -280,7 +280,7 @@ class NativeTurn(project_codex.Transport):
                 "clientInfo": {
                     "name": "lumine",
                     "title": "Lumine",
-                    "version": "2.10.1",
+                    "version": "2.11.0",
                 },
                 "capabilities": {"experimentalApi": True},
             },
@@ -324,6 +324,10 @@ class NativeTurn(project_codex.Transport):
             },
         )
         turn = self.turn_id = started["turn"]["id"]
+        # Follow-up HTTP responses and the text stream may reach the browser
+        # out of order. Count acknowledgements on the one ordered CLI reader.
+        accepted = segment = segment_after = 0
+        last_item = None
         await self.ready()
         while True:
             packet = await self.receive()
@@ -332,7 +336,10 @@ class NativeTurn(project_codex.Transport):
             if not method and packet.get("id") in self.acks:
                 ack = self.acks[packet["id"]]
                 if not ack.done():
-                    ack.set_result((packet.get("result") or {}).get("turnId") == turn)
+                    ok = (packet.get("result") or {}).get("turnId") == turn
+                    if ok:
+                        accepted += 1
+                    ack.set_result(ok)
                 continue
             if "id" in packet and method:
                 await self.codex_request(packet)
@@ -343,7 +350,18 @@ class NativeTurn(project_codex.Transport):
             ):
                 continue
             if method == "item/agentMessage/delta" and self.emit:
-                await self.emit("text", p["delta"])
+                # A steer acknowledged mid-sentence must not split an item.
+                item_id = p.get("itemId")
+                if item_id != last_item:
+                    last_item = item_id
+                    segment += 1
+                    segment_after = accepted
+                await self.emit(
+                    "text",
+                    p["delta"],
+                    after=segment_after if item_id else accepted,
+                    segment=segment,
+                )
             elif method == "item/started" and p["item"]["type"] == "fileChange":
                 self.changes[p["item"]["id"]] = p["item"].get("changes", [])
             elif method == "item/completed":

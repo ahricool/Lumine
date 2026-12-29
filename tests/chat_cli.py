@@ -50,6 +50,54 @@ def answer(prompt):
     return body
 
 
+def ordered_turn(prompt, row, dest):
+    items = [{"type": "userMessage", "content": [{"type": "text", "text": prompt}]}]
+    row["turns"].append({"items": items})
+
+    def progress(key, *parts, phase="commentary"):
+        for part in parts:
+            send(
+                method="item/agentMessage/delta",
+                params=dict(IDS, itemId=key, delta=part),
+            )
+        item = {
+            "type": "agentMessage",
+            "id": key,
+            "text": "".join(parts),
+            "phase": phase,
+        }
+        send(method="item/completed", params=dict(IDS, item=item))
+        items.append(item)
+
+    # The first steer is acknowledged halfway through an existing message.
+    send(
+        method="item/agentMessage/delta", params=dict(IDS, itemId="start", delta="首次")
+    )
+    for i in (1, 2):
+        extra = read()
+        assert extra["method"] == "turn/steer"
+        send(id=extra["id"], result={"turnId": TURN})
+        if i == 1:
+            send(
+                method="item/agentMessage/delta",
+                params=dict(IDS, itemId="start", delta="进度。"),
+            )
+            items.append({"type": "agentMessage", "id": "start", "text": "首次进度。"})
+        items.append({"type": "userMessage", "content": extra["params"]["input"]})
+        progress(str(i), f"第{i}次", "补充后。")
+        if i == 1:
+            progress("extra", "独立进度。")
+            # The history watcher can see a partial transcript before completion.
+            dest.write_text(json.dumps(row))
+    time.sleep(0.8)
+    progress("final", "本轮结论。", phase="final_answer")
+    dest.write_text(json.dumps(row))
+    send(
+        method="turn/completed",
+        params={"threadId": THREAD, "turn": {"id": TURN, "status": "completed"}},
+    )
+
+
 def app_server():
     import uuid
 
@@ -141,6 +189,9 @@ def app_server():
         elif method == "turn/start":
             prompt = req["params"]["input"][0]["text"]
             send(id=req["id"], result={"turn": {"id": TURN, "status": "inProgress"}})
+            if native and "LAB_ORDER" in prompt:
+                ordered_turn(prompt, row, dest)
+                continue
             text = "读取项目文件中…\n\n"
             send(
                 method="item/agentMessage/delta",

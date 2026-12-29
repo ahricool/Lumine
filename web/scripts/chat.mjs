@@ -135,6 +135,118 @@ async function send(page, content, reply = '') {
   await page.waitForURL('**/*' + last.thread)
   return new URL(page.url()).hash.split('/').at(-1)
 }
+async function checkOrder(page) {
+  const prompt = '重复提问 LAB_ORDER'
+  const follow = '相同的补充'
+  const timeline = page.locator('.timeline-chat')
+  const rows = timeline.locator('.pending-question, .live')
+  const visible = () => rows.evaluateAll((nodes) => nodes.map((node) => node.firstChild.textContent.trim()))
+  const start = [prompt, '首次进度。', follow, '第1次补充后。', '独立进度。']
+  const end = [...start, follow, '第2次补充后。']
+  const submit = async (text) => {
+    await composer(page).fill(text)
+    await composer(page).press('Enter')
+  }
+  await submit(prompt)
+  await submit(follow) // Queue before ready. Earlier deltas may arrive in the same HTTP chunk.
+  await expectText(timeline, '独立进度。')
+  await btn(page, '刷新工作台').click()
+  await expectText(page.locator('.dialogue .pending-question').last(), '已发送')
+  assert.equal((await timeline.innerText()).split('独立进度。').length - 1, 1)
+  assert.deepEqual(await visible(), start)
+  await timeline.evaluate((el) => {
+    window.gaps = []
+    window.orderObserver = new MutationObserver(() => {
+      const count = el.innerText.split('独立进度。').length - 1
+      if (count !== 1) window.gaps.push(count)
+    })
+    window.orderObserver.observe(el, { childList: true, subtree: true, characterData: true })
+  })
+  for (const width of [390, 1366]) {
+    await page.setViewportSize({ width, height: 860 })
+    await capture(page, width, '-order')
+  }
+  await submit(follow)
+  await expectText(timeline, '第2次补充后。')
+  assert.deepEqual(await visible(), end)
+  await expectText(answer(page), '本轮结论。')
+  assert.deepEqual(await page.evaluate(() => {
+    window.orderObserver.disconnect()
+    return window.gaps
+  }), [])
+  assert.equal(await rows.count(), 0)
+  assert.deepEqual((await timeline.locator('[data-content]').allInnerTexts()).slice(-8), [...end, '本轮结论。'])
+  console.log('checked Codex item boundaries, repeated follow-ups and continuous handoff to history')
+}
+
+async function checkTimer(page) {
+  // Shorten only the browser's reminder threshold. The real server persists
+  // "continue", routes "stop" and keeps the same Worker call across reloads.
+  const endpoint = '**/api/native/permits'
+  const shorten = async (route) => {
+    const response = await route.fetch()
+    const rows = await response.json()
+    for (const row of rows) if (row.remind_after) row.remind_after = 1
+    await route.fulfill({ response, json: rows })
+  }
+  await page.route(endpoint, shorten)
+  const clock = page.getByRole('timer')
+  const question = page.getByRole('dialog', { name: '是否终止本次执行？' })
+  const start = async (message = 'LAB_STEER') => {
+    await composer(page).fill(message)
+    await composer(page).press('Enter')
+    await expectText(clock, '已执行')
+    await question.waitFor()
+  }
+  const decisions = []
+  const track = (r) => {
+    if (/\/api\/native\/(stop|continue)$/.test(r.url())) decisions.push(r.url())
+  }
+  page.on('request', track)
+  const reply = page.waitForResponse((r) => r.url().endsWith('/api/native/send'))
+  await start('LAB_SLOW')
+  await question.waitFor({ state: 'detached', timeout: 18000 })
+  assert.ok(JSON.parse((await (await reply).text()).trim().split('\n').at(-1)).thread)
+  assert.deepEqual(decisions, [])
+  page.off('request', track)
+  await start()
+  const before = await clock.innerText()
+  await page.waitForFunction((time) => document.querySelector('[role=timer]')?.innerText !== time, before)
+  assert.ok(await question.isVisible())
+  assert.equal((await get(page, 'native/permits')).length, 1)
+  for (const width of [390, 1366]) {
+    await page.setViewportSize({ width, height: 860 })
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme })
+      await page.waitForFunction((s) => getComputedStyle(document.documentElement).colorScheme === s, colorScheme)
+      assert.ok(await question.evaluate((d) => d.scrollWidth <= d.clientWidth))
+      assert.ok(await btn(question, '否，继续执行').isVisible())
+      if (process.env.CAPTURE) await page.screenshot({ path: process.env.CAPTURE + '/timer-' + width + '-' + colorScheme + '.png' })
+    }
+  }
+  const continued = page.waitForResponse((r) => r.url().endsWith('/api/native/continue'))
+  await btn(question, '否，继续执行').click()
+  assert.ok((await continued).ok())
+  assert.equal((await get(page, 'native/permits'))[0].remind_after, null)
+  for (const extra of ['超时后仍可追加', '继续']) {
+    await composer(page).fill(extra)
+    await composer(page).press('Enter')
+  }
+  await expectText(answer(page), '超时后仍可追加 + 继续')
+  await clock.waitFor({ state: 'detached' })
+  await start()
+  await page.reload()
+  await question.waitFor()
+  const stopped = page.waitForResponse((r) => r.url().endsWith('/api/native/stop'))
+  await btn(question, '是，终止').click()
+  const stopResponse = await stopped
+  assert.equal(stopResponse.request().postDataJSON().from_reminder, true)
+  assert.equal((await stopResponse.json()).requested, true)
+  await clock.waitFor({ state: 'detached', timeout: 15000 })
+  assert.deepEqual(await get(page, 'native/permits'), [])
+  await page.unroute(endpoint, shorten)
+  console.log('checked elapsed time, unattended reminder, continue, follow-ups and stop after reload')
+}
 async function checkHints(page, usage, status) {
   const input = composer(page)
   const menu = page.getByRole('listbox', { name: '命令建议' })
@@ -565,6 +677,8 @@ try {
   await directoryButton(p, westId).click()
   await p.waitForURL('**/*' + thread)
   await expectText(answer(p), 'WEST · app')
+  await checkOrder(p)
+  await checkTimer(p)
   await btn(p, '独立 RSI').click()
   const dialog = p.getByRole('dialog')
   assert.equal(await field(dialog, '工作目录').getAttribute('data-value'), String(westId))
