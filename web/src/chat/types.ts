@@ -85,6 +85,8 @@ export type View = {
   results?: { id: string; command: string; content: string; after: number; time: string }[]
   draft: string
   pending?: Pending
+  completedCalls?: Set<string>
+  awaitingPage?: boolean
   recovery?: string[]
   issue?: string
   scroll?: { id: number; offset: number }
