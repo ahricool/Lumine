@@ -1,8 +1,13 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import App from './App.vue'
 import Login from './Login.vue'
 import { account, auth } from './account'
+import { clearDrafts } from './chat/draft'
+
+watch(() => account.value?.uid, (_, previous) => {
+  if (previous !== undefined) clearDrafts()
+})
 
 const ready = ref(false)
 const error = ref('')

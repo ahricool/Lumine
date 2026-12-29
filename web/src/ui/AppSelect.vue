@@ -134,6 +134,7 @@ function keyboard(event: KeyboardEvent) {
     role="listbox"
     :aria-label="label + '选项'"
     @beforetoggle="toggle"
+    @toggle="position"
     @mousedown.prevent
     @click.stop.prevent
   >
