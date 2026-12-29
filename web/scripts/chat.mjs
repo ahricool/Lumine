@@ -319,7 +319,10 @@ try {
   await composer(p).fill('LAB_APPROVE')
   await composer(p).press('Enter')
   await expectText(p.locator('.agent-prompt'), 'echo hello')
+  const firstThread = first.split('.').at(-1)
+  const watching = p.waitForEvent('websocket', (ws) => new URL(ws.url()).searchParams.get('thread') === firstThread)
   await p.reload()
+  const transcript = await watching
   const recovered = p.locator('.permit .agent-prompt')
   await expectText(recovered, 'echo hello')
   for (const width of [390, 1366]) {
@@ -351,9 +354,31 @@ try {
   await composer(p).fill(longMessage + '第一条补充')
   await expectText(p.locator('.send-row small'), '20005 字符')
   await composer(p).press('Enter')
+  // Keep this turn open until the page and the permit poll both see it.
+  // Inspect DOM mutations: by the time the reply is visible a flash can be gone.
+  const busyPage = transcript.waitForEvent('framereceived', ({ payload }) => JSON.parse(payload).busy)
+  const activePermit = p.waitForResponse(async (r) =>
+    r.url().endsWith('/api/native/permits') &&
+    (await r.json()).some((call) => call.thread === firstThread),
+  )
+  await btn(p, '刷新工作台').click()
+  await Promise.all([activePermit, busyPage])
+  await p.evaluate(() => {
+    window.flashes = []
+    window.flashObserver = new MutationObserver(() => {
+      for (const el of document.querySelectorAll('.permit, .dialogue .advice')) {
+        window.flashes.push(el.innerText)
+      }
+    })
+    window.flashObserver.observe(document.body, { childList: true, subtree: true })
+  })
   await composer(p).fill('第二条补充')
   await btn(p, '追加').click()
   await expectText(answer(p), '第一条补充 + 第二条补充')
+  assert.deepEqual(await p.evaluate(() => {
+    window.flashObserver.disconnect()
+    return [...new Set(window.flashes)]
+  }), [])
   await composer(p).fill('草稿 A')
   await create(p, eastId, a[0])
   // A stale turn rejection must keep both the follow-up and a newer draft
@@ -425,6 +450,8 @@ try {
   await expectText(p.locator('.pending-question').last(), '已发送')
   const observer = await enter(390, '#sessions/' + first)
   await expectText(observer.locator('.current .badge'), '运行中')
+  await expectText(observer.locator('.dialogue .advice'), '该会话正在执行或等待核对')
+  await expectText(observer.locator('.permit'), '停止该调用')
   assert.ok(await composer(observer).isDisabled())
   await capture(observer, 390, '-running')
   await btn(observer, '展开会话').click()
@@ -688,6 +715,13 @@ try {
   assert.ok(await mobileDialog.evaluate((d) => d.scrollWidth <= d.clientWidth))
   await mobile.keyboard.press('Escape')
   await mobileDialog.waitFor({ state: 'hidden' })
+  // End the send stream without a terminal receipt. Keep the real error and draft.
+  await mobile.route('**/api/native/send', (route) =>
+    route.fulfill({ contentType: 'application/x-ndjson', body: '{"ready":true}\n' }), { times: 1 })
+  await composer(mobile).fill('断线草稿')
+  await composer(mobile).press('Enter')
+  await expectText(mobile.locator('.input-area .error'), '连接中断')
+  assert.equal(await composer(mobile).inputValue(), '断线草稿')
   // A cached conversation must disappear if its subscription is rejected.
   await mobile.routeWebSocket(/\/api\/native\/watch\?.*thread=/, (ws) => ws.close({ code: 4403 }))
   await btn(mobile, '展开会话').click()

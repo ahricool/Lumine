@@ -22,7 +22,7 @@ const p = defineProps<{
 }>()
 const emit = defineEmits<{ sent: []; open: [string]; new: [Chat]; changed: [Chat, boolean?]; reset: [] }>()
 const { chat, messages, error, more, paging, busy, sync, older } = useConversation(
-  p.id, p.target, (c, cached) => emit('changed', c, cached),
+  p.id, p.target, p.view, (c, cached) => emit('changed', c, cached),
 )
 const composer = ref<HTMLTextAreaElement>()
 const timeline = ref<HTMLElement>()
@@ -114,11 +114,17 @@ async function send() {
     composer.value?.focus()
     return
   }
+  view.awaitingPage = false
   view.pending = { client_id: clientId(), content, command, preview: '', tools: [], followups: [] }
   const pending = view.pending
   let thread: string | undefined
   try {
     const reply = await sendNative(target, pending)
+    // Only a terminal success supersedes the last busy snapshot. The input
+    // remains locked by busy until the native page itself has caught up.
+    view.completedCalls ??= new Set()
+    view.completedCalls.add(pending.client_id)
+    view.awaitingPage = true
     thread = reply.thread
     if (reply.output !== undefined) {
       const result = {
@@ -317,7 +323,7 @@ defineExpose({ sync })
       </div>
       <div class="advice" v-if="!target">旧版记录仅供查阅。新对话由主机上的 Agent 保存。</div>
 
-      <div class="advice" v-else-if="busy && !view.pending">该会话正在执行或等待核对。</div>
+      <div class="advice" v-else-if="busy && !view.pending && !view.awaitingPage">该会话正在执行或等待核对。</div>
       <div v-if="target && workerMinor !== undefined && workerMinor < 5" class="advice">
         当前 Worker 仍使用旧版工具限制。请管理员更新至 2.5.0 或更高版本，以使用主机上的 Agent 配置。
       </div>

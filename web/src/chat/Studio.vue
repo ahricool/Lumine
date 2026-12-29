@@ -243,12 +243,27 @@ interface Permit {
   prompt?: AgentPrompt
 }
 const permits = ref<Permit[]>([])
-async function loadPermits() {
-  try {
-    permits.value = await request('/native/permits')
-  } catch {
-    permits.value = []
+// Successful streams can finish after their Conversation unmounts. Keep
+// their IDs until both the displayed rows and any older poll are retired.
+function filterPermits(rows: Permit[], hidePending: boolean) {
+  const hidden = new Set<string>()
+  for (const view of p.views.values()) {
+    view.completedCalls?.forEach((id) => hidden.add(id))
+    if (hidePending && view.pending) hidden.add(view.pending.client_id)
   }
+  return rows.filter((call) => call.review || !hidden.has(call.id))
+}
+const visiblePermits = computed(() => filterPermits(permits.value, true))
+let permitsTicket = 0
+let loadingPermits = false
+async function loadPermits() {
+  loadingPermits = true
+  const ticket = ++permitsTicket
+  const rows: Permit[] = await request('/native/permits').catch(() => [])
+  if (ticket !== permitsTicket) return
+  loadingPermits = false
+  permits.value = filterPermits(rows, false)
+  for (const view of p.views.values()) view.completedCalls?.clear()
 }
 function callLabel(call: Permit) {
   return call.thread ? '会话 ' + call.thread.slice(-8) : '请求 ' + call.id.slice(-8)
@@ -582,11 +597,12 @@ onMounted(() => {
   poll = window.setInterval(() => {
     if (!document.hidden) {
       loadDirs()
-      loadPermits()
+      if (!loadingPermits) loadPermits()
     }
   }, 5000)
 })
 onUnmounted(() => {
+  ++permitsTicket
   clearInterval(poll)
   closeIndexes()
   ++listTicket
@@ -637,13 +653,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
       <button class="link standalone" @click="startRsi"><Workflow :size="16" />独立 RSI</button>
     </div>
     <div v-if="error" class="error">{{ error }}<button @click="refresh">刷新</button></div>
-    <div
-      class="error permit"
-      v-for="call in permits.filter(
-        (x) => x.review || !Array.from(p.views.values()).some((v) => v.pending?.client_id === x.id),
-      )"
-      :key="call.id"
-    >
+    <div class="error permit" v-for="call in visiblePermits" :key="call.id">
       {{ findAgent(call.agent_id) }} ·
       {{ directories.find((d) => d.id === call.directory_id)?.path || '目录 #' + call.directory_id }} ·
       {{ callLabel(call) }} ·

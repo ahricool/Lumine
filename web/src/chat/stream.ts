@@ -1,7 +1,7 @@
 import { account, request } from '../account'
 import { inject, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { subscribe, transcriptKey, type NativePage } from './nativeSync'
-import type { Chat, ChatMessage, Pending } from './types'
+import type { Chat, ChatMessage, Pending, View } from './types'
 
 export function binding(chat: Chat) {
   return { directory_id: chat.directory_id, agent_id: chat.agent_id }
@@ -88,6 +88,7 @@ function recent(rows: ChatMessage[]) {
 export function useConversation(
   id: string | number,
   target: Chat | undefined,
+  view: View,
   changed: (c: Chat, cached?: boolean) => void,
 ) {
   const transcripts = inject(transcriptKey)!
@@ -132,6 +133,7 @@ export function useConversation(
       more.value = !!page.more && (!target || messages.value[0]?.id > 1)
     }
     if (!previous) {
+      view.awaitingPage = false
       version = page.version
       busy.value = !!page.busy
       chat.value = current
