@@ -248,12 +248,6 @@ main.wrap.studio {
   font-size: 12px;
   color: var(--muted);
 }
-.paging {
-  justify-content: center;
-  padding: 6px;
-  font-size: 12px;
-  color: var(--muted);
-}
 .start-chat {
   margin: auto;
   padding: 32px;

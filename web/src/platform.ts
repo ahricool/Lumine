@@ -123,7 +123,6 @@ export type Overview = {
 export interface Details extends Task {
   directory_path?: string
   prompts?: (import('./chat/types').AgentPrompt & { request_id: number })[]
-  session_id?: number
   run_id?: number
   incompatible_reason?: string
   abandoned?: boolean

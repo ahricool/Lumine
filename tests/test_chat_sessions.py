@@ -4,14 +4,13 @@ import json
 import secrets
 import shutil
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import psycopg
 import pytest
-from lab import lab, port, stop
+from lab import lab, port
 
 from lumine.users import hash_password
 
@@ -43,16 +42,6 @@ def done(c, task, state="completed"):
     )
 
 
-def talk(c, path, content):
-    res = post(c, path + "/messages", content=content, client_id=str(uuid4()))
-    return res["task_id"]
-
-
-def chat(c, directory, agent=2):
-    session = post(c, "sessions", directory_id=directory, agent_id=agent)
-    return "sessions/" + str(session["id"])
-
-
 @pytest.fixture
 def project(dsn, tmp_path, monkeypatch):
     root = tmp_path.resolve()
@@ -62,9 +51,7 @@ def project(dsn, tmp_path, monkeypatch):
     for name in ("README.md", "answer.txt", "schema.json"):
         (repo / name).write_text("fixture-" + name)
     cli = Path(__file__).with_name("chat_cli.py").resolve()
-    with lab(
-        dsn, port(), 2, real_cli=cli, legacy_sessions=True, project_roots=str(root)
-    ) as (
+    with lab(dsn, port(), 2, real_cli=cli, project_roots=str(root)) as (
         c,
         workers,
         servers,
@@ -85,131 +72,6 @@ def project(dsn, tmp_path, monkeypatch):
         yield c, directory, cfg, repo, workers, servers
         for name in ("answer.txt", "schema.json"):
             assert (repo / name).read_text() == "fixture-" + name
-
-
-def event(stream, path, kind, *, last=0, contains=""):
-    with stream.stream(
-        "GET",
-        "/api/" + path + "/stream?after=0",
-        headers={"Last-Event-ID": str(last)},
-        timeout=10,
-    ) as response:
-        response.raise_for_status()
-        cursor = None
-        for line in response.iter_lines():
-            if line.startswith("id:"):
-                cursor = int(line[3:])
-            if line.startswith("data:"):
-                obj = json.loads(line[5:])
-                assert obj["session_id"] == int(path.split("/")[-1])
-                assert cursor > last
-                if obj["kind"] == kind and contains in obj["text"]:
-                    return cursor, obj
-    pytest.fail("chat stream ended prematurely")
-
-
-def test_concurrent_submission_stream_reconnect_restart_and_context(project):
-    c, directory, _, _, _, servers = project
-    path = chat(c, directory)
-    marker = "MARK-" + secrets.token_hex(8)
-    body = {"client_id": str(uuid4()), "content": f"记住 {marker} LAB_DELAY"}
-    with ThreadPoolExecutor(2) as pool:
-        a, b = pool.map(lambda _: post(c, path + "/messages", **body), range(2))
-    assert a == b
-    cursor, delta = event(c, path, "text")
-    key = a["task_id"]
-    assert get(c, "tasks/" + key)["state"] == "running"
-    assert delta["message_id"] == a["message_id"] and delta["seq"] >= 1
-    assert (
-        c.post(
-            "/api/" + path + "/messages", json=dict(body, client_id=str(uuid4()))
-        ).status_code
-        == 409
-    )
-    assert done(c, key)["calls"] == 1
-    _, tail = event(c, path, "text", last=cursor, contains="fixture-README")
-    assert (tail["run_id"], tail["epoch"]) == (delta["run_id"], delta["epoch"])
-    history = get(c, path)["messages"]
-    assert len(history) == 2
-    # The preview may withhold a trailing fragment matching a credential prefix.
-    assert history[-1]["content"].startswith(delta["text"] + tail["text"])
-    assert history[-1]["content"].endswith("fixture-README.md")
-    assert history[-1]["events"]
-    # Restart the controller serving this browser and resume with the same cookie.
-    stop(servers[0][0])
-    c.restart(servers[0][0])
-
-    def ready():
-        try:
-            return c.get("/api/health").is_success
-        except httpx.HTTPError:
-            return False
-
-    wait(ready, bool)
-    assert get(c, path)["messages"] == history
-    done(c, talk(c, path, "刚才的标记是什么？ LAB_MEMORY"))
-    assert marker in get(c, path)["messages"][-1]["content"]
-    other = chat(c, directory)
-    done(c, talk(c, other, "刚才的标记是什么？ LAB_MEMORY"))
-    assert marker not in get(c, other)["messages"][-1]["content"]
-    done(c, talk(c, path, "LAB_LONG"))
-    page = get(c, path + "?limit=2")
-    assert page["more"] and page["messages"][-1]["content"].endswith("长回复" * 1000)
-    cursor = page["messages"][0]["id"]
-    earlier = get(c, path + f"?before={cursor}")["messages"]
-    assert len(earlier) == 4 and earlier[-1]["id"] < cursor
-
-
-def test_new_messages_in_pre_upgrade_session_can_write(project, dsn):
-    c, directory, _, repo, _, _ = project
-    path = chat(c, directory)
-    with psycopg.connect(dsn) as db:
-        db.execute(
-            "UPDATE chat_sessions SET writable=false WHERE directory_id=%s",
-            (directory,),
-        )
-        db.execute(
-            "UPDATE work_directories SET writable=false, shared=false WHERE id=%s",
-            (directory,),
-        )
-    done(c, talk(c, path, "LAB_WRITE"))
-    assert (repo / "README.md").read_text() == "fixture-README.md!"
-
-
-def test_writes_serialized_cancelled_and_unknown_not_replayed(project):
-    c, directory, _, repo, workers, _ = project
-    assert (
-        c.post(
-            "/api/sessions",
-            json={"directory_id": directory, "agent_id": 2, "writable": False},
-        ).status_code
-        == 422
-    )
-    a, b = chat(c, directory, 2), chat(c, directory, 3)
-    x, y = talk(c, a, "LAB_WRITE"), talk(c, b, "LAB_WRITE")
-    done(c, x)
-    done(c, y)
-    assert (repo / "README.md").read_text() == "fixture-README.md!!"
-    assert any(e["kind"] == "file" for e in get(c, a)["messages"][-1]["events"])
-    direct = chat(c, directory)
-    key = talk(c, direct, "LAB_SLOW")
-    event(c, direct, "text")
-    post(c, f"tasks/{key}/cancel")
-    done(c, key, "cancelled")
-    # Drop the Worker after a real in-flight delta. A second Worker remains online.
-    lost = chat(c, directory, 3)
-    key = talk(c, lost, "LAB_SLOW")
-    event(c, lost, "text")
-    workers[0].kill()
-    workers[0].wait(timeout=5)
-    # A replacement Worker cannot attest to its predecessor’s in-flight write.
-    c.restart(workers[0])
-    pending = done(c, key, "waiting")
-    assert pending["unresolved"]
-    assert c.post(f"/api/tasks/{key}/retry", json={}).status_code == 409
-    runs = get(c, f"tasks/{key}/runs")
-    assert [(r["host_id"], r["agent_id"], r["calls"]) for r in runs] == [(2, 3, 1)]
-    assert get(c, lost)["session"]["host_id"] == 2
 
 
 def test_directory_shorthand_registration(project, dsn):
@@ -240,9 +102,6 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
     assert c.post(
         "/api/directories", json=dict(cfg, agent_ids=[4], path=str(repo.parent))
     ).status_code in (403, 409, 422)
-    assert c.post(
-        "/api/sessions", json={"directory_id": directory, "agent_id": 4}
-    ).status_code in (403, 409, 422)
     for target in (repo / ".." / "..", repo / ".ssh" / "missing", repo.parent.parent):
         refused = c.post("/api/directories", json=dict(cfg, path=str(target)))
         assert refused.status_code in (403, 409, 422) or refused.json()["reason"]
@@ -258,18 +117,27 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
         post(guest, "v1/auth/login", email="guest@localhost.org", password=password)
         assert get(guest, "directories")["directories"] == []
         params = {"directory_id": directory, "agent_id": 2}
-        assert guest.post("/api/sessions", json=params).status_code in (403, 404)
+        assert guest.post("/api/native/list", json=params).status_code in (403, 404)
         post(c, f"users/{uid}/access", resource="hosts", key=2, allowed=True)
-        path = chat(guest, directory)
-        assert c.get("/api/" + path).status_code in (403, 404)
+        assert post(guest, "native/list", **params)["sessions"] == []
         with psycopg.connect(dsn) as db:
             db.execute(
                 """UPDATE hosts SET config=config||'{"maintenance":true}' WHERE id=2"""
             )
-        key = talk(guest, path, "LAB_READ")
+        key = post(
+            guest,
+            "tasks",
+            title="test",
+            mode="rsi",
+            goal="test",
+            criteria="test",
+            budget=3,
+            **params,
+        )["id"]
+        post(guest, f"tasks/{key}/run")
         assert get(guest, f"tasks/{key}")["state"] == "queued"
         post(c, f"users/{uid}/access", resource="hosts", key=2, allowed=False)
-        assert guest.post("/api/sessions", json=params).status_code in (403, 404)
+        assert guest.post("/api/native/list", json=params).status_code in (403, 404)
         with psycopg.connect(dsn) as db:
             db.execute(
                 """UPDATE hosts SET config=config||'{"maintenance":false}' WHERE id=2"""
@@ -285,194 +153,7 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
         assert result["calls"] == 0
 
 
-def test_frozen_rsi_keeps_a_single_card_and_returns_answer(project):
-    c, directory, _, _, _, _ = project
-    path = chat(c, directory)
-    done(c, talk(c, path, "LAB_READ"))
-    selected = get(c, path)["messages"][-1]["id"]
-    payload = {
-        "client_id": str(uuid4()),
-        "message_ids": [selected],
-        "goal": "说明项目说明文件",
-        "criteria": "列出真实标记",
-        "budget": 3,
-        "rounds": 1,
-    }
-    rsi = post(c, path + "/rsi", **payload)
-    assert post(c, path + "/rsi", **payload) == rsi
-    key = rsi["task_id"]
-    post(c, f"tasks/{key}/pause")
-    before = done(c, key, "paused")
-    marker = secrets.token_hex(12)
-    done(c, talk(c, path, "LAB_READ " + marker))
-    post(c, f"tasks/{key}/resume")
-    result = done(c, key)
-    assert marker not in json.dumps(result)
-    assert before["goal"] == result["goal"]
-    [card] = [m for m in get(c, path)["messages"] if m["role"] == "rsi"]
-    assert card["rsi"]["best"] == 85 and card["rsi"]["completed"] == 1
-    assert card["task_id"] == key and "fixture-README" in card["content"]
-
-
-def test_invalidated_path_retry_legacy_worker_and_archive(project, dsn):
-    c, directory, cfg, repo, workers, _ = project
-    path = chat(c, directory)
-    sibling = chat(c, directory, agent=3)
-    post(c, path, pinned=True, title="Pinned")
-    first = get(c, "sessions?limit=1")
-    assert first["more"] and first["sessions"][0]["title"] == "Pinned"
-    second = get(c, "sessions?limit=1&offset=1")
-    assert second["sessions"][0]["id"] == int(sibling.split("/")[-1])
-    assert len(get(c, "sessions?q=pinned")["sessions"]) == 1
-    post(c, sibling, archived=True)
-    assert len(get(c, "sessions?archived=true")["sessions"]) == 1
-
-    # A missing path fails. Recreating it must not require an admin to unblock it.
-    moved = repo.rename(repo.with_name("actual"))
-    try:
-        task = talk(c, path, "LAB_READ")
-        done(c, task, "failed")
-        reply = get(c, path)["messages"][-1]
-        assert "目录" in reply["reason"]
-        check = c.post(f"/api/directories/{directory}/validate", json={})
-        assert check.status_code == 409 and "目录" in check.text
-        repo.mkdir()
-        (repo / "README.md").write_text("replacement")
-        post(c, f"tasks/{task}/retry")
-        done(c, task)
-    finally:
-        if repo.exists():
-            repo.rename(repo.with_name("replacement"))
-        moved.rename(repo)
-    assert not post(c, f"directories/{directory}/validate")["reason"]
-    history = get(c, path)["messages"]
-    assert len(history) == 2 and history[-1]["id"] == reply["id"]
-    assert "replacement" in history[-1]["content"]
-    assert c.post(f"/api/tasks/{task}/run", json={}).status_code == 409
-
-    # Simulate the health frame produced by protocol 2.0 (no projects capability).
-    # Synchronize with the heartbeat before replacing this single sample.
-    post(c, "hosts/2/probe")
-    with psycopg.connect(dsn) as db:
-        db.execute("UPDATE hosts SET health=health-'projects' WHERE id=2")
-    payload = {"client_id": str(uuid4()), "content": "No fallback"}
-    refused = c.post("/api/" + path + "/messages", json=payload)
-    assert refused.status_code == 409 and "升级" in refused.text
-    stop(workers[0])
-    wait(lambda: get(c, path)["session"], lambda session: "离线" in session["reason"])
-    assert c.post("/api/" + path + "/messages", json=payload).status_code == 409
-    assert get(c, path)["messages"] == history
-    post(c, f"directories/{directory}", **dict(cfg, archived=True))
-    assert not get(c, "directories")["directories"]
-    assert get(c, path)["messages"] == history and (repo / "README.md").exists()
-
-
-def test_writer_waits_for_manual_review_even_after_process_exit(project, dsn):
-    c, directory, _, repo, _, _ = project
-    a, b = chat(c, directory, 2), chat(c, directory, 3)
-    key = talk(c, a, "LAB_LOST")
-    pending = done(c, key, "waiting")
-    assert pending["unresolved"]
-    assert (repo / "README.md").read_text() == "fixture-README.md!"
-    # External process termination alone does not verify which changes were applied.
-    with psycopg.connect(dsn) as db:
-        db.execute(
-            "UPDATE usage_records SET stopped=true WHERE run_id=%s",
-            (pending["run_id"],),
-        )
-    queued = talk(c, b, "LAB_WRITE")
-    waiting = wait(
-        lambda: get(c, f"tasks/{queued}"),
-        lambda t: "待核对" in t["stage"] or t["state"] != "queued",
-    )
-    assert waiting["state"] == "queued" and waiting["calls"] == 0
-    post(
-        c,
-        f"tasks/{key}/abandon",
-        expected=pending["run_id"],
-        call_ids=pending["unresolved"],
-    )
-    done(c, queued)
-    assert get(c, a)["messages"][-1]["abandoned"]
-    assert (repo / "README.md").read_text() == "fixture-README.md!!"
-
-
-def test_project_is_independent_of_text_scratch_root_and_freezes_user_input(
-    project, dsn
-):
-    c, directory, _, _, _, _ = project
-    path = chat(c, directory)
-    with psycopg.connect(dsn) as db:
-        db.execute(
-            """UPDATE agents SET config=jsonb_set(config,'{directory}',to_jsonb('/missing-text-root'::text))
-            WHERE id=2"""
-        )
-    key = talk(c, path, "LAB_DELAY")
-    event(c, path, "text")
-    question, partial = get(c, path)["messages"]
-    body = {
-        "goal": "拟定方案",
-        "criteria": "列出依据",
-        "budget": 3,
-        "client_id": str(uuid4()),
-    }
-    refused = c.post(
-        "/api/" + path + "/rsi", json=dict(body, message_ids=[partial["id"]])
-    )
-    assert refused.status_code == 409
-    linked = post(c, path + "/rsi", **body, message_ids=[question["id"]])
-    assert done(c, key)["actual_host_id"] == 2
-    result = done(c, linked["task_id"])
-    assert result["actual_agent_id"] == 2
-    assert result["context"] == [
-        {"id": question["id"], "role": "user", "content": "LAB_DELAY"}
-    ]
-    assert [t["id"] for t in get(c, "tasks?mode=rsi&linked=true")["tasks"]] == [
-        linked["task_id"]
-    ]
-
-
-def test_confirmed_retry_keeps_previous_file_record(project):
-    c, directory, _, repo, _, _ = project
-    path = chat(c, directory)
-    key = talk(c, path, "LAB_LOST")
-    pending = done(c, key, "waiting")
-    old = get(c, path)["messages"][-1]
-    assert any(e["kind"] == "file" for e in old["events"])
-    post(
-        c,
-        f"tasks/{key}/confirm",
-        expected=pending["run_id"],
-        call_ids=pending["unresolved"],
-    )
-    retry = done(c, key, "waiting")
-    assert pending["run_id"] != retry["run_id"]
-    assert (repo / "README.md").read_text().endswith("!!")
-    reply = get(c, path)["messages"][-1]
-    assert reply["id"] == old["id"]
-    writes = [e for e in reply["events"] if e["kind"] == "file"]
-    assert len(writes) == 2
-    assert [e["run_id"] for e in writes] == [pending["run_id"], retry["run_id"]]
-    assert reply["content"] == old["content"]
-
-
-def test_paused_direct_can_resume_before_next_question(project):
-    c, directory, _, _, _, _ = project
-    path = chat(c, directory)
-    task = talk(c, path, "LAB_DELAY")
-    post(c, f"tasks/{task}/pause")
-    done(c, task, "paused")
-    other = {"client_id": str(uuid4()), "content": "LAB_READ"}
-    blocked = c.post(f"/api/{path}/messages", json=other)
-    assert blocked.status_code == 409 and "暂停" in blocked.text
-    assert len(get(c, path)["messages"]) == 2
-    post(c, f"tasks/{task}/resume")
-    done(c, task)
-    done(c, post(c, path + "/messages", **other)["task_id"])
-    assert len(get(c, path)["messages"]) == 4
-
-
-def test_discovered_cli_sessions_and_default_writes(dsn, tmp_path):
+def test_discovered_cli_text_and_directory_rsi(dsn, tmp_path):
     repo = tmp_path.resolve()
     (repo / "README.md").write_text("sandbox transcript")
     paths = {
@@ -483,7 +164,6 @@ def test_discovered_cli_sessions_and_default_writes(dsn, tmp_path):
         dsn,
         port(),
         real_cli=Path(__file__).with_name("chat_cli.py").resolve(),
-        legacy_sessions=True,
         project_roots=str(repo),
         cli_paths=paths,
     ) as (c, _, _):
@@ -502,30 +182,23 @@ def test_discovered_cli_sessions_and_default_writes(dsn, tmp_path):
         cfg = {"host_id": 2, "agent_ids": list(ids.values()), "path": str(repo)}
         directory = post(c, "directories", **cfg)["id"]
         for engine in paths:
-            path = chat(c, directory, ids[engine])
-            assert get(c, path)["session"]["engine"] == engine
-            key = talk(c, path, "LAB_WRITE")
+            params = {
+                "title": "test",
+                "goal": "test",
+                "criteria": "test",
+                "budget": 3,
+                "agent_id": ids[engine],
+            }
+            key = post(c, "tasks", mode="direct", **params)["id"]
+            post(c, f"tasks/{key}/run")
             task = done(c, key)
             assert task["actual_model"] == engine + "-test"
             run = get(c, f"tasks/{key}/runs")[0]
             assert run["usage"][0]["runtime"] == engine
             assert run["snapshot"]["model_config"]["provider"] == engine
             assert run["snapshot"]["version"] == "2.1.337"
-            assert (repo / "result.txt").read_text() == "sandbox transcript"
-            (repo / "result.txt").unlink()
-            messages = get(c, path)["messages"]
-            assert [e["kind"] for e in messages[-1]["events"]] == ["tool", "file"]
-            done(c, talk(c, path, "LAB_ESCAPE"))
-            assert get(c, path)["messages"][-1]["content"] == "denied"
-            params = {
-                "client_id": str(uuid4()),
-                "message_ids": [messages[-1]["id"]],
-                "goal": "summarize",
-                "criteria": "ok",
-                "budget": 3,
-                "rounds": 1,
-            }
-            key = post(c, path + "/rsi", **params)["task_id"]
+            key = post(c, "tasks", mode="rsi", directory_id=directory, **params)["id"]
+            post(c, f"tasks/{key}/run")
             assert done(c, key)["calls"] == 8
             marker = repo / "native-rsi.txt"
             assert marker.read_text() == ("A" if engine == "agy" else "C") * 8
@@ -537,12 +210,6 @@ def test_discovered_cli_sessions_and_default_writes(dsn, tmp_path):
         assert "claude" not in post(c, "hosts/2/probe")["engines"]
         stale = c.post(f"/api/directories/{directory}", json=cfg)
         assert stale.status_code == 409 and "CLI" in stale.text
-        response = c.post(
-            "/api/" + path + "/messages",
-            json={"content": "no fallback", "client_id": str(uuid4())},
-        )
-        assert response.status_code == 409
-        assert get(c, path)["messages"]
 
 
 def test_sole_cli_removed_and_reinstalled(dsn, tmp_path):
@@ -554,7 +221,6 @@ def test_sole_cli_removed_and_reinstalled(dsn, tmp_path):
         dsn,
         port(),
         real_cli=repo / "missing",
-        legacy_sessions=True,
         project_roots=str(repo),
         cli_paths={"agy": str(cli)},
     ) as (c, _, _):
@@ -562,24 +228,13 @@ def test_sole_cli_removed_and_reinstalled(dsn, tmp_path):
         assert agent["engine"] == "agy" and agent["available"]
         cfg = {"host_id": 2, "agent_ids": [agent["id"]], "path": str(repo)}
         d = post(c, "directories", **cfg)["id"]
-        path = chat(c, d, agent["id"])
+        target = {"directory_id": d, "agent_id": agent["id"]}
         cli.rename(repo / "removed")
         assert not post(c, "hosts/2/probe")["engines"]
-        assert get(c, path)["session"]["reason"]
-        assert (
-            c.post(
-                "/api/" + path + "/messages",
-                json={"client_id": str(uuid4()), "content": "no fallback"},
-            ).status_code
-            == 409
-        )
+        assert c.post("/api/native/list", json=target).status_code == 409
         (repo / "removed").rename(cli)
         assert post(c, "hosts/2/probe")["engines"] == {"agy": "2.1.337"}
-        assert not get(c, path)["session"]["reason"]
-        key = talk(c, path, "LAB_WRITE LAB_LOST")
-        assert done(c, key, "waiting")["unresolved"]
-        assert (repo / "result.txt").read_text() == "fixture"
-        assert c.post(f"/api/tasks/{key}/retry", json={}).status_code == 409
+        assert post(c, "native/list", **target)["sessions"] == []
 
 
 def test_rsi_native_directory_and_approval(project, dsn):

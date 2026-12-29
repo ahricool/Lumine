@@ -2,7 +2,6 @@
 """Deterministic stream-json fixture for agy and Claude Code. No network calls."""
 
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -158,38 +157,12 @@ def stream():
         output(
             type="system", subtype="init", model="claude-test", tools=[], mcp_servers=[]
         )
-    for i, raw in enumerate(sys.stdin):
+    for raw in sys.stdin:
         data = json.loads(raw)
         assert data["event" if agy else "type"] == "user"
         prompt = data["message"]["content"]
-        if i == 0:
-            original = prompt.split("当前用户消息：")[-1]
-            token = re.search(r"LUMINE_[0-9a-f]{16} ", prompt)
-        if not token:
-            if '"Review"' in prompt:
-                answer = json.dumps({"score": 80, "feedback": "fixture"})
-            elif '"Policy"' in prompt:
-                answer = json.dumps({"mode": "depth", "first": 0, "width": 1})
-            else:
-                answer = "snapshot only"
-        elif i == 0:
-            path = "../outside" if "LAB_ESCAPE" in original else "README.md"
-            answer = token[0] + json.dumps(
-                {"tool": "read_file", "arguments": {"path": path}}
-            )
-        elif i == 1 and "LAB_WRITE" in original:
-            text = json.loads(prompt)["worker_result"]
-            answer = token[0] + json.dumps(
-                {
-                    "tool": "write_file",
-                    "arguments": {"path": "result.txt", "content": text},
-                }
-            )
-        else:
-            if "LAB_LOST" in original:
-                sys.exit(1)
-            result = json.loads(prompt)
-            answer = result["worker_result"] if result["success"] else "denied"
+        assert "Use no tools. Text only." in prompt
+        answer = "snapshot only"
         if agy:
             output(
                 event="step_update",

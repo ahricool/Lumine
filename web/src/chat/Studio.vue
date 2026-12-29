@@ -1,11 +1,9 @@
 <script setup lang="ts">
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import AppSelect from '../ui/AppSelect.vue'
-import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   Archive,
-  ChevronLeft,
-  ChevronRight,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -35,13 +33,13 @@ import './studio.css'
 const p = defineProps<{
   data: Overview
   directoryId: number
-  chatId: number | string
+  chatId: string
   previousChat: (directory: Directory, agent: number | '') => Chat['id']
-  views: Map<number | string, View>
+  views: Map<string, View>
   threadCreated: (chat: Chat, thread: string) => void
 }>()
 const emit = defineEmits<{
-  select: [session: number | string, directory: number]
+  select: [session: string, directory: number]
   open: [string]
   hosts: []
 }>()
@@ -99,11 +97,10 @@ watch(host, () => {
   if (!agents.value.some((a) => a.id === agent.value)) agent.value = ''
 })
 const directories = ref<Directory[]>([])
-const sessions = ref<Chat[]>([])
+const sessions = shallowRef<Chat[]>([])
 const directoryQuery = ref(''),
   query = ref(''),
-  archivedDirs = ref(false),
-  legacy = ref(typeof p.chatId === 'number' && !!p.chatId)
+  archivedDirs = ref(false)
 const directory = computed(() => directories.value.find((d) => d.id === p.directoryId))
 const orderKey = computed(() => preference + (archivedDirs.value ? '.archivedOrder' : '.directoryOrder'))
 const order = ref<number[]>([])
@@ -159,9 +156,8 @@ const visibleSessions = computed(() => {
   const d = selected.value
   const starting: Chat[] = []
   const pendingThreads = new Set<string>()
-  if (d && !legacy.value && !d.reason && !d.archived) {
+  if (d && !d.reason && !d.archived) {
     for (const [key, view] of p.views) {
-      if (typeof key !== 'string') continue
       const [dir, id, suffix] = key.split('.')
       if (Number(dir) !== d.id || !suffix.startsWith('new') || !d.agent_ids.includes(Number(id))) continue
       if (agent.value && Number(id) !== agent.value) continue
@@ -173,7 +169,7 @@ const visibleSessions = computed(() => {
       if (view.pending?.nativeId) pendingThreads.add(dir + '.' + id + '.' + view.pending.nativeId)
     }
   }
-  const existing = sessions.value.filter((chat) => !pendingThreads.has(String(chat.id)))
+  const existing = sessions.value.slice(0, shown.value).filter((chat) => !pendingThreads.has(chat.id))
   return [...starting, ...existing].map((chat) => {
     if (p.views.get(chat.id)?.pending) return { ...chat, state: 'running' }
     const current = currentChat.value
@@ -193,7 +189,6 @@ const outOfScope = computed(() => {
   return (
     !selected.value ||
     (!!agent.value && agent.value !== chat.agent_id) ||
-    legacy.value !== (typeof chat.id === 'number') ||
     !chat.title.toLowerCase().includes(query.value.trim().toLowerCase())
   )
 })
@@ -202,17 +197,42 @@ const chatViews = computed(() => {
   if (!p.views.has(p.chatId)) p.views.set(p.chatId, { draft: '' })
   return p.views.get(p.chatId)!
 })
-const more = ref(false),
-  offset = ref(0),
-  limit = 30
+// The subscriptions already supply a complete index. Grow the rendered prefix
+// locally and leave the user's scroll position alone on background updates.
+const batch = 30
+const shown = ref(batch)
+const sessionList = ref<HTMLElement>()
+function extendFeed() {
+  const list = sessionList.value
+  if (!list || shown.value >= sessions.value.length) return
+  if (list.scrollHeight - list.scrollTop - list.clientHeight <= 240) shown.value += batch
+}
+watch(sessionList, (list, _, cleanup) => {
+  if (!list) return
+  const observer = new ResizeObserver(extendFeed)
+  observer.observe(list)
+  cleanup(() => observer.disconnect())
+})
+// A tall drawer or a short first index may not have a scrollbar yet.
+watch([shown, () => sessions.value.length], extendFeed, { flush: 'post' })
+
+function resetFeed() {
+  shown.value = batch
+  if (sessionList.value) sessionList.value.scrollTop = 0
+}
+const selectedIndex = computed(() => sessions.value.findIndex((chat) => chat.id === p.chatId))
+watch([selectedIndex, shown], ([index]) => {
+  if (index >= shown.value) shown.value = index + 1
+})
+watch([sessionList, () => p.chatId, () => selectedIndex.value >= 0, () => reading.value], ([list]) => {
+  list?.querySelector('.chosen')?.scrollIntoView({ block: 'nearest' })
+}, { flush: 'post' })
 const error = ref(''),
   busy = ref(false),
   loading = ref(true)
 const modalError = ref('')
-let listTicket = 0,
-  dirsTicket = 0,
-  poll: number,
-  timer: number
+let dirsTicket = 0,
+  poll: number
 async function loadDirs() {
   const n = ++dirsTicket
   try {
@@ -308,13 +328,11 @@ function nativeChat(d: Directory, id: number, row?: Partial<Chat>): Chat {
     updated_at: row?.updated_at || '',
     state: row?.state || (row?.thread ? 'unknown' : 'pending'),
     reason: d.reason,
-    pinned: false,
-    archived: false,
     thread: row?.thread,
   }
 }
 const nativeTarget = computed(() => {
-  if (typeof p.chatId !== 'string' || !directory.value) return
+  if (!p.chatId || !directory.value) return
   const [, id, thread] = p.chatId.split('.')
   if (thread.startsWith('new')) return { ...nativeChat(directory.value, Number(id)), id: p.chatId }
   return nativeChat(directory.value, Number(id), { thread })
@@ -329,40 +347,26 @@ function pruneTranscripts(binding: string, sessions: Chat[] = []) {
 }
 const subscriptions = new Map<number, ReturnType<typeof subscribe>>()
 const issues = new Map<number, string>()
-let followSelection = true
-
-function present(items: Chat[]) {
-  items.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
-  // Each Agent's index arrives separately. Locate the restored chat in the
-  // combined order until the user explicitly browses another page.
-  if (followSelection && p.chatId) {
-    const index = items.findIndex((chat) => chat.id === p.chatId)
-    if (index >= 0) offset.value = Math.floor(index / limit) * limit
-  }
-  if (offset.value >= items.length) offset.value = 0
-  sessions.value = items.slice(offset.value, offset.value + limit)
-  more.value = items.length > offset.value + limit
-}
 
 function presentNative() {
   const d = selected.value
   if (!d || d.reason || d.archived) {
     listError.value = ''
     reading.value = false
-    present([])
+    sessions.value = []
     return
   }
   const ids = d.agent_ids.filter((id) => !agent.value || agent.value === id)
   const search = query.value.trim().toLowerCase()
   listError.value = ids.map((id) => issues.get(id)).filter(Boolean).join(' · ')
   reading.value = ids.some((id) => !indexes.has(d.id + '.' + id) && !issues.has(id))
-  present(
-    ids.flatMap((id) =>
+  sessions.value = ids
+    .flatMap((id) =>
       (indexes.get(d.id + '.' + id)?.sessions || [])
         .filter((row) => row.title.toLowerCase().includes(search))
         .map((row) => nativeChat(d, id, row)),
-    ),
-  )
+    )
+    .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
 }
 
 function closeIndexes() {
@@ -373,17 +377,8 @@ function closeIndexes() {
 
 function watchDirectory() {
   closeIndexes()
-  ++listTicket
-  clearTimeout(timer)
-  followSelection = true
-  offset.value = 0
-  listError.value = ''
+  resetFeed()
   const d = selected.value
-  if (legacy.value) {
-    present([])
-    loadChats()
-    return
-  }
   presentNative()
   if (!d || d.reason || d.archived) return
   for (const id of d.agent_ids) {
@@ -408,49 +403,8 @@ function watchDirectory() {
   }
 }
 
-async function loadChats() {
-  if (!legacy.value) {
-    presentNative()
-    return
-  }
-  const n = ++listTicket
-  const d = selected.value
-  if (!d) return
-  reading.value = true
-  try {
-    const pages = await Promise.all(
-      [true, false].map(async (archived) => {
-        const items: Chat[] = []
-        while (true) {
-          const result = await request(
-            '/sessions?' +
-              new URLSearchParams({
-                offset: String(items.length),
-                directory_id: String(d.id),
-                archived: String(archived),
-                limit: '100',
-                q: query.value.trim(),
-                ...(agent.value ? { agent_id: String(agent.value) } : {}),
-              }),
-          )
-          items.push(...result.sessions)
-          if (!result.more || n !== listTicket) return items
-        }
-      }),
-    )
-    if (n === listTicket) {
-      listError.value = ''
-      present(pages.flat())
-    }
-  } catch (e) {
-    if (n === listTicket) listError.value = (e as Error).message
-  } finally {
-    if (n === listTicket) reading.value = false
-  }
-}
 function refreshIndexes() {
-  if (legacy.value) loadChats()
-  else for (const sub of subscriptions.values()) sub.refresh()
+  for (const sub of subscriptions.values()) sub.refresh()
 }
 function refresh() {
   error.value = ''
@@ -465,39 +419,27 @@ watch(archivedDirs, () => {
 })
 watch(
   [() => selected.value?.id, () => selected.value?.agent_ids.join(','), () => selected.value?.reason,
-    () => selected.value?.archived, legacy],
+    () => selected.value?.archived],
   watchDirectory,
 )
 watch([agent, query], () => {
-  offset.value = 0
-  if (!legacy.value) return presentNative()
-  ++listTicket
-  clearTimeout(timer)
-  timer = window.setTimeout(loadChats, 100)
+  resetFeed()
+  presentNative()
 })
-function paginate(step: number) {
-  followSelection = false
-  offset.value += step * limit
-  loadChats()
-}
 function reveal() {
   reset()
-  legacy.value = typeof p.chatId === 'number'
   archivedDirs.value = currentChat.value?.reason === '目录已归档'
 }
 function reset() {
   host.value = agent.value = ''
   directoryQuery.value = query.value = ''
-  offset.value = 0
-  archivedDirs.value = legacy.value = false
-  loadChats()
+  archivedDirs.value = false
 }
 function choose(d: Directory) {
   if (p.directoryId !== d.id) {
     const session = p.previousChat(d, agent.value)
     emit('select', session, d.id)
     query.value = ''
-    legacy.value = typeof session === 'number' && !!session
     if (session && mobile.value) {
       drawer.value = ''
       return
@@ -515,12 +457,10 @@ let lastActivity = ''
 function changed(chat: Chat, cached = false) {
   if (chat.id !== p.chatId) return
   currentChat.value = chat
-  if (chat.directory_id !== p.directoryId) emit('select', chat.id, chat.directory_id)
-  const activity = [chat.id, chat.updated_at, chat.state, chat.archived].join('/')
+  const activity = [chat.id, chat.updated_at, chat.state].join('/')
   if (activity !== lastActivity) {
     lastActivity = activity
     if (cached) return
-    loadChats()
     loadDirs()
   }
 }
@@ -591,8 +531,7 @@ function create() {
   if (!newDir.value || !targetAgent.value) return
   modal.value?.close()
   query.value = ''
-  offset.value = 0
-  legacy.value = false
+  resetFeed()
   host.value = agent.value = ''
   directoryQuery.value = ''
   const chat = nativeChat(newDir.value, targetAgent.value)
@@ -614,8 +553,6 @@ onUnmounted(() => {
   ++permitsTicket
   clearInterval(poll)
   closeIndexes()
-  ++listTicket
-  clearTimeout(timer)
   media.removeEventListener('change', resize)
 })
 const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
@@ -781,11 +718,11 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         <div class="desk-search">
           <Search :size="15" /><input type="search" maxlength="200" placeholder="搜索会话" v-model="query" />
         </div>
-        <div class="side-list">
+        <div class="side-list" ref="sessionList" @scroll.passive="extendFeed">
           <article v-for="c in visibleSessions" :key="c.id" :class="{ chosen: p.chatId === c.id }">
             <button class="session-open" :data-session-id="c.id" @click="openChat(c)">
               <b>{{ c.title }}</b>
-              <small>{{ c.agent_name }}{{ legacy ? ' · 旧记录' : '' }}</small>
+              <small>{{ c.agent_name }}</small>
               <small
                 ><span
                   :class="{ positive: active(c.state), negative: uncertain(c.state) || retryable(c.state) }"
@@ -803,30 +740,17 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
                 : selected.reason ||
                   (query
                     ? '没有匹配的会话。'
-                    : legacy
-                      ? '暂无旧记录。'
-                      : reading
-                        ? '正在读取原生会话…'
-                        : '此目录还没有原生会话。')
+                    : reading
+                      ? '正在读取原生会话…'
+                      : '此目录还没有原生会话。')
             }}
           </p>
         </div>
-        <div class="row paging" v-if="offset || more">
-          <button :disabled="!offset" @click="paginate(-1)" aria-label="上一页">
-            <ChevronLeft :size="16" /></button
-          >第 {{ offset / limit + 1 }} 页<button :disabled="!more" aria-label="下一页" @click="paginate(1)">
-            <ChevronRight :size="16" />
-          </button>
-        </div>
-        <button class="archive-filter" @click="legacy = !legacy">
-          <Archive :size="15" />{{ legacy ? '返回原生会话' : '旧版记录（只读）' }}
-        </button>
       </aside>
       <Conversation
-        v-if="p.chatId && (typeof p.chatId === 'number' || nativeTarget)"
+        v-if="nativeTarget"
         :key="p.chatId"
         ref="chatPanel"
-        :id="p.chatId"
         :target="nativeTarget"
         :listed-running="listedRunning"
         :thread-created="threadCreated"
@@ -838,7 +762,6 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         :filtered="outOfScope"
         @changed="changed"
         @new="begin"
-        @open="emit('open', $event)"
         @reset="reveal"
       />
       <section v-else class="start-chat" aria-label="对话">

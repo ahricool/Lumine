@@ -13,8 +13,7 @@ import { binding, deliver, sendNative, useConversation } from './stream'
 import { type Chat, type Permit, type View, clientId, label, retryable, uncertain } from './types'
 
 const p = defineProps<{
-  id: number | string
-  target?: Chat
+  target: Chat
   listedRunning: boolean
   data: Overview
   view: View
@@ -22,9 +21,9 @@ const p = defineProps<{
   threadCreated: (chat: Chat, thread: string) => void
   filtered: boolean
 }>()
-const emit = defineEmits<{ refreshPermits: []; sent: []; open: [string]; new: [Chat]; changed: [Chat, boolean?]; reset: [] }>()
+const emit = defineEmits<{ refreshPermits: []; sent: []; new: [Chat]; changed: [Chat, boolean?]; reset: [] }>()
 const { chat, messages, error, more, paging, busy, sync, older } = useConversation(
-  p.id, p.target, p.view, (c, cached) => emit('changed', c, cached),
+  p.target, p.view, (c, cached) => emit('changed', c, cached),
 )
 // A watch snapshot can already contain part of the pending turn. Render
 // that range from one source until the completed native page takes over.
@@ -47,12 +46,12 @@ const state = computed(() =>
   p.view.pending || p.listedRunning ? 'running' : chat.value?.state || 'unknown',
 )
 const workerMinor = computed(() => {
-  const link = p.data.hosts.find((h) => h.id === p.target?.host_id)?.link
+  const link = p.data.hosts.find((h) => h.id === p.target.host_id)?.link
   return link ? Number(link.version.split('.')[1]) : undefined
 })
 const canAppend = computed(() => (workerMinor.value ?? 0) >= 7)
 const disabled = computed(() => {
-  if (!p.target || p.target.reason) return true
+  if (p.target.reason) return true
   const pending = p.view.pending
   if (pending) return pending.command || !canAppend.value || pending.ready === false || !!pending.failure
   return !!error.value || busy.value || state.value === 'running'
@@ -64,7 +63,7 @@ function resize() {
     el.style.height = el.scrollHeight + 'px'
   }
 }
-const commands = computed(() => p.data.commands?.[p.target?.engine || ''] ?? {})
+const commands = computed(() => p.data.commands?.[p.target.engine || ''] ?? {})
 const suggesting = ref(false)
 const selection = ref(0)
 const menu = ref<HTMLElement>()
@@ -85,7 +84,7 @@ function complete(name: string) {
 }
 const results = computed(() => {
   const groups = new Map<number, NonNullable<View['results']>>()
-  if (error.value || p.target?.reason) return groups
+  if (error.value || p.target.reason) return groups
   const last = messages.value.at(-1)?.id ?? 0
   for (const result of p.view.results ?? []) {
     const key = Math.min(last, result.after)
@@ -97,7 +96,7 @@ const results = computed(() => {
 async function send() {
   const view = p.view
   const content = view.draft.trim()
-  if (disabled.value || !p.target || !content) return
+  if (disabled.value || !content) return
   const target = p.target
   // Validate before queuing a follow-up. A rejected steer would also
   // interrupt delivery of the next messages on this turn.
@@ -193,7 +192,7 @@ function recover() {
 }
 async function manage() {
   const pending = p.view.pending
-  if (!p.target || !pending) return
+  if (!pending) return
   pending.ready = false
   try {
     await request('/native/stop', { ...binding(p.target), client_id: pending.client_id })
@@ -285,7 +284,7 @@ onMounted(() => {
   resize()
 })
 watch(
-  () => messages.value.length || (p.target && !p.target.thread),
+  () => messages.value.length || !p.target.thread,
   async (value, prev) => {
     if (!value || prev) return
     await nextTick()
@@ -335,7 +334,7 @@ defineExpose({ sync })
               running: state === 'running',
             }"
           >
-            {{ chat.archived ? '已归档' : label(state, data.states) }}
+            {{ label(state, data.states) }}
           </span>
           <TurnTimer
             v-if="view.pending || permit?.startedAt !== undefined"
@@ -355,10 +354,8 @@ defineExpose({ sync })
       <div class="advice" v-if="filtered">
         当前对话在筛选范围外，发送目标不变。<button class="link" @click="emit('reset')">显示当前会话</button>
       </div>
-      <div class="advice" v-if="!target">旧版记录仅供查阅。新对话由主机上的 Agent 保存。</div>
-
-      <div class="advice" v-else-if="busy && !preview && !view.awaitingPage">该会话正在执行或等待核对。</div>
-      <div v-if="target && workerMinor !== undefined && workerMinor < 5" class="advice">
+      <div class="advice" v-if="busy && !preview && !view.awaitingPage">该会话正在执行或等待核对。</div>
+      <div v-if="workerMinor !== undefined && workerMinor < 5" class="advice">
         当前 Worker 仍使用旧版工具限制。请管理员更新至 2.5.0 或更高版本，以使用主机上的 Agent 配置。
       </div>
       <div v-if="view.pending && workerMinor !== undefined && workerMinor < 11" class="advice">
@@ -372,18 +369,16 @@ defineExpose({ sync })
           <button v-if="more" class="link previous" :disabled="paging" @click="previous">
             加载更早的消息
           </button>
-          <p v-if="target && !target.thread && !view.pending && !view.results?.length" class="welcome">
+          <p v-if="!target.thread && !view.pending && !view.results?.length" class="welcome">
             随时可以开始。
           </p>
           <CommandResults :rows="results.get(0)" />
           <template v-for="(m, i) in history" :key="m.id">
             <Message
               :m="m"
-              :states="data.states"
               :author="chat.agent_name"
               :continuation="continues(history[i - 1], m)"
               :now="now"
-              @open="emit('open', m.task_id)"
             />
             <CommandResults :rows="results.get(m.id)" />
           </template>
@@ -404,7 +399,7 @@ defineExpose({ sync })
           </template>
         </div>
       </div>
-      <div class="input-area" v-if="target">
+      <div class="input-area">
         <button v-if="!following" class="btn jump" @click="bottom"><ArrowDown :size="14" />回到最新</button>
         <div v-if="view.issue" class="error">
           {{ view.issue }}<button @click="view.issue = ''">关闭</button>

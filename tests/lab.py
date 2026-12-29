@@ -96,7 +96,6 @@ def lab(
     tls=False,
     project_roots=None,
     cli_paths=None,
-    legacy_sessions=False,
 ):
     http = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     http.lock = threading.Lock()
@@ -163,7 +162,7 @@ def lab(
                 if not k.startswith(("LUMINE_", "LLM_CLI_", "PG"))
             },
             **pg,
-            "PYTHONPATH": "src:tests" if legacy_sessions else "src",
+            "PYTHONPATH": "src",
             "LUMINE_PROVIDER": "api",
             "LUMINE_API_KEY": secrets.token_hex(20),
             "LUMINE_MODEL": "lab-model",
@@ -196,7 +195,7 @@ def lab(
                     sys.executable,
                     "-m",
                     "uvicorn",
-                    "legacy_sessions:app" if legacy_sessions else "lumine.api:app",
+                    "lumine.api:app",
                     "--port",
                     str(addr),
                     "--no-access-log",

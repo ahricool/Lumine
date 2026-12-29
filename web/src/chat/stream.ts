@@ -94,15 +94,14 @@ function recent(rows: ChatMessage[]) {
 }
 
 export function useConversation(
-  id: string | number,
-  target: Chat | undefined,
+  target: Chat,
   view: View,
   changed: (c: Chat, cached?: boolean) => void,
 ) {
   const transcripts = inject(transcriptKey)!
-  const key = target?.thread && !target.reason && target.id === id ? String(id) : undefined
+  const key = target.thread && !target.reason ? target.id : undefined
   const saved = key ? transcripts.get(key) : undefined
-  const chat = ref<Chat | undefined>(saved?.session ?? target)
+  const chat = ref<Chat>(saved?.session ?? target)
   const messages = shallowRef<ChatMessage[]>(saved?.messages ?? [])
   let version = saved?.version
   const error = ref(''),
@@ -114,41 +113,37 @@ export function useConversation(
   function failed(message: string) {
     if (disposed) return
     error.value = message
-    if (target) {
-      if (key) transcripts.delete(key)
-      view.finishing = undefined
-      version = undefined
-      messages.value = []
-      more.value = false
-      chat.value = { ...target }
-      changed(chat.value)
-    }
+    if (key) transcripts.delete(key)
+    view.finishing = undefined
+    version = undefined
+    messages.value = []
+    more.value = false
+    chat.value = { ...target }
+    changed(chat.value)
   }
   function apply(page: NativePage, previous = false) {
     if (disposed) return
     error.value = ''
-    const current: Chat = target ? { ...target, ...page.session } : page.session
     if (!page.unchanged) {
       const rows = page.messages
       if (previous) messages.value = [...rows, ...messages.value]
       else if (
-        target &&
         rows.length &&
         messages.value.length &&
         rows[0].id <= messages.value.at(-1)!.id + 1
       ) {
         messages.value = [...messages.value.filter((m) => m.id < rows[0].id), ...rows]
       } else messages.value = rows
-      more.value = !!page.more && (!target || messages.value[0]?.id > 1)
+      more.value = !!page.more && messages.value[0]?.id > 1
     }
     if (!previous) {
       view.awaitingPage = false
       version = page.version
       busy.value = !!page.busy
-      chat.value = current
-      changed(current)
+      chat.value = { ...target, ...page.session }
+      changed(chat.value)
     }
-    if (key && chat.value) {
+    if (key) {
       const rows = recent(messages.value)
       transcripts.delete(key)
       transcripts.set(key, {
@@ -161,33 +156,21 @@ export function useConversation(
       if (transcripts.size > 12) transcripts.delete(transcripts.keys().next().value!)
     }
   }
-  async function load(previous = false) {
+  function load() {
     if (disposed) return
-    if (target && !target.thread) {
-      changed(target)
-      return
-    }
-    if (target && !previous) {
-      if (live) live.refresh()
-      else live = subscribe<NativePage>({ ...binding(target), thread: target.thread }, apply, failed, version)
-      return
-    }
-    const before = previous ? messages.value[0]?.id : undefined
-    try {
-      const page = target
-        ? await request('/native/read', { ...binding(target), thread: target.thread, before })
-        : await request('/sessions/' + id + (before ? '?before=' + before : ''))
-      if (previous && before !== messages.value[0]?.id) return
-      apply(page, previous)
-    } catch (e) {
-      if (previous) error.value = (e as Error).message
-      else failed((e as Error).message)
-    }
+    if (!target.thread) changed(target)
+    else if (live) live.refresh()
+    else live = subscribe<NativePage>({ ...binding(target), thread: target.thread }, apply, failed, version)
   }
   async function older() {
+    const before = messages.value[0]?.id
+    if (!target.thread || !before || paging.value) return
     paging.value = true
     try {
-      await load(true)
+      const page = await request('/native/read', { ...binding(target), thread: target.thread, before })
+      if (before === messages.value[0]?.id) apply(page, true)
+    } catch (e) {
+      error.value = (e as Error).message
     } finally {
       paging.value = false
     }
@@ -205,5 +188,5 @@ export function useConversation(
     disposed = true
     live?.close()
   })
-  return { chat, messages, error, more, paging, busy, sync: () => load(), older }
+  return { chat, messages, error, more, paging, busy, sync: load, older }
 }

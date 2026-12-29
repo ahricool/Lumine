@@ -100,57 +100,21 @@ def allowed(db, uid, directory, agent, *, lock_host=False):
     return row
 
 
-def legacy_write_busy(db, directory_id):
-    """Only legacy Direct tools serialize their read/replace operations."""
-    return (
-        db.execute(
-            """SELECT 1 FROM task_runs r WHERE requirements->>'mode'='direct'
-        AND requirements->>'project_write'='true'
-        AND requirements->>'directory_id'=%s AND (worker IS NOT NULL OR EXISTS(
-        SELECT 1 FROM usage_records u WHERE u.run_id=r.id AND u.state='unknown'))
-        LIMIT 1""",
-            (str(directory_id),),
-        ).fetchone()
-        is not None
-    )
-
-
-def verify(db, uid, req, *, admission=False):
-    write = req["project_write"]
-    if req.get("session_id"):
-        session = db.execute(
-            """SELECT * FROM chat_sessions WHERE id=%s AND owner_id=%s""",
-            (req["session_id"], uid),
-        ).fetchone()
-        if not session or any(
-            session[k] != req[k] for k in ("agent_id", "host_id", "directory_id")
-        ):
-            raise PermissionError
-        if session["archived"]:
-            raise ValueError("会话已归档")
-        if req["mode"] == "direct" and not write and session["writable"]:
-            raise PermissionError
-    elif req["mode"] != "rsi":
+def verify(db, uid, req):
+    if req["mode"] != "rsi":
         raise PermissionError
-    if req["mode"] == "rsi" and not write:
+    if not req["project_write"]:
         raise ValueError("旧版快照任务需要重新创建并选择工作目录")
     directory = allowed(db, uid, req["directory_id"], req["agent_id"])
     if directory["host_id"] != req["host_id"]:
         raise PermissionError
     if req.get("directory_path") and req["directory_path"] != directory["path"]:
         raise ValueError("工作目录路径已变化")
-    if (
-        admission
-        and write
-        and req["mode"] == "direct"
-        and legacy_write_busy(db, directory["id"])
-    ):
-        raise ValueError("目录写入中或存在待核对的写入，请等待或核对原运行")
     return {
         "path": directory["path"],
-        "write": write,
+        "write": True,
         "identity": directory["identity"],
-        "auto_edit": directory["auto_edit"] and req["mode"] == "rsi",
+        "auto_edit": directory["auto_edit"],
     }
 
 

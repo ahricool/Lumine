@@ -32,7 +32,7 @@ const operations: Record<string, string> = {
   rewrite: '改写',
 }
 const p = defineProps<{ id: string; data: Overview; signal: number }>()
-const emit = defineEmits<{ back: []; refresh: []; chat: [number] }>()
+const emit = defineEmits<{ back: []; refresh: [] }>()
 const task = ref<Details>(),
   runs = ref<Run[]>([]),
   events = ref<Activity[]>([]),
@@ -188,7 +188,6 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
   <button class="link" @click="emit('back')"><ChevronLeft :size="16" />任务中心</button>
   <p v-if="error" class="error">{{ error }}<button @click="load">刷新</button></p>
   <template v-if="task">
-    <button v-if="task.session_id" class="link" @click="emit('chat', task.session_id)">返回会话</button>
     <div class="row section">
       <h1>{{ task.title }}</h1>
       <span class="badge" :class="{ ok: task.state === 'completed' }">{{ task.status }}</span>
@@ -202,7 +201,6 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         <template
           v-else-if="
             !task.abandoned &&
-            !(task.session_id && task.state === 'completed') &&
             [
               'pending',
               'completed',
@@ -217,7 +215,6 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         >
           <AppSelect
             v-if="
-              !task.session_id &&
               task.mode !== 'direct' &&
               !['paused', 'waiting', 'interrupted'].includes(task.state)
             "
@@ -273,11 +270,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         <h2>任务目标</h2>
         <span class="badge">{{ task.mode === 'direct' ? '直接执行' : 'RSI 探索' }}</span
         ><span class="muted push" style="overflow-wrap: anywhere">{{
-          task.directory_path || (task.session_id
-            ? '项目会话 #' + task.session_id
-            : space
-              ? space.project + ' / ' + space.name
-              : '独立临时空间')
+          task.directory_path || (space ? space.project + ' / ' + space.name : '独立临时空间')
         }}</span>
       </div>
       <p class="bodytext">{{ task.goal }}</p>

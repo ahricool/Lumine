@@ -5,13 +5,11 @@ from fastapi.testclient import TestClient
 from lumine.api import create_app
 
 
-def test_old_session_writes_removed(dsn):
+def test_old_session_routes_removed(dsn):
     app = create_app(dsn)
     with TestClient(app) as client:
         paths = client.get("/openapi.json").json()["paths"]
-        assert not [
-            p for p, r in paths.items() if p.startswith("/api/sessions") and "post" in r
-        ]
+        assert not any(p.startswith("/api/sessions") for p in paths)
         assert "/api/native/list" in paths
 
 
@@ -124,12 +122,9 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
             ).status_code
             == 409
         )
-        assert c.post("/api/sessions", json=target).status_code == 405
+        assert c.get("/api/sessions").status_code == 404
         with psycopg.connect(dsn) as db:
             for table in [
-                "chat_sessions",
-                "chat_messages",
-                "chat_events",
                 "tasks",
                 "task_runs",
                 "native_permits",

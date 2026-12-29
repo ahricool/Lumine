@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import bridge, console, native, projects, sessions
+from . import bridge, console, native, projects
 from .auth import Sessions, User, router
 from .model import Agent
 from .provision import Provisioner
@@ -94,7 +94,6 @@ def create_app(dsn: str = "", agent: Agent | None = None):
     app.include_router(console.router)
     app.include_router(bridge.router)
     app.include_router(projects.router)
-    app.include_router(sessions.router)
     app.include_router(native.router)
 
     @app.exception_handler(KeyError)
@@ -151,7 +150,6 @@ def create_app(dsn: str = "", agent: Agent | None = None):
         user: User,
         state: str = "",
         mode: Literal["direct", "rsi"] | None = None,
-        linked: bool | None = None,
         host: int | None = None,
         agent: int | None = None,
         since: datetime | None = None,
@@ -176,9 +174,6 @@ def create_app(dsn: str = "", agent: Agent | None = None):
                 params.append(
                     "%" + value + "%" if clause.endswith("ilike %s") else value
                 )
-        if linked is not None:
-            conditions.append("(t.body->>'session_id' IS NOT NULL)=%s")
-            params.append(linked)
         if state:
             conditions.append(
                 "(r.state=%s OR (r.state IS NULL AND t.body->>'status'=%s))"
@@ -189,7 +184,6 @@ def create_app(dsn: str = "", agent: Agent | None = None):
             rows = db.execute(
                 f"""SELECT t.id,t.created_at,t.body->>'title' title,t.body->>'status' status,
                 coalesce(t.body->>'mode','rsi') mode,r.state,r.reason,r.id run_id,
-                (t.body->>'session_id')::int session_id,
                 (t.body->>'host_id')::int requested_host_id,(t.body->>'agent_id')::int requested_agent_id,
                 r.host_id actual_host_id,r.agent_id actual_agent_id,
                 coalesce(r.host_id,(t.body->>'host_id')::int) host_id,
