@@ -1,7 +1,7 @@
 import type { Chat } from './types'
 
 // One unsent first message per project, shared by the Agent choices in this tab.
-// The in-memory copy also covers disabled storage or a full browser quota.
+// This buffer only lives for the current login and is never restored from storage.
 const prefix = 'lumine.composer.'
 const local = new Map<string, string>()
 
@@ -10,25 +10,15 @@ export function draftKey(uid: number, chat: Chat) {
 }
 
 export function readDraft(key: string) {
-  if (local.has(key)) return local.get(key)!
-  try {
-    return sessionStorage.getItem(key) ?? ''
-  } catch {
-    return ''
-  }
+  return local.get(key) ?? ''
 }
 
 export function writeDraft(key: string, text: string) {
-  local.set(key, text)
-  try {
-    if (text) sessionStorage.setItem(key, text)
-    else sessionStorage.removeItem(key)
-  } catch {
-    // Do not restore an older value on reload if a larger replacement failed.
-    try { sessionStorage.removeItem(key) } catch {}
-  }
+  if (text) local.set(key, text)
+  else local.delete(key)
 }
 
+// Remove legacy drafts on upgrade too, without touching UI preferences.
 export function clearDrafts() {
   local.clear()
   try {

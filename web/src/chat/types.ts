@@ -34,7 +34,7 @@ export interface ChatMessage {
   created_at: string
 }
 
-// Native conversation state lives in the account-scoped App.
+// The controller owns the live binding. The Worker owns the running CLI.
 export type AgentPrompt = {
   title: string
   detail: string
@@ -48,12 +48,15 @@ export interface Permit {
   directory_id: number
   thread?: string
   review: boolean
+  own: boolean
+  stopping: boolean
   prompt?: AgentPrompt
   elapsed_ms?: number
   remind_after?: number | null
   startedAt?: number
 }
 export type Preview = {
+  truncated?: boolean
   afterId: number
   questions: {
     id: string
@@ -69,6 +72,7 @@ export type Pending = Preview & {
   startedAt: number
   client_id: string
   nativeId?: string
+  detached?: boolean
   prompt?: AgentPrompt
   ready?: boolean
   delivery?: Promise<void>

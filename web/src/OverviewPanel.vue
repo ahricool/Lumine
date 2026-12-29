@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import {
   Activity,
   Check,
@@ -18,7 +18,6 @@ import {
 import { account, request } from './account'
 import { nativeSessions, type Host, type Overview } from './platform'
 import { callLabel, filterPermits, type Directory, type Permit, type View } from './chat/types'
-import { transcriptKey } from './chat/nativeSync'
 
 const props = defineProps<{ data?: Overview; failed: boolean; views: Map<string, View> }>()
 const emit = defineEmits<{
@@ -26,7 +25,6 @@ const emit = defineEmits<{
   workbench: [session?: string, directory?: number, requestId?: string]
   hosts: [target?: number]
 }>()
-const transcripts = inject(transcriptKey)!
 const admin = account.value?.role === 'admin'
 const directories = shallowRef<Directory[] | null>()
 const permits = shallowRef<Permit[] | null>()
@@ -194,8 +192,6 @@ function row(call: Permit) {
   const local =
     canOpen && [...props.views].find(([id, v]) => id.startsWith(prefix) && v.pending?.client_id === call.id)
   const session = local ? local[0] : canOpen && call.thread ? prefix + call.thread : undefined
-  const cached = session && transcripts.get(session)?.session
-  const title = cached && cached.host_id === dir?.host_id && cached.path === dir.path ? cached.title : ''
   const pendingTitle =
     local && local[0].startsWith(prefix + 'new') && !local[1].pending?.command
       ? local[1].pending?.questions[0]?.content.slice(0, 80)
@@ -204,7 +200,7 @@ function row(call: Permit) {
     call,
     session,
     status: requestStatus(call, worker?.online),
-    label: title || pendingTitle || callLabel(call),
+    label: pendingTitle || callLabel(call),
     path: dir?.path,
     directory: dir?.alias || dir?.path.split('/').at(-1) || dir?.path || '目录 #' + call.directory_id,
     host: worker?.host.config.name || '—',

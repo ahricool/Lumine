@@ -8,6 +8,7 @@ import type { Overview } from '../platform'
 import CommandResults from './CommandResults.vue'
 import Message from './Message.vue'
 import TurnTimer from './TurnTimer.vue'
+import { useLiveTurn } from './liveTurn'
 import { continues } from './messageTime'
 import AgentRequest from './AgentRequest.vue'
 import { interruptedSend, reconcile } from './recovery'
@@ -24,7 +25,7 @@ const p = defineProps<{
   threadCreated: (chat: Chat, thread: string) => void
   filtered: boolean
 }>()
-const emit = defineEmits<{ refreshPermits: []; sent: []; new: [Chat]; agent: [number]; changed: [Chat, boolean?]; reset: [] }>()
+const emit = defineEmits<{ refreshPermits: []; sent: []; new: [Chat]; agent: [number]; changed: [Chat]; reset: [] }>()
 const projectKey = draftKey(account.value!.uid, p.target)
 const composing = computed(() => !p.target.thread && !p.view.submittedId && !p.view.pending)
 const welcome = computed(() => composing.value && !p.view.results?.length)
@@ -41,14 +42,45 @@ function input(event: Event) {
 }
 
 const { chat, messages, error, more, paging, busy, sync, older } = useConversation(
-  p.target, p.view, (c, cached) => emit('changed', c, cached),
+  p.target, p.view, (c) => emit('changed', c),
 )
-// A watch snapshot can already contain part of the pending turn. Render
-// that range from one source until the completed native page takes over.
-const preview = computed(() => p.view.pending ?? p.view.finishing)
+const workerMinor = computed(() => {
+  const link = p.data.hosts.find((h) => h.id === p.target.host_id)?.link
+  return link ? Number(link.version.split('.')[1]) : undefined
+})
+const attached = computed(() => {
+  const pending = p.view.pending
+  if (pending && !pending.detached) return
+  const thread = p.target.thread || pending?.nativeId
+  if (thread && p.permit?.own && p.permit.thread === thread) return p.permit
+})
+const supportsPreview = computed(() => (workerMinor.value ?? 0) >= 14)
+const { snapshot, warning } = useLiveTurn(
+  p.target, attached, supportsPreview, () => emit('refreshPermits'),
+)
+// A new native thread may only enter the CLI index when the first turn
+// ends. Keep unrelated read errors, including authorization changes, visible.
+const historyError = computed(() => attached.value && error.value === '原生会话不存在或不属于当前目录'
+  ? '' : error.value)
+const appending = ref(false)
+const running = computed(() => p.view.pending || attached.value)
+const prompt = computed(() => p.view.pending?.prompt ?? attached.value?.prompt)
+function answered(token: string) {
+  if (p.view.pending?.prompt?.token === token) p.view.pending.prompt = undefined
+  emit('refreshPermits')
+}
+watch(() => attached.value?.id, (id, previous) => {
+  if (previous && !id) {
+    sync()
+    emit('sent')
+  }
+})
+// Native history may already contain part of this turn. Display it from
+// exactly one source until the completed native page takes over.
+const preview = computed(() => snapshot.value ?? p.view.pending ?? p.view.finishing)
 const history = computed(() => {
   const turn = preview.value
-  if (!turn || turn.command) return messages.value
+  if (!turn || turn.command || turn.afterId == null) return messages.value
   return messages.value.filter((m) => m.id <= turn.afterId)
 })
 watch([() => p.view.finishing, messages, busy], ([turn, rows, running]) => {
@@ -64,17 +96,15 @@ const composer = ref<HTMLTextAreaElement>()
 const timeline = ref<HTMLElement>()
 const following = ref(true)
 const state = computed(() =>
-  p.view.pending || p.listedRunning ? 'running' : chat.value?.state || 'unknown',
+  running.value || p.listedRunning ? 'running' : chat.value?.state || 'unknown',
 )
-const workerMinor = computed(() => {
-  const link = p.data.hosts.find((h) => h.id === p.target.host_id)?.link
-  return link ? Number(link.version.split('.')[1]) : undefined
-})
 const canAppend = computed(() => (workerMinor.value ?? 0) >= 7)
 const disabled = computed(() => {
   if (p.target.reason || (composing.value && !agentAvailable.value)) return true
+  if (attached.value?.stopping) return true
   const pending = p.view.pending
   if (pending) return pending.command || !canAppend.value || pending.ready === false || !!pending.failure
+  if (attached.value) return !snapshot.value?.ready || appending.value || !!warning.value
   return !!error.value || busy.value || state.value === 'running'
 })
 function resize() {
@@ -90,7 +120,7 @@ const selection = ref(0)
 const menu = ref<HTMLElement>()
 const matches = computed(() => {
   const prefix = p.view.draft.toLowerCase()
-  if (!suggesting.value || disabled.value || p.view.pending || !/^\/[a-z-]*$/.test(prefix)) return []
+  if (!suggesting.value || disabled.value || running.value || !/^\/[a-z-]*$/.test(prefix)) return []
   return Object.entries(commands.value).filter(([name]) => name.startsWith(prefix))
 })
 function suggest() {
@@ -137,7 +167,7 @@ async function send() {
     view.issue = '请在已有会话中压缩上下文'
     return
   }
-  if (command && view.pending) {
+  if (command && running.value) {
     view.issue = '请等待当前回复结束后再发送命令'
     return
   }
@@ -152,6 +182,26 @@ async function send() {
     view.pending.questions.push({ id: clientId(), content, replies: [] })
     deliver(target, view.pending)
     composer.value?.focus()
+    return
+  }
+  if (attached.value) {
+    // Never turn a failed append into a fresh send, even if the CLI finished
+    // between the last preview and this keystroke.
+    appending.value = true
+    try {
+      await request('/native/steer', {
+        ...binding(target), thread: target.thread, client_id: attached.value.id, message_id: clientId(), content,
+      })
+    } catch (e) {
+      view.issue = (e as Error).message
+      if (!view.draft) view.draft = content
+      else (view.recovery ??= []).push(content)
+    } finally {
+      appending.value = false
+      emit('refreshPermits')
+      await nextTick()
+      composer.value?.focus()
+    }
     return
   }
   view.awaitingPage = false
@@ -202,7 +252,7 @@ async function send() {
         view.issue ||= pending.failure || '本轮已结束，部分消息未发出。'
       }
     }
-    if (thread && target.engine === 'codex') {
+    if (thread && target.engine === 'codex' && !pending.detached && mounted) {
       view.finishing = { afterId: pending.afterId, questions: pending.questions, failure: pending.failure }
     }
     view.pending = undefined
@@ -226,10 +276,12 @@ function recover() {
 }
 async function manage() {
   const pending = p.view.pending
-  if (!pending) return
-  pending.ready = false
+  const id = pending?.client_id ?? attached.value?.id
+  if (!id) return
+  if (pending) pending.ready = false
   try {
-    await request('/native/stop', { ...binding(p.target), client_id: pending.client_id })
+    await request('/native/stop', { ...binding(p.target), client_id: id })
+    emit('refreshPermits')
     await sync()
   } catch (e) {
     p.view.issue = (e as Error).message
@@ -347,6 +399,14 @@ watch(
 onBeforeUnmount(() => {
   clearInterval(clock)
   mounted = false
+  p.view.finishing = undefined
+  const pending = p.view.pending
+  if (pending && !pending.command && supportsPreview.value) {
+    // Keep only in-flight input for delivery and failure recovery. Returning
+    // to this view reads progress from the Worker, like a new browser.
+    pending.detached = true
+    for (const question of pending.questions) question.replies = []
+  }
   observer?.disconnect()
   if (timeline.value) p.view.scroll = following.value ? undefined : position()
 })
@@ -357,7 +417,7 @@ defineExpose({ sync, focusAgent })
 </script>
 <template>
   <section class="dialogue" aria-label="对话">
-    <div v-if="error" class="error">{{ error }} <button @click="sync">重试</button></div>
+    <div v-if="historyError" class="error">{{ historyError }} <button @click="sync">重试</button></div>
     <template v-if="chat">
       <div v-if="!composing" class="current">
         <div class="identity">
@@ -392,7 +452,11 @@ defineExpose({ sync, focusAgent })
       <div class="advice" v-if="filtered">
         当前对话在筛选范围外，发送目标不变。<button class="link" @click="emit('reset')">显示当前会话</button>
       </div>
-      <div class="advice" v-if="busy && !preview && !view.awaitingPage">该会话正在执行或等待核对。</div>
+      <div class="advice" v-if="busy && !running && !preview && !view.awaitingPage">该会话正在执行或等待核对。</div>
+      <div v-if="warning" class="advice">{{ warning }}</div>
+      <div v-if="attached && workerMinor !== undefined && workerMinor < 14" class="advice">
+        恢复实时进度和追加消息需手动更新 Worker 至 2.14.0。
+      </div>
       <div v-if="workerMinor !== undefined && workerMinor < 5" class="advice">
         当前 Worker 仍使用旧版工具限制。请管理员更新至 2.5.0 或更高版本，以使用主机上的 Agent 配置。
       </div>
@@ -439,6 +503,7 @@ defineExpose({ sync, focusAgent })
             />
             <CommandResults :rows="results.get(m.id)" />
           </template>
+          <p v-if="attached && !preview" class="live">{{ attached.stopping ? '正在停止…' : '正在执行…' }}</p>
           <template v-if="preview">
             <template v-for="(question, index) in preview.questions" :key="question.id">
               <p class="pending-question">
@@ -453,6 +518,7 @@ defineExpose({ sync, focusAgent })
                 {{ preview.command ? '正在执行命令…' : '等待 Agent 回复…' }}
               </p>
             </template>
+            <small v-if="preview.truncated">进度预览已截断，完成后请查看原生记录。</small>
           </template>
         </div>
       </div>
@@ -467,12 +533,12 @@ defineExpose({ sync, focusAgent })
           <button class="link" :disabled="!!view.draft" @click="recover">取回到空输入框</button>
         </div>
         <AgentRequest
-          v-if="view.pending?.prompt"
-          :key="view.pending.prompt.token"
-          :prompt="view.pending.prompt"
+          v-if="prompt"
+          :key="prompt.token"
+          :prompt="prompt"
           endpoint="/native/answer"
-          :binding="{ ...binding(target), client_id: view.pending.client_id }"
-          @accepted="(token) => { if (view.pending?.prompt?.token === token) view.pending.prompt = undefined }"
+          :binding="{ ...binding(target), client_id: view.pending?.client_id ?? attached?.id }"
+          @accepted="answered"
         >
           <button class="btn push" @click="manage">停止生成</button>
         </AgentRequest>
@@ -494,6 +560,7 @@ defineExpose({ sync, focusAgent })
           </div>
           <textarea
             ref="composer"
+            autocomplete="off"
             aria-autocomplete="list"
             :aria-controls="matches.length ? 'slash-menu' : undefined"
             :aria-activedescendant="matches.length ? 'slash-' + selection : undefined"
@@ -503,23 +570,23 @@ defineExpose({ sync, focusAgent })
             v-model="view.draft"
             rows="1"
             :disabled="disabled"
-            :placeholder="view.pending && canAppend ? '继续输入，Enter 追加消息' : '输入 / 查看命令，Shift + Enter 换行'"
+            :placeholder="running && canAppend ? '继续输入，Enter 追加消息' : '输入 / 查看命令，Shift + Enter 换行'"
             @input="input"
             @keydown="onKey"
           ></textarea>
           <div class="send-row">
-            <small><span v-if="target.thread && !view.pending">主机原生会话 · </span>{{ view.draft.length }} 字符</small>
-            <button v-if="view.pending" class="btn push" @click="manage">
+            <small><span v-if="target.thread && !running">主机原生会话 · </span>{{ view.draft.length }} 字符</small>
+            <button v-if="running" class="btn push" :disabled="attached?.stopping" @click="manage">
               <Square :size="13" />停止生成
             </button>
             <button
-              v-if="!view.pending || (canAppend && !view.pending.command)"
+              v-if="!running || (canAppend && !view.pending?.command)"
               class="btn primary"
-              :class="{ push: !view.pending }"
+              :class="{ push: !running }"
               :disabled="disabled || !view.draft.trim()"
               @click="send"
             >
-              {{ view.pending ? '追加' : '发送' }}<ArrowUp :size="15" />
+              {{ running ? '追加' : '发送' }}<ArrowUp :size="15" />
             </button>
           </div>
         </div>

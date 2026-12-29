@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import DateField from './ui/DateField.vue'
 import AppSelect from './ui/AppSelect.vue'
-import { defineAsyncComponent, provide, reactive, ref, onMounted, onUnmounted, watch } from 'vue'
+import { defineAsyncComponent, reactive, ref, onMounted, onUnmounted, watch } from 'vue'
 import {
   Server,
   LayoutDashboard,
@@ -21,7 +21,6 @@ import NewTask from './NewTask.vue'
 import OverviewPanel from './OverviewPanel.vue'
 import { when, strategies, type Overview } from './platform'
 import type { Chat, Directory, View } from './chat/types'
-import { transcriptKey } from './chat/nativeSync'
 const Studio = defineAsyncComponent(() => import('./chat/Studio.vue'))
 const tabs = [
   { page: 0, title: '总览', icon: LayoutDashboard },
@@ -38,8 +37,6 @@ const directoryId = ref(Number(route.split('.')[0]))
 const views = reactive(new Map<string, View>())
 const lastChats = new Map<number, Chat['id']>()
 if (directoryId.value) lastChats.set(directoryId.value, chatId.value)
-// Session.vue keys App by account. Only unsent first messages use tab storage.
-provide(transcriptKey, new Map())
 const page = ref(initial ? 6 : initialTask ? 3 : 0),
   data = ref<Overview>(),
   error = ref(''),

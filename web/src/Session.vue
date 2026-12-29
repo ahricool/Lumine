@@ -5,6 +5,7 @@ import Login from './Login.vue'
 import { account, auth } from './account'
 import { clearDrafts } from './chat/draft'
 
+clearDrafts()
 watch(() => account.value?.uid, (_, previous) => {
   if (previous !== undefined) clearDrafts()
 })

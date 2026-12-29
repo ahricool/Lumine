@@ -185,7 +185,8 @@ async function checkTimer(page) {
   // "continue", routes "stop" and keeps the same Worker call across reloads.
   const endpoint = '**/api/native/permits'
   const shorten = async (route) => {
-    const response = await route.fetch()
+    // Reload may reset the intercepted read while the original document exits.
+    const response = await route.fetch({ maxRetries: 2 })
     const rows = await response.json()
     for (const row of rows) if (row.remind_after) row.remind_after = 1
     await route.fulfill({ response, json: rows })
@@ -368,6 +369,42 @@ async function checkDisconnect(directory, agent) {
   await page.close()
   console.log('checked native thread recovery, mismatched pages and background drafts')
 }
+async function checkReattach(directory, agent) {
+  const page = await enter(1366, '#sessions')
+  await create(page, directory, agent)
+  let sends = 0
+  page.on('request', (r) => { if (r.url().endsWith('/api/native/send')) sends++ })
+  await composer(page).fill('刷新接入 LAB_ORDER')
+  await composer(page).press('Enter')
+  await expectText(page.locator('.live'), '首次')
+  const id = new URL(page.url()).hash.split('/').at(-1)
+  assert.ok(!id.includes('.new'))
+  const [call] = await get(page, 'native/permits')
+  assert.equal(call.thread, id.split('.').at(-1))
+  const peer = await enter(390, '#sessions/' + id)
+  await expectText(peer.locator('.live'), '首次')
+  await composer(peer).fill('跨页面补充')
+  await btn(peer, '追加').click()
+  await expectText(page.locator('.timeline-chat'), '跨页面补充')
+  await peer.close()
+  await page.reload()
+  await expectText(page.locator('.live').first(), '首次')
+  await expectText(page.locator('.timeline-chat'), '独立进度。')
+  assert.equal((await get(page, 'native/permits'))[0].id, call.id)
+  assert.equal(await page.locator('.permit').count(), 0)
+  assert.equal(await page.evaluate(() => /刷新接入|跨页面补充|独立进度/.test(JSON.stringify([localStorage, sessionStorage]))), false)
+  const second = await enter(390, '#sessions/' + id)
+  await expectText(second.locator('.timeline-chat'), '独立进度。')
+  await composer(page).fill('刷新后补充')
+  await btn(page, '追加').click()
+  await expectText(answer(second), '本轮结论。')
+  await expectText(answer(page), '本轮结论。')
+  assert.equal(await page.locator('.chat-message[data-role="user"]').count(), 3)
+  assert.equal(sends, 1)
+  await second.close()
+  await page.close()
+  console.log('checked first-turn reload, live preview, same-call steering and cross-device handoff')
+}
 async function checkMissingId(directory, otherDirectory, agent, otherAgent) {
   // End a background send before the Worker supplies a native ID. The new
   // composer must not inherit that request or make it impossible to recover.
@@ -447,6 +484,7 @@ try {
   const docs = await add(p, east, 'docs', '部署手册')
   const a = Object.values(east.agents)
   const b = Object.values(west.agents)
+  await checkReattach(docs, a[0])
   await checkDisconnect(docs, a[0])
   await checkMissingId(docs, eastId, a[0], a[1])
   const host = field(p, '工作台主机'),
@@ -530,10 +568,13 @@ try {
   assert.equal(await composer(p).inputValue(), '')
   await directoryButton(p, eastId).click()
   assert.equal(await composer(p).inputValue(), '第二版')
+  assert.equal(await p.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('第二版')), false)
+  await p.evaluate(() => sessionStorage.setItem('lumine.composer.old', 'obsolete'))
   await p.reload()
-  assert.equal(await composer(p).inputValue(), '第二版')
+  assert.equal(await composer(p).inputValue(), '')
+  assert.equal(await p.evaluate(() => sessionStorage.getItem('lumine.composer.old')), null)
   await create(p, eastId, a[0])
-  assert.equal(await composer(p).inputValue(), '第二版')
+  assert.equal(await composer(p).inputValue(), '')
   await composer(p).fill('')
   await p.reload()
   assert.equal(await composer(p).inputValue(), '')
@@ -582,7 +623,7 @@ try {
     }
     return [await select(to), await select(from)]
   }, [eastId, docs, first])
-  assert.deepEqual(visible, [[false, false], [true, true]])
+  assert.deepEqual(visible, [[false, false], [true, false]])
   assert.equal(new URL(p.url()).hash, '#sessions/' + first)
   await expectText(answer(p), 'EAST · app')
   assert.equal(nativeReads, 0)
@@ -599,7 +640,7 @@ try {
   const watching = p.waitForEvent('websocket', (ws) => new URL(ws.url()).searchParams.get('thread') === firstThread)
   await p.reload()
   const transcript = await watching
-  const recovered = p.locator('.permit .agent-prompt')
+  const recovered = p.locator('.dialogue .agent-prompt')
   await expectText(recovered, 'echo hello')
   for (const width of [390, 1366]) {
     await p.setViewportSize({ width, height: 860 })
@@ -695,12 +736,12 @@ try {
     }
     return [await select(first), await select(other)]
   }, [first, other])
-  assert.match(restored[0], /第一条补充 \+ 第二条补充/)
+  assert.doesNotMatch(restored[0], /第一条补充/)
   assert.doesNotMatch(restored[0], /LAB_STALE/)
-  assert.match(restored[1], /LAB_STALE/)
+  assert.doesNotMatch(restored[1], /LAB_STALE/)
   assert.doesNotMatch(restored[1], /第一条补充/)
   assert.equal(await btn(p, '复制回复').count(), 0)
-  console.log('checked instant message restoration before network responses')
+  console.log('checked inactive transcripts are released before network responses')
   const search = p.getByPlaceholder('搜索会话')
   await search.fill(marker)
   await sessionButton(p, other).waitFor({ state: 'hidden' })
@@ -733,9 +774,11 @@ try {
   await currentRow.tap()
   await observer.waitForURL(url + '/#sessions/' + first)
   await expectText(observer.locator('.current .badge'), '运行中')
-  await expectText(observer.locator('.dialogue .advice'), '该会话正在执行或等待核对')
-  await expectText(observer.locator('.permit'), '停止该调用')
-  assert.ok(await composer(observer).isDisabled())
+  await expectText(observer.locator('.live'), '读取项目文件中')
+  await expectText(observer.locator('.pending-question').last(), '停止前已送到进程')
+  assert.equal(await observer.locator('.permit').count(), 0)
+  assert.ok(await composer(observer).isEnabled())
+  await btn(observer, '追加').waitFor()
   await capture(observer, 390, '-running')
   await btn(observer, '展开会话').click()
   await expectText(sessionButton(observer, first), '运行中')
@@ -788,14 +831,14 @@ try {
   await sessionButton(p, first).click()
   const resumed = p.waitForEvent('websocket', (socket) => {
     const params = new URL(socket.url()).searchParams
-    return params.get('thread') === other.split('.').at(-1) && params.has('known')
+    return params.get('thread') === other.split('.').at(-1) && !params.has('known')
   })
   await sessionButton(p, other).click()
   await resumed
   await expectText(timeline, '早期消息 0')
   assert.ok(Math.abs((await timeline.evaluate((el) => el.scrollTop)) - 110) < 2)
-  assert.equal(nativeReads, readCount)
-  console.log('checked relative times, grouped replies, cached history and reading position')
+  assert.ok(nativeReads > readCount)
+  console.log('checked relative times, grouped replies, re-read history and reading position')
   assert.equal((await p.request.get(url + '/api/sessions')).status(), 404)
   assert.equal((await get(p, 'tasks')).tasks.length, 0)
   await create(p, docs, a[0])
@@ -803,7 +846,8 @@ try {
   await composer(p).press('Enter')
   await expectText(p.locator('.live'), '读取项目文件中')
   assert.equal(await chosenTitle.innerText(), '第一个新对话 LAB_STEER')
-  const pendingId = new URL(p.url()).hash.split('/').at(-1)
+  const pendingHash = new URL(p.url()).hash
+  const pendingId = await p.locator('.chosen .session-open').getAttribute('data-session-id')
   await create(p, docs, a[0])
   assert.notEqual(new URL(p.url()).hash.split('/').at(-1), pendingId)
   const completedId = await send(p, '第二个新对话')
@@ -812,7 +856,8 @@ try {
   await btn(p, '总览').click()
   await p.locator('button.request-row').click()
   await composer(p).waitFor()
-  assert.equal(new URL(p.url()).hash, '#sessions/' + pendingId)
+  assert.equal(new URL(p.url()).hash, pendingHash)
+  assert.equal(await p.locator('.chosen .session-open').getAttribute('data-session-id'), pendingId)
   await expectText(p.locator('.live'), '读取项目文件中')
   await btn(p, '停止生成').click()
   await expectText(p.locator('.input-area'), '已停止')
