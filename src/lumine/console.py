@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -171,6 +172,8 @@ def configure(request, user, table, body, key):
             ).fetchone()
             if not old:
                 raise HTTPException(404, "资源不存在")
+        if body.archived and (not old or old["config"]["enabled"] or body.enabled):
+            raise ValueError("请先停用主机，再归档")
         if (body.runtime == "api") != (body.transport == "http"):
             raise ValueError("Runtime 与连接方式不匹配")
         if (
@@ -258,15 +261,29 @@ async def ssh_key(user: Admin, body: provision.Target):
     return await provision.inspect_key(body)
 
 
+class UninstallRequest(BaseModel):
+    updated_at: datetime
+
+
+@router.post("/hosts/{key}/disable", status_code=202)
+def disable_worker(request: Request, user: Admin, key: int, body: UninstallRequest):
+    with request.app.state.store.session() as db:
+        guard_admin(db, user)
+        provision.disable(db, key, body.updated_at)
+        audit(db, user, "hosts.uninstall", key)
+    return {"ok": True}
+
+
 class DeployRequest(BaseModel):
     target: str
+    reinstall: bool = False
 
 
 @router.post("/hosts/{key}/deploy", status_code=202)
 def deploy_worker(request: Request, user: Admin, key: int, body: DeployRequest):
     with request.app.state.store.session() as db:
         guard_admin(db, user)
-        provision.enqueue(db, key, body.target)
+        provision.enqueue(db, key, body.target, reinstall=body.reinstall)
         audit(db, user, "hosts.deploy", key, {"target": body.target})
     return {"ok": True}
 

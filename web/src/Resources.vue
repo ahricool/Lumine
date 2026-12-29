@@ -88,6 +88,10 @@ const deploymentStates = {
   connecting: '等待回连',
   ready: '已部署',
   failed: '部署失败',
+  uninstall_queued: '等待卸载',
+  uninstalling: '正在卸载',
+  uninstall_failed: '卸载失败',
+  uninstalled: '已卸载',
 }
 const managed = ref(true)
 const sshPassword = ref('')
@@ -113,17 +117,58 @@ function inspectKey() {
     fingerprint.value = result.fingerprint
   })
 }
-async function deploy(host: Host) {
+function removing(host: Host) {
+  return ['uninstall_queued', 'uninstalling'].includes(host.deployment?.state ?? '')
+}
+function hostStatus(host: Host) {
+  if (removing(host)) return '停用中'
+  if (host.deployment?.state === 'uninstall_failed') return '卸载失败'
+  if (!host.config.enabled) return '已停用'
+  if (host.config.maintenance) return '维护中'
+  if (!host.config.accepting) return '停止接单'
+  return host.online ? '在线' : '离线'
+}
+function toggleLabel(host: Host) {
+  if (removing(host)) return '卸载中'
+  if (host.deployment?.state === 'uninstall_failed') return '重试卸载'
+  if (host.config.enabled) return '停用'
+  return host.deployment && !canArchive(host) ? '卸载 Worker' : '启用'
+}
+function canArchive(host: Host) {
+  return !host.config.enabled && (!host.deployment || host.deployment.state === 'uninstalled')
+}
+async function toggleHost(host: Host) {
+  const { config, deployment } = host
+  if (!deployment) {
+    if (config.transport === 'worker' && config.enabled &&
+      !(await confirmation.value?.ask('停用接入', config.name + ' 的 Worker 由你自行部署。停用只会断开连接，请在执行机上手动停止并卸载 Worker。'))) return
+    save({ ...config, enabled: !config.enabled }, host.id)
+    return
+  }
+  if (deployment.state === 'uninstalled') return deploy(host, true)
+  if (!(await confirmation.value?.ask(
+    '停用并卸载',
+    '将停止 ' + config.name + ' 上的 Worker，删除 ' + deployment.username +
+      ' 账号下的 ~/svr/Lumine_work 安装目录、日志和回连凭据。保留主机设置、项目和原生会话。重新启用需安装 Worker。',
+  ))) return
+  perform(async () => {
+    await request('/hosts/' + host.id + '/disable', { updated_at: deployment.updated_at })
+    message.value = config.name + ' · 已提交卸载，请在主机卡片查看结果'
+  })
+}
+async function deploy(host: Host, reinstall = false) {
   const target = host.deployment!.target
   if (
     !(await confirmation.value?.ask(
-      '部署并重启',
-      '将 ' + host.config.name + ' 的 Worker 部署到 ' + target.slice(0, 10) + '，并重启进程？',
+      reinstall ? '启用并安装' : '部署并重启',
+      reinstall
+        ? '将启用 ' + host.config.name + '，使用已保存的 SSH 设置安装 Worker ' + target.slice(0, 10) + '。'
+        : '将 ' + host.config.name + ' 的 Worker 部署到 ' + target.slice(0, 10) + '，并重启进程？',
     ))
   )
     return
   perform(async () => {
-    await request('/hosts/' + host.id + '/deploy', { target })
+    await request('/hosts/' + host.id + '/deploy', { target, reinstall })
     message.value = host.config.name + ' · 已加入部署队列'
   })
 }
@@ -236,18 +281,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         <h2>{{ x.config.name }}</h2>
         <span class="muted">#{{ x.id }}</span
         ><span class="badge push" :class="{ ok: x.online && x.config.enabled }"
-          ><i />{{
-            !x.config.enabled
-              ? '已停用'
-              : x.config.maintenance
-                ? '维护中'
-                : !x.config.accepting
-                  ? '停止接单'
-                  : x.online
-                    ? '在线'
-                    : '离线'
-          }}</span
-        >
+          ><i />{{ hostStatus(x) }}</span>
       </div>
       <p>
         {{ x.config.transport.toUpperCase() }}
@@ -303,8 +337,9 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
       </details>
       <div v-if="admin && x.deployment" class="resource">
         <div class="row">
-          <b>{{ deploymentStates[x.deployment.state] }}</b>
-          <span class="badge" v-if="x.deployment.outdated">有更新</span>
+          <b v-if="!x.config.enabled && ['ready', 'failed'].includes(x.deployment.state)">未核实卸载状态</b>
+          <b v-else>{{ deploymentStates[x.deployment.state] }}</b>
+          <span class="badge" v-if="x.config.enabled && x.deployment.outdated">有更新</span>
           <button
             class="push"
             v-if="!archived && x.config.enabled"
@@ -324,11 +359,12 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
           >Worker {{ x.deployment.current?.slice(0, 10) || '—' }} · 后端
           {{ x.deployment.target.slice(0, 10) || '版本未知' }}</small
         >
-        <p v-if="x.deployment.outdated && !x.deploying">
+        <p v-if="x.config.enabled && x.deployment.outdated && !x.deploying">
           版本不一致，请手动更新至后端对应的提交（Worker {{ x.deployment.expected_version }}）。
         </p>
         <p v-if="x.deployment.error" class="negative">{{ x.deployment.error }}</p>
-        <p v-if="x.used || x.held">运行和待核对调用结束后可部署。</p>
+        <p v-if="x.used || x.held || x.active">请先停止接单，等待运行结束并核对未知调用后再部署或卸载。</p>
+        <p v-else-if="!archived && !canArchive(x) && !removing(x)">归档前需先停用主机并完成卸载。</p>
       </div>
       <p v-if="x.health.warning" class="negative">{{ x.health.warning }}</p>
       <p class="negative" v-if="x.health.error">{{ x.health.error }}</p>
@@ -363,20 +399,23 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         <button class="link" @click="emit('filter', x.id, false, '')">查看任务</button>
       </details>
       <div class="row controls" v-if="admin">
-        <button :disabled="busy" @click="edit(x.id)"><Pencil :size="14" />编辑</button
+        <button :disabled="busy || removing(x)" @click="edit(x.id)"><Pencil :size="14" />编辑</button
         ><template v-if="!archived">
-          <button class="link" :disabled="busy" @click="probe(x)"><Activity :size="15" />测试连接</button>
-          <button :disabled="busy" @click="save({ ...x.config, enabled: !x.config.enabled }, x.id)">
-            {{ x.config.enabled ? '停用' : '启用' }}
+          <button class="link" :disabled="busy || !x.config.enabled" @click="probe(x)"><Activity :size="15" />测试连接</button>
+          <button
+            :disabled="busy || removing(x) || x.deploying || !!x.used || !!x.held || !!x.active"
+            @click="toggleHost(x)"
+          >
+            {{ toggleLabel(x) }}
           </button>
-          <button :disabled="busy" @click="save({ ...x.config, maintenance: !x.config.maintenance }, x.id)">
+          <button :disabled="busy || removing(x)" @click="save({ ...x.config, maintenance: !x.config.maintenance }, x.id)">
             {{ x.config.maintenance ? '结束维护' : '维护' }}
           </button>
-          <button :disabled="busy" @click="save({ ...x.config, accepting: !x.config.accepting }, x.id)">
+          <button :disabled="busy || removing(x)" @click="save({ ...x.config, accepting: !x.config.accepting }, x.id)">
             {{ x.config.accepting ? '停止接单' : '恢复接单' }}
           </button></template
         >
-        <button :disabled="busy" @click="save({ ...x.config, archived: !archived }, x.id)">
+        <button :disabled="busy || (!archived && !canArchive(x))" @click="save({ ...x.config, archived: !archived }, x.id)">
           {{ archived ? '恢复' : '归档' }}
         </button>
       </div>
@@ -413,7 +452,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         /></label>
       </div>
       <template v-if="automatic">
-        <small>主机自身也需添加。SSH 仅用于部署，任务通过 WebSocket 执行。版本变化后由管理员手动更新。</small>
+        <small>主机自身也需添加。SSH 用于部署和卸载，任务通过 WebSocket 执行。版本变化后由管理员手动更新。</small>
         <div class="row address">
           <label
             >SSH 地址<input

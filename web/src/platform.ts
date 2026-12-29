@@ -47,7 +47,9 @@ export type Host = {
     fingerprint: string
     origin: string
     codex_path: string
+    updated_at: string
     state: 'queued' | 'deploying' | 'connecting' | 'ready' | 'failed'
+      | 'uninstall_queued' | 'uninstalling' | 'uninstall_failed' | 'uninstalled'
     current?: string
     target: string
     outdated: boolean
