@@ -105,3 +105,17 @@ export function clientId() {
     .join('')
     .replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, '$1-$2-$3-$4-$5')
 }
+
+// Successful streams can finish after their Conversation unmounts. Keep
+// their IDs until both the displayed rows and any older poll are retired.
+export function filterPermits(views: Map<string, View>, rows: Permit[], hidePending: boolean) {
+  const hidden = new Set<string>()
+  for (const view of views.values()) {
+    view.completedCalls?.forEach((id) => hidden.add(id))
+    if (hidePending && view.pending) hidden.add(view.pending.client_id)
+  }
+  return rows.filter((call) => call.review || !hidden.has(call.id))
+}
+export function callLabel(call: Permit) {
+  return call.thread ? '会话 ' + call.thread.slice(-8) : '请求 ' + call.id.slice(-8)
+}

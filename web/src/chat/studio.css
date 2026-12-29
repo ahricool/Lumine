@@ -30,6 +30,9 @@ main.wrap.studio {
   overflow-y: auto;
   flex-shrink: 0;
 }
+.permit.targeted {
+  outline: 2px solid var(--brand);
+}
 .permit .agent-prompt {
   flex: 1 0 100%;
   min-width: 0;

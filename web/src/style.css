@@ -859,9 +859,6 @@ form .btn.primary {
   align-items: start;
   gap: 20px;
 }
-.dashboard {
-  grid-template-columns: 1.13fr 1fr;
-}
 .columns > *,
 .cards > * {
   min-width: 0;
@@ -911,32 +908,12 @@ small {
   padding-bottom: 0;
 }
 .controls button:hover,
-.activity:hover,
 .task-list:hover {
   color: var(--brand);
   background: rgb(var(--brand-rgb) / 3%);
 }
-.activity {
-  display: grid;
-  grid-template-columns: 10px minmax(0, 1fr) auto;
-  width: 100%;
-  text-align: left;
-  gap: 10px;
-  align-items: center;
-}
-.dashboard h2 {
-  font-size: 17px;
-}
-.dashboard .row + .activity,
 .timeline {
   margin-top: 16px;
-}
-.dot {
-  background: var(--brand);
-  width: 6px;
-  height: 6px;
-  border-radius: 7px;
-  box-shadow: 0 0 0 4px var(--brand-soft);
 }
 .truncate {
   overflow: hidden;
@@ -1051,8 +1028,7 @@ nav {
     gap: 4px;
   }
   .columns,
-  .cards,
-  .dashboard {
+  .cards {
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
   }
@@ -1138,12 +1114,6 @@ nav {
   height: 17px;
   accent-color: var(--brand);
 }
-details .resource.link {
-  display: block;
-  width: 100%;
-  text-align: left;
-}
-
 .fingerprint {
   margin: 12px 0;
   gap: 6px 12px;

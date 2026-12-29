@@ -36,7 +36,44 @@ try {
       await click('登录')
       await wait('运行总览')
       await wait('实时在线')
+      await wait('当前没有未结束的工作台请求。')
+      assert.doesNotMatch(await page.locator('main').innerText(), /累计用量|今日完成|今日失败|最近活动|在途调用/)
+      const east = page.locator('article.machine').filter({ hasText: 'EAST' })
+      await east.getByText('在线', { exact: true }).waitFor()
       await capture('overview')
+      await click('主机详情', east)
+      assert.match(await page.locator('article:focus').innerText(), /EAST/)
+      await click('总览')
+      await wait('当前没有未结束的工作台请求。')
+
+      // Fail the next permit read. Missing data must not be presented as idle.
+      await page.route('**/api/native/permits', (route) => route.fulfill({ status: 503 }), { times: 1 })
+      await click('刷新')
+      await page.getByText(/工作台请求读取失败/).waitFor()
+      assert.doesNotMatch(await page.locator('.requests').innerText(), /没有未结束/)
+      await click('重试', page.locator('.requests'))
+      await wait('当前没有未结束的工作台请求。')
+      // A missing sample, a valid zero and a stale heartbeat are different states.
+      const samples = async (route) => {
+        const response = await route.fetch()
+        const data = await response.json()
+        const host = (name) => data.hosts.find((h) => h.config.name === name)
+        host('EAST').health.cpu = 0
+        delete host('EAST').health.memory_used
+        host('WEST').link = null
+        host('WEST').health.cpu = 99
+        await route.fulfill({ response, json: data })
+      }
+      await page.route('**/api/overview', samples)
+      await click('刷新')
+      const west = page.locator('article.machine').filter({ hasText: 'WEST' })
+      await west.getByText('离线', { exact: true }).waitFor()
+      assert.equal(await west.locator('.gauge').count(), 0)
+      assert.equal(await east.locator('.gauge').count(), 1)
+      assert.match(await east.locator('.gauge').innerText(), /0\.0%/)
+      await page.unroute('**/api/overview', samples)
+      await click('刷新')
+      await west.getByText('在线', { exact: true }).waitFor()
       const main = await page.locator('main.wrap').boundingBox()
       const bar = page.locator('header .bar')
       const overviewBar = await bar.boundingBox()
