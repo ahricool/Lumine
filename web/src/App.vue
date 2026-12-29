@@ -123,6 +123,7 @@ function previousChat(d: Directory, agent?: number | '') {
   return id
 }
 function selectChat(session: string, directory = directoryId.value) {
+  permitTarget.value = undefined
   if (directory && session) lastChats.set(directory, session)
   chatId.value = session
   directoryId.value = directory

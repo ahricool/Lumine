@@ -110,13 +110,21 @@ export function clientId() {
     .replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, '$1-$2-$3-$4-$5')
 }
 
+// A first turn can already have a native thread while its local view is
+// still keyed by the temporary composer ID.
+export function pendingView(views: Map<string, View>, call: Permit) {
+  const prefix = call.directory_id + '.' + call.agent_id + '.'
+  for (const entry of views) {
+    if (entry[0].startsWith(prefix) && entry[1].pending?.client_id === call.id) return entry
+  }
+}
+
 // Successful streams can finish after their Conversation unmounts. Keep
 // their IDs until both the displayed rows and any older poll are retired.
-export function filterPermits(views: Map<string, View>, rows: Permit[], hidePending: boolean) {
+export function filterPermits(views: Map<string, View>, rows: Permit[]) {
   const hidden = new Set<string>()
   for (const view of views.values()) {
     view.completedCalls?.forEach((id) => hidden.add(id))
-    if (hidePending && view.pending) hidden.add(view.pending.client_id)
   }
   return rows.filter((call) => call.review || !hidden.has(call.id))
 }

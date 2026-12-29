@@ -25,7 +25,7 @@ import DirectoryEditor from './DirectoryEditor.vue'
 import Conversation from './Conversation.vue'
 import AgentRequest from './AgentRequest.vue'
 import type { Permit } from './types'
-import { filterPermits, callLabel, active, clientId, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
+import { filterPermits, pendingView, callLabel, active, clientId, label, uncertain, retryable, type Chat, type Directory, type View } from './types'
 import { subscribe, type NativeIndex } from './nativeSync'
 import { useDirectoryDrag } from './useDirectoryDrag'
 import './studio.css'
@@ -249,9 +249,13 @@ async function loadDirs() {
 }
 const permits = ref<Permit[]>([])
 const visiblePermits = computed(() => {
-  const rows = filterPermits(p.views, permits.value, true).filter(
-    (call) => call.review || !call.own || call.id !== currentPermit.value?.id || !nativeTarget.value,
-  )
+  // Ordinary background calls belong in the overview. A selected conversation
+  // already renders its own prompt and controls inside the dialogue.
+  const rows = filterPermits(p.views, permits.value).filter((call) => {
+    if (call.review) return true
+    if (!call.prompt && call.id !== p.permitTarget) return false
+    return !call.own || call.id !== currentPermit.value?.id || (!nativeTarget.value && !loading.value)
+  })
   return p.permitTarget ? rows.sort((a, b) => Number(b.id === p.permitTarget) - Number(a.id === p.permitTarget)) : rows
 })
 let permitsTicket = 0
@@ -270,7 +274,7 @@ async function loadPermits() {
   for (const row of rows) {
     if (row.elapsed_ms !== undefined) row.startedAt = now - row.elapsed_ms
   }
-  permits.value = filterPermits(p.views, rows, false)
+  permits.value = filterPermits(p.views, rows)
   for (const view of p.views.values()) {
     view.completedCalls?.clear()
     const pending = view.pending
@@ -284,7 +288,7 @@ async function loadPermits() {
 // concurrent turn's clock just because it uses the same directory and CLI.
 const currentPermit = computed(() => {
   const pending = p.views.get(p.chatId)?.pending
-  return filterPermits(p.views, permits.value, false).find((call) =>
+  return filterPermits(p.views, permits.value).find((call) =>
     !call.review && (pending
       ? call.id === pending.client_id
       : call.thread && p.chatId === [call.directory_id, call.agent_id, call.thread].join('.')),
@@ -303,6 +307,11 @@ watch(() => p.views.get(p.chatId)?.pending?.nativeId, (thread, previous) => {
   if (suffix.startsWith('new')) history.replaceState(null, '', '#sessions/' + [dir, id, thread].join('.'))
   loadPermits()
 }, { immediate: true })
+function openPermit(call: Permit) {
+  const local = pendingView(p.views, call)
+  const id = local?.[0] ?? [call.directory_id, call.agent_id, call.thread].join('.')
+  emit('select', id, call.directory_id)
+}
 async function release(call: Permit) {
   const action = call.review
     ? `已核实${callLabel(call)} 的进程已终止、文件及费用无误？确认后不会自动重试。`
@@ -564,7 +573,11 @@ async function switchAgent(id: number) {
   await nextTick()
   chatPanel.value?.focusAgent()
 }
+function resumePermits() {
+  if (!document.hidden) loadPermits()
+}
 onMounted(() => {
+  document.addEventListener('visibilitychange', resumePermits)
   loadDirs()
   media.addEventListener('change', resize)
   loadPermits()
@@ -576,6 +589,7 @@ onMounted(() => {
   }, 5000)
 })
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', resumePermits)
   ++permitsTicket
   clearInterval(poll)
   closeIndexes()
@@ -625,14 +639,17 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
       <button class="link standalone" @click="startRsi"><Workflow :size="16" />独立 RSI</button>
     </div>
     <div v-if="error" class="error">{{ error }}<button @click="refresh">刷新</button></div>
-    <div :class="[call.review ? 'error' : 'advice', 'permit', { targeted: call.id === permitTarget }]" v-for="call in visiblePermits" :key="call.id">
-      {{ findAgent(call.agent_id) }} ·
-      {{ directories.find((d) => d.id === call.directory_id)?.path || '目录 #' + call.directory_id }} ·
-      <button v-if="call.thread && call.own && !call.review" class="link"
-        @click="emit('select', [call.directory_id, call.agent_id, call.thread].join('.'), call.directory_id)"
-      >{{ callLabel(call) }}</button>
-      <span v-else>{{ callLabel(call) }}</span> ·
-      {{ call.review ? '上次调用结果待核对' : '执行中' }}
+    <div v-for="call in visiblePermits" :key="call.id" class="permit"
+      :class="{ error: call.review, targeted: call.id === permitTarget }">
+      <span class="permit-label">
+        {{ findAgent(call.agent_id) }} ·
+        {{ directories.find((d) => d.id === call.directory_id)?.path || '目录 #' + call.directory_id }} ·
+        <button v-if="call.thread && call.own && !call.review" class="link"
+          @click="openPermit(call)"
+        >{{ callLabel(call) }}</button>
+        <span v-else>{{ callLabel(call) }}</span> ·
+        {{ call.review ? '上次调用结果待核对' : call.prompt ? '待答复' : call.stopping ? '正在停止' : '执行中' }}
+      </span>
       <AgentRequest
         v-if="call.prompt"
         :key="call.prompt.token"
