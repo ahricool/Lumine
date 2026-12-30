@@ -555,6 +555,7 @@ function begin(current?: Chat) {
     const [dir, , suffix] = key.split('.')
     if (Number(dir) === d.id && suffix.startsWith('new') && !view.submittedId && !view.pending) {
       view.results = undefined
+      view.selection = undefined
       view.issue = ''
     }
   }

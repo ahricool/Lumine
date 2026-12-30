@@ -11,6 +11,9 @@ def output(**fields):
 
 
 def stream():
+    if sys.argv[1:] == ["models"]:
+        print("gemini-high\tGemini (High)\ngemini-low\tGemini (Low)\nplan\tPlan")
+        return
     if "--version" in sys.argv:
         print("2.1.337")
         return
@@ -34,9 +37,20 @@ def stream():
             output(id=init["id"], result={"protocolVersion": 1})
             start = json.loads(input())
             key = start["params"].get("sessionId", key)
+            options = [
+                {
+                    "id": "model",
+                    "currentValue": "plan",
+                    "options": [{"value": "gemini"}, {"value": "plan"}],
+                },
+            ]
             output(
                 id=start["id"],
-                result={"sessionId": key, "models": {"currentModelId": "agy-test"}},
+                result={
+                    "sessionId": key,
+                    "configOptions": options,
+                    "models": {"currentModelId": "agy-test"},
+                },
             )
             if start["method"] == "session/load":
                 output(
@@ -50,11 +64,62 @@ def stream():
                     },
                 )
             call = json.loads(input())
+            while call["method"] == "session/set_config_option":
+                params = call["params"]
+                assert params["sessionId"] == key
+                if params["configId"] == "model":
+                    options[0]["currentValue"] = params["value"]
+                    options.append(
+                        {
+                            "id": "thought_level",
+                            "currentValue": "high",
+                            "options": [{"value": "high"}, {"value": "low"}],
+                        }
+                    )
+                else:
+                    assert params["configId"] == "thought_level"
+                    options[1]["currentValue"] = params["value"]
+                output(id=call["id"], result={"configOptions": options})
+                call = json.loads(input())
             prompt = call["params"]["prompt"][0]["text"]
+            if prompt == "LAB_MODELS":
+                assert [o["currentValue"] for o in options] == ["gemini", "low"]
         else:
             if "--resume" in sys.argv:
                 key = sys.argv[sys.argv.index("--resume") + 1]
-            prompt = json.loads(input())["message"]["content"]
+            payload = json.loads(input())
+            if payload["type"] == "control_request":
+                assert payload["request"]["subtype"] == "initialize"
+                output(
+                    type="control_response",
+                    response={
+                        "request_id": "initialize",
+                        "subtype": "success",
+                        "response": {
+                            "models": [
+                                {
+                                    "value": "opus",
+                                    "displayName": "Test Opus",
+                                    "supportedEffortLevels": ["high"],
+                                    "supportsFastMode": True,
+                                }
+                            ],
+                            "fast_mode_state": "on"
+                            if "--settings" in sys.argv and not Path("no-fast").exists()
+                            else "off",
+                        },
+                    },
+                )
+                if "--no-session-persistence" in sys.argv:
+                    return
+                payload = json.loads(input())
+            prompt = payload["message"]["content"]
+            if prompt == "LAB_MODELS":
+                assert sys.argv[sys.argv.index("--model") + 1] == "opus"
+                assert sys.argv[sys.argv.index("--effort") + 1] == "high"
+                assert json.loads(sys.argv[sys.argv.index("--settings") + 1]) == {
+                    "fastMode": True
+                }
             output(
                 type="system",
                 subtype="init",

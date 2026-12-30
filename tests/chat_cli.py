@@ -80,6 +80,21 @@ def app_server():
         method = req.get("method")
         if method == "initialize":
             send(id=req["id"], result={"userAgent": "codex/0.179.0"})
+        elif method == "model/list":
+            send(
+                id=req["id"],
+                result={
+                    "data": [
+                        {
+                            "model": "lab-model",
+                            "displayName": "Lab",
+                            "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                            "serviceTiers": [{"id": "priority"}],
+                        },
+                        {"model": "lab-basic", "displayName": "Basic"},
+                    ]
+                },
+            )
         elif method == "thread/list":
             paths = req["params"]["cwd"]
             rows = [json.loads(f.read_text()) for f in store.glob("*.json")]
@@ -159,6 +174,14 @@ def app_server():
             )
         elif method == "turn/start":
             prompt = req["params"]["input"][0]["text"]
+            if prompt == "UNIQUE_NATIVE_TEXT":
+                assert req["params"]["model"] == "lab-model"
+                assert req["params"]["effort"] == "high"
+                assert req["params"]["serviceTier"] == "priority"
+            if prompt == "second":
+                assert not {"model", "effort", "serviceTier"}.intersection(
+                    req["params"]
+                )
             send(id=req["id"], result={"turn": {"id": TURN, "status": "inProgress"}})
             assert native
             if "LAB_ORDER" in prompt:

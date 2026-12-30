@@ -12,7 +12,7 @@ const props = defineProps<{
   required?: boolean
 }>()
 const model = defineModel<Value>()
-const emit = defineEmits<{ change: [] }>()
+const emit = defineEmits<{ change: []; open: [] }>()
 const { id, trigger, panel, expanded, toggle, close, position } = usePopover()
 const selected = computed(() => props.options.findIndex((o) => o.value === model.value))
 const cursor = ref(-1)
@@ -33,7 +33,9 @@ function highlight(i: number) {
 }
 watch(expanded, (open) => {
   search = ''
-  if (open) highlight(enabled.value.includes(selected.value) ? selected.value : (enabled.value[0] ?? -1))
+  if (!open) return
+  emit('open')
+  highlight(enabled.value.includes(selected.value) ? selected.value : (enabled.value[0] ?? -1))
 })
 watch(
   () => props.options,

@@ -77,7 +77,9 @@ export type Pending = Preview & {
   ready?: boolean
   delivery?: Promise<void>
 }
+export type ModelChoice = { model: string; effort: string | null; fast: boolean | null }
 export type View = {
+  selection?: ModelChoice | null
   results?: { id: string; command: string; content: string; after: number; time: string }[]
   draft: string
   submittedId?: string
