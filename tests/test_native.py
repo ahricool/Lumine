@@ -85,9 +85,30 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
         )
         assert "转发容量" in oversized["error"]
         assert not c.get("/api/native/permits").json()
+        models = post("native/models", **target)["models"]
+        assert models[0]["fast"] and models[0]["efforts"] == ["high"]
+        assert not post("native/list", **target)["sessions"]
+        selection = {"model": "lab-model", "effort": "high", "fast": True}
+        for invalid in (
+            {"model": "missing"},
+            {"model": "lab-basic", "fast": True},
+            {"model": "lab-model", "effort": "unknown"},
+        ):
+            assert "error" in post(
+                "native/send",
+                **target,
+                client_id=str(uuid4()),
+                content="invalid",
+                selection=invalid,
+            )
+        assert not c.get("/api/native/permits").json()
         token = str(uuid4())
         first = post(
-            "native/send", **target, client_id=token, content="UNIQUE_NATIVE_TEXT"
+            "native/send",
+            **target,
+            client_id=token,
+            content="UNIQUE_NATIVE_TEXT",
+            selection=selection,
         )
         assert "thread" in first, first
         assert "error" in post(
@@ -101,7 +122,19 @@ def test_native_controller_and_outbound_worker(dsn, tmp_path, monkeypatch):
             "UNIQUE_NATIVE_TEXT",
             "读取项目文件中…\n\nreadback",
         ]
-        second = post("native/send", **chosen, client_id=str(uuid4()), content="second")
+        assert post("native/preference", **chosen)["selection"] == selection
+        assert (
+            post("native/preference", **target, thread=str(uuid4()))["selection"]
+            is None
+        )
+        second = post(
+            "native/send",
+            **chosen,
+            client_id=str(uuid4()),
+            content="second",
+            selection=None,
+        )
+        assert post("native/preference", **chosen)["selection"] is None
         assert second == first
         two = post("native/read", **chosen, revision=one["session"]["revision"])
         assert len(two["messages"]) == 4

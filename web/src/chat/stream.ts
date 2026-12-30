@@ -41,7 +41,7 @@ function interrupted(): never {
   throw new StreamInterrupted()
 }
 
-export async function sendNative(chat: Chat, pending: Pending) {
+export async function sendNative(chat: Chat, pending: Pending, selection?: View['selection']) {
   const uid = account.value!.uid
   const res = await fetch('/api/native/send', {
     method: 'POST',
@@ -49,6 +49,7 @@ export async function sendNative(chat: Chat, pending: Pending) {
     body: JSON.stringify({
       ...binding(chat),
       thread: chat.thread,
+      selection,
       client_id: pending.client_id,
       content: pending.questions[0].content,
     }),

@@ -7,6 +7,7 @@ import type { Overview } from '../platform'
 
 import CommandResults from './CommandResults.vue'
 import Message from './Message.vue'
+import ModelControls from './ModelControls.vue'
 import TurnTimer from './TurnTimer.vue'
 import { useLiveTurn } from './liveTurn'
 import { continues } from './messageTime'
@@ -48,6 +49,23 @@ const workerMinor = computed(() => {
   const link = p.data.hosts.find((h) => h.id === p.target.host_id)?.link
   return link ? Number(link.version.split('.')[1]) : undefined
 })
+const supportsModels = computed(() => (workerMinor.value ?? 0) >= 15)
+const readingPreference = ref(false)
+watch(supportsModels, async (enabled, _, cleanup) => {
+  const { view, target } = p
+  if (!enabled || !target.thread || view.selection !== undefined) return
+  let active = true
+  cleanup(() => { active = false; readingPreference.value = false })
+  readingPreference.value = true
+  try {
+    const result = await request('/native/preference', { ...binding(target), thread: target.thread })
+    if (active) view.selection = result.selection
+  } catch {
+    if (active) view.issue = '未能读取模型偏好，本次将跟随主机设置。'
+  } finally {
+    if (active) readingPreference.value = false
+  }
+}, { immediate: true })
 const attached = computed(() => {
   const pending = p.view.pending
   if (pending && !pending.detached) return
@@ -105,7 +123,7 @@ const disabled = computed(() => {
   const pending = p.view.pending
   if (pending) return pending.command || !canAppend.value || pending.ready === false || !!pending.failure
   if (attached.value) return !snapshot.value?.ready || appending.value || !!warning.value
-  return !!error.value || busy.value || state.value === 'running'
+  return (supportsModels.value && readingPreference.value) || !!error.value || busy.value || state.value === 'running'
 })
 function resize() {
   const el = composer.value
@@ -217,7 +235,7 @@ async function send() {
   let thread: string | undefined
   let disconnected = false
   try {
-    const reply = await sendNative(target, pending)
+    const reply = await sendNative(target, pending, command || !supportsModels.value ? undefined : view.selection)
     // Only a terminal success supersedes the last busy snapshot. The input
     // remains locked by busy until the native page itself has caught up.
     view.completedCalls ??= new Set()
@@ -575,6 +593,13 @@ defineExpose({ sync, focusAgent })
             @keydown="onKey"
           ></textarea>
           <div class="send-row">
+            <ModelControls
+              v-if="supportsModels"
+              v-show="!running"
+              v-model="view.selection"
+              :target="target"
+              :disabled="!!disabled || !!running"
+            />
             <small><span v-if="target.thread && !running">主机原生会话 · </span>{{ view.draft.length }} 字符</small>
             <button v-if="running" class="btn push" :disabled="attached?.stopping" @click="manage">
               <Square :size="13" />停止生成
@@ -831,7 +856,8 @@ textarea {
 .send-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 8px;
 }
 .send-row small {

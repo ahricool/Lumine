@@ -34,7 +34,15 @@ class Read(Target):
     revision: str = Field("", max_length=150)
 
 
+class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    model: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/+@\[\]-]{0,149}$")
+    effort: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+    fast: bool | None = None
+
+
 class Send(Target):
+    selection: Selection | None = None
     thread: UUID | None = None
     content: str = Field(min_length=1)
     client_id: UUID
@@ -187,7 +195,7 @@ def bind_thread(store, uid, body, link, thread):
             raise ValueError("无法关联原生会话，请核对调用记录")
 
 
-def permit(db, uid, d, body, link, reminder):
+def permit(db, uid, d, body, link, reminder, selection):
     host = d["host_id"]
     cfg = d["config"]
     if (
@@ -218,8 +226,8 @@ def permit(db, uid, d, body, link, reminder):
     ).fetchone():
         raise ValueError("该请求已提交，请刷新原生记录核对结果")
     db.execute(
-        """INSERT INTO native_permits(id,owner_id,host_id,agent_id,directory_id,engine,thread,link,expires,remind_after)
-       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,now()+make_interval(secs=>%s),%s)""",
+        """INSERT INTO native_permits(id,owner_id,host_id,agent_id,directory_id,engine,thread,link,expires,remind_after,selection)
+       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,now()+make_interval(secs=>%s),%s,%s)""",
         (
             body.client_id,
             uid,
@@ -231,6 +239,7 @@ def permit(db, uid, d, body, link, reminder):
             link,
             d["spec"]["seconds"] + 20,
             reminder,
+            selection,
         ),
     )
     audit(db, {"uid": uid}, "native.send", host, {"request": str(body.client_id)})
@@ -241,6 +250,9 @@ def prepare(store, uid, body, op):
         if op == "send":
             db.execute("SELECT pg_advisory_xact_lock(70701)")
         d, link = target(db, uid, body)
+        wants_models = op == "models" or isinstance(body, Send) and body.selection
+        if wants_models and d["worker_minor"] < 15:
+            raise ValueError("模型选择需要管理员手动更新 Worker 至 2.15.0 或更高版本")
         if op == "preview" and d["worker_minor"] < 14:
             raise ValueError("实时进度恢复需要 Worker 2.14.0 或更高版本")
         if op in ("answer", "steer", "preview") and not can_control(
@@ -256,6 +268,8 @@ def prepare(store, uid, body, op):
                 body.content,
                 getattr(body, "thread", None),
             )
+            if command and getattr(body, "selection", None):
+                raise ValueError("斜杠命令不能附带模型设置")
             if command and op == "steer":
                 raise ValueError("请等待当前回复结束后再发送命令")
             if command and d["worker_minor"] < 9:
@@ -267,7 +281,15 @@ def prepare(store, uid, body, op):
             # Only supervised 2.11+ Workers accept an open-ended native turn.
             seconds = d["spec"]["seconds"]
             reminder = seconds if d["supervised"] and d["worker_minor"] >= 11 else None
-            permit(db, uid, d, body, link, reminder)
+            # SQL NULL leaves preferences alone. An empty object restores CLI defaults.
+            selection = None
+            if (
+                not command
+                and "selection" in body.model_fields_set
+                and d["worker_minor"] >= 15
+            ):
+                selection = Jsonb(body.selection.model_dump() if body.selection else {})
+            permit(db, uid, d, body, link, reminder, selection)
             timeout = None if reminder is not None else seconds
         packet = dict(
             type=f"native_{op}" if op in ("answer", "steer") else "native",
@@ -298,6 +320,32 @@ def prepare(store, uid, body, op):
                     int(latest["last_id"]) if latest and latest["last_id"] else None
                 )
         return link, d["route"], d["supervised"], packet
+
+
+def remember_selection(db, row, thread):
+    if row["selection"] is None:
+        return
+    key = row["owner_id"], row["directory_id"], row["agent_id"], thread
+    if row["selection"]:
+        # Unbinding an Agent while the CLI starts must not break its receipt.
+        if not db.execute(
+            """SELECT 1 FROM directory_agents WHERE directory_id=%s AND agent_id=%s
+               FOR KEY SHARE""",
+            (row["directory_id"], row["agent_id"]),
+        ).fetchone():
+            return
+        db.execute(
+            """INSERT INTO native_model_preferences VALUES (%s,%s,%s,%s,%s)
+               ON CONFLICT (owner_id,directory_id,agent_id,thread)
+               DO UPDATE SET selection=excluded.selection""",
+            (*key, Jsonb(row["selection"])),
+        )
+    else:
+        db.execute(
+            """DELETE FROM native_model_preferences
+               WHERE owner_id=%s AND directory_id=%s AND agent_id=%s AND thread=%s""",
+            key,
+        )
 
 
 def record(link, msg):
@@ -335,6 +383,20 @@ def record(link, msg):
             db.execute(
                 "UPDATE native_permits SET thread=%s WHERE id=%s", (thread, row["id"])
             )
+        # On reconnect the terminal receipt may be the first one we see.
+        if (
+            thread
+            and row["selection"] is not None
+            and (
+                data.get("kind") == "ready"
+                or data.get("thread")
+                and not data.get("error")
+            )
+        ):
+            remember_selection(db, row, thread)
+            db.execute(
+                "UPDATE native_permits SET selection=NULL WHERE id=%s", (row["id"],)
+            )
         if "prompt" in data:
             db.execute(
                 "UPDATE native_permits SET prompt=%s WHERE id=%s",
@@ -358,6 +420,14 @@ def record(link, msg):
 def finish(store, uid, body, link, outcome):
     if isinstance(body, Send):
         with store.session() as db:
+            if outcome.get("thread"):
+                row = db.execute(
+                    """SELECT * FROM native_permits WHERE id=%s AND link=%s
+                       AND owner_id=%s AND rpc_id IS NULL FOR UPDATE""",
+                    (body.client_id, link, uid),
+                ).fetchone()
+                if row:
+                    remember_selection(db, row, outcome["thread"])
             native_cache.invalidate(db, body, outcome.get("thread") or body.thread)
             db.execute(
                 (
@@ -654,6 +724,23 @@ async def http_page(store, uid, body, prefer_cache):
         if (not row or row["due"]) and await refresh(store, uid, body) is not None:
             continue
         await asyncio.sleep(0.25)
+
+
+@router.post("/models")
+async def models(request: Request, user: User, body: Target):
+    return await exchange(request.app.state.store, user["uid"], body, "models")
+
+
+@router.post("/preference")
+def preference(request: Request, user: User, body: Read):
+    with request.app.state.store.session() as db:
+        target(db, user["uid"], body)
+        row = db.execute(
+            """SELECT selection FROM native_model_preferences
+               WHERE owner_id=%s AND directory_id=%s AND agent_id=%s AND thread=%s""",
+            (user["uid"], body.directory_id, body.agent_id, body.thread),
+        ).fetchone()
+        return {"selection": row["selection"] if row else None}
 
 
 @router.post("/list")

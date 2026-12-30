@@ -464,7 +464,7 @@ async def codex(request, key, work):
     )
     try:
         await turn.request_rpc(
-            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.14.0"}}
+            1, "initialize", {"clientInfo": {"name": "lumine", "version": "2.15.0"}}
         )
         await turn.send(method="initialized")
         cursor = None
@@ -654,6 +654,12 @@ async def perform(msg, path, stop, emit, executing):
     if engine not in ("agy", "claude", "codex"):
         raise ProjectError("未知 CLI")
     request = dict(msg, path=cli_turn.binary(engine, path), native=True)
+    if request["op"] == "models":
+        turn = native_turn.NativeTurn(request, None)
+        await project_codex.run_turn(turn, stop)
+        if not turn.models:
+            raise ProjectError("未取得模型列表，请检查主机 CLI 版本和登录状态")
+        return {"models": turn.models}
     if request["op"] == "send":
         try:
             request["slash"] = slash.parse(

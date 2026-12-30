@@ -8,9 +8,10 @@ from contextlib import ExitStack
 from uuid import UUID
 
 if __package__:
-    from . import project_codex, slash
+    from . import model_options, project_codex, slash
     from .project_tools import ProjectError, terminate
 else:
+    import model_options
     import project_codex
     import slash
     from project_tools import ProjectError, terminate
@@ -112,6 +113,13 @@ class NativeTurn(project_codex.Transport):
     def __init__(self, request, emit):
         super().__init__(request, emit)
         self.slash = request.get("slash")
+        self.discover = request.get("op") == "models"
+        self.selection = (
+            request.get("selection")
+            if not self.slash and request.get("op") == "send"
+            else None
+        )
+        self.models = []
         self.auto_edit = bool(
             self.project
             and self.project.write
@@ -349,12 +357,17 @@ class NativeTurn(project_codex.Transport):
                 "clientInfo": {
                     "name": "lumine",
                     "title": "Lumine",
-                    "version": "2.14.0",
+                    "version": "2.15.0",
                 },
                 "capabilities": {"experimentalApi": True},
             },
         )
         await self.send(method="initialized")
+        if self.discover or self.selection:
+            self.models = await model_options.codex(self)
+            if self.discover:
+                return
+            model_options.validate(self.selection, self.models)
         if self.slash == "/usage":
             self.final = await slash.codex_usage(self)
             return
@@ -388,6 +401,12 @@ class NativeTurn(project_codex.Transport):
         sandbox = thread.get("sandbox") or {}
         profile = thread.get("activePermissionProfile") or {}
         overrides = {}
+        if choice := self.selection:
+            overrides["model"] = choice["model"]
+            if choice.get("effort"):
+                overrides["effort"] = choice["effort"]
+            if choice.get("fast") is not None:
+                overrides["serviceTier"] = "priority" if choice["fast"] else "default"
         if (
             self.auto_edit
             and sandbox.get("type") == "readOnly"
@@ -532,6 +551,8 @@ class NativeTurn(project_codex.Transport):
         self.identify(key)
         if self.project:
             self.project.check()
+        if self.selection:
+            await model_options.set_agy(self, key, result, self.selection)
         if self.auto_edit:
             modes = (result or {}).get("modes") or {}
             current = modes.get("currentModeId")
@@ -647,13 +668,30 @@ class NativeTurn(project_codex.Transport):
             if reply.get("request_id") != method:
                 continue
             if reply.get("subtype") != "success":
-                raise ProjectError("Claude Code 无法设置编辑模式，请检查版本和权限")
+                raise ProjectError("Claude Code 无法配置会话，请检查版本和权限")
             return reply.get("response") or {}
 
     async def claude(self):
-        if self.auto_edit:
+        if self.auto_edit or self.discover or self.selection:
             init = await self.claude_control("initialize")
-            if init.get("current_permission_mode") in ("default", "manual"):
+            if self.discover:
+                self.models = model_options.claude(init)
+                return
+            if self.selection:
+                model_options.validate(self.selection, model_options.claude(init))
+                if (
+                    self.selection.get("fast") is False
+                    and init.get("fast_mode_state") != "off"
+                ):
+                    raise ProjectError("Claude Code 未确认标准速度，请检查主机设置")
+                if self.selection.get("fast") and init.get("fast_mode_state") != "on":
+                    raise ProjectError(
+                        "Claude Code 未启用 Fast，请检查账号或关闭 Fast 后重试"
+                    )
+            if self.auto_edit and init.get("current_permission_mode") in (
+                "default",
+                "manual",
+            ):
                 await self.claude_control("set_permission_mode", mode="acceptEdits")
         compacted = False
         self.sent = True
@@ -729,10 +767,21 @@ class NativeTurn(project_codex.Transport):
             )
             if standalone:
                 args = self.agy_args()
-            if engine == "claude" and self.slash and self.slash != "/compact":
+            if engine == "agy" and self.discover:
+                args = [self.request["path"], "models"]
+            if engine == "claude" and self.selection:
+                args.extend(model_options.claude_args(self.selection))
+            if engine == "claude" and (
+                self.discover or (self.slash and self.slash != "/compact")
+            ):
                 args.append("--no-session-persistence")
             self.proc = await project_codex.spawn(args, self.cwd)
             try:
+                if self.discover and engine == "agy":
+                    raw, _ = await self.proc.communicate()
+                    if not self.proc.returncode:
+                        self.models = model_options.agy(raw.decode())
+                    return
                 if standalone:
                     self.sent = self.slash == "/compact"
                     await self.agy_command()

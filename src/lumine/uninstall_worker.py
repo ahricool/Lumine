@@ -91,6 +91,7 @@ def check_contents(root, data, config_exists):
             "cli_turn.py",
             "native_cli.py",
             "native_turn.py",
+            "model_options.py",
             "slash.py",
         }
         for release in releases.iterdir():
