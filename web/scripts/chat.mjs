@@ -28,6 +28,15 @@ const get = async (page, path) => {
   assert.ok(res.ok(), path)
   return res.json()
 }
+async function checkAction(page, name) {
+  const row = page.locator('.send-row')
+  const action = btn(row, name)
+  await action.waitFor()
+  assert.equal(await row.getByRole('button').count(), 1)
+  assert.equal(await action.innerText(), '')
+  assert.equal(await action.getAttribute('title'), name)
+  assert.equal(await action.locator('svg').count(), 1)
+}
 async function expectText(locator, text) {
   for (let n = 0; n < 100; n++) {
     if ((await locator.count()) && (await locator.innerText()).includes(text)) return
@@ -587,6 +596,11 @@ try {
   await effort.press('Enter')
   assert.equal(await effort.getAttribute('data-value'), 'high')
   await choose(speed, true)
+  const selectors = p.locator('.agent-choices label, .model-controls .field-select')
+  assert.equal(await selectors.count(), a.length + 3)
+  assert.ok(await selectors.evaluateAll((els) => els.every((el) => getComputedStyle(el).borderWidth === '0px')))
+  await checkAction(p, '发送')
+  assert.ok(await btn(p, '发送').isDisabled())
   for (const width of [390, 1366]) {
     await p.setViewportSize({ width, height: 860 })
     await speed.click()
@@ -844,7 +858,10 @@ try {
   await expectText(sessionButton(p, first), '运行中')
   await expectText(sessionButton(p, other), '已完成')
   await composer(p).fill('停止前已送到进程')
-  await composer(p).press('Enter')
+  await checkAction(p, '追加')
+  // The second click lands where Stop just replaced Append.
+  await btn(p, '追加').dblclick()
+  await checkAction(p, '停止生成')
   await expectText(p.locator('.pending-question').last(), '已发送')
   const observer = await enter(390)
   const currentRow = observer.locator('button.request-row').filter({ hasText: first.slice(-8) })
@@ -859,7 +876,13 @@ try {
   await expectText(observer.locator('.pending-question').last(), '停止前已送到进程')
   assert.equal(await observer.locator('.permit').count(), 0)
   assert.ok(await composer(observer).isEnabled())
-  await btn(observer, '追加').waitFor()
+  await checkAction(observer, '停止生成')
+  await composer(observer).fill('待追加')
+  await checkAction(observer, '追加')
+  await composer(observer).fill('  ')
+  await composer(observer).press('Enter')
+  await checkAction(observer, '停止生成')
+  await composer(observer).fill('')
   await capture(observer, 390, '-running')
   await btn(observer, '展开会话').click()
   await expectText(sessionButton(observer, first), '运行中')
@@ -1172,7 +1195,9 @@ try {
   await composer(mobile).press('Enter')
   await expectText(mobile.locator('.live'), '读取项目文件中')
   await composer(mobile).fill('手机补充')
-  await btn(mobile, '追加').click()
+  await checkAction(mobile, '追加')
+  await btn(mobile, '追加').tap()
+  await checkAction(mobile, '停止生成')
   await capture(mobile, 390, '-steer')
   await composer(mobile).fill('继续')
   await composer(mobile).press('Enter')

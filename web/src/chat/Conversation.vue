@@ -125,6 +125,11 @@ const disabled = computed(() => {
   if (attached.value) return !snapshot.value?.ready || appending.value || !!warning.value
   return (supportsModels.value && readingPreference.value) || !!error.value || busy.value || state.value === 'running'
 })
+const hasContent = computed(() => !!p.view.draft.trim())
+const showStop = computed(() => !!running.value && !hasContent.value)
+const actionLabel = computed(() => showStop.value ? '停止生成' : running.value ? '追加' : '发送')
+// Keep a blocked draft editable so it can be cleared to reveal Stop.
+const inputDisabled = computed(() => disabled.value && !(running.value && p.view.draft))
 function resize() {
   const el = composer.value
   if (el) {
@@ -304,6 +309,12 @@ async function manage() {
   } catch (e) {
     p.view.issue = (e as Error).message
   }
+}
+function onAction(event: MouseEvent) {
+  // A double-click on Send or Append must not also activate the new Stop button.
+  if (event.detail > 1) return
+  if (showStop.value) manage()
+  else send()
 }
 function onKey(e: KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229 || e.shiftKey) return
@@ -558,7 +569,12 @@ defineExpose({ sync, focusAgent })
           :binding="{ ...binding(target), client_id: view.pending?.client_id ?? attached?.id }"
           @accepted="answered"
         >
-          <button class="btn push" @click="manage">停止生成</button>
+          <button
+            class="btn push composer-action" aria-label="停止生成" title="停止生成"
+            :disabled="attached?.stopping" @click="manage"
+          >
+            <Square :size="14" fill="currentColor" aria-hidden="true" />
+          </button>
         </AgentRequest>
         <div v-else class="composer">
           <div v-if="matches.length" id="slash-menu" ref="menu" class="slash-menu" role="listbox" aria-label="命令建议">
@@ -587,7 +603,7 @@ defineExpose({ sync, focusAgent })
             aria-label="输入消息"
             v-model="view.draft"
             rows="1"
-            :disabled="disabled"
+            :disabled="inputDisabled"
             :placeholder="running && canAppend ? '继续输入，Enter 追加消息' : '输入 / 查看命令，Shift + Enter 换行'"
             @input="input"
             @keydown="onKey"
@@ -601,17 +617,16 @@ defineExpose({ sync, focusAgent })
               :disabled="!!disabled || !!running"
             />
             <small><span v-if="target.thread && !running">主机原生会话 · </span>{{ view.draft.length }} 字符</small>
-            <button v-if="running" class="btn push" :disabled="attached?.stopping" @click="manage">
-              <Square :size="13" />停止生成
-            </button>
             <button
-              v-if="!running || (canAppend && !view.pending?.command)"
-              class="btn primary"
-              :class="{ push: !running }"
-              :disabled="disabled || !view.draft.trim()"
-              @click="send"
+              :key="actionLabel"
+              class="btn primary push composer-action"
+              :aria-label="actionLabel"
+              :title="actionLabel"
+              :disabled="showStop ? attached?.stopping : disabled || !hasContent"
+              @click="onAction"
             >
-              {{ running ? '追加' : '发送' }}<ArrowUp :size="15" />
+              <Square v-if="showStop" :size="14" fill="currentColor" aria-hidden="true" />
+              <ArrowUp v-else :size="20" aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -742,7 +757,6 @@ defineExpose({ sync, focusAgent })
 .agent-choices label {
   min-height: var(--field-height);
   padding: 6px 12px;
-  border: 1px solid var(--control-line);
   border-radius: var(--field-radius);
   cursor: pointer;
 }
@@ -754,11 +768,10 @@ defineExpose({ sync, focusAgent })
   outline-offset: 2px;
 }
 .agent-choices label:has(:enabled):hover {
-  border-color: var(--brand);
+  background: var(--subtle);
 }
 .agent-choices label:has(:checked) {
   color: var(--brand);
-  border-color: var(--brand);
   background: var(--brand-soft);
 }
 .agent-choices label:has(:disabled) {
@@ -864,8 +877,13 @@ textarea {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.send-row .btn {
-  flex-shrink: 0;
+.composer-action {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
 }
 .jump {
   position: absolute;
