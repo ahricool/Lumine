@@ -238,10 +238,13 @@ function connect() {
 async function refresh() {
   const current = ++seq
   try {
-    const result = await request('/overview')
+    const result: Overview = await request('/overview')
     if (current !== seq) return
     overviewFailed.value = false
     data.value = result
+    const f = filters.value
+    if (f.host && !result.hosts.some((h) => String(h.id) === f.host)) f.host = ''
+    if (f.agent && !result.agents.some((a) => String(a.id) === f.agent)) f.agent = ''
     error.value = ''
     if (!stream) connect()
     else online.value = stream.readyState === EventSource.OPEN

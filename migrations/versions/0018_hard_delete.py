@@ -42,11 +42,22 @@ def upgrade():
                 UNION SELECT id FROM tasks WHERE body->>'host_id'=ANY(host_ids::text[])
                     OR body->>'agent_id'=ANY(agent_ids::text[])
                     OR body->>'directory_id'=ANY(directory_ids::text[])
-                -- Older implicit ENV tasks have no resource fields before
-                -- enqueue. Match only the default Agent's signed requests.
-                UNION SELECT id FROM tasks WHERE body->>'strategy' IS NULL
+                -- Fall back to ENV only without explicit binding evidence.
+                -- 0005 may have added a synthetic Run with no resources.
+                UNION SELECT t.id FROM tasks t WHERE body->>'strategy' IS NULL
                     AND body->>'signature' IS NOT NULL AND body->>'agent_id' IS NULL
-                    AND body->>'host_id' IS NULL
+                    AND body->>'host_id' IS NULL AND body->>'directory_id' IS NULL
+                    AND NOT EXISTS (
+                        SELECT FROM task_runs r WHERE r.task_id=t.id AND (
+                            r.host_id IS NOT NULL OR r.agent_id IS NOT NULL
+                            OR r.requirements->>'host_id' IS NOT NULL
+                            OR r.requirements->>'agent_id' IS NOT NULL
+                            OR r.requirements->>'directory_id' IS NOT NULL
+                            OR EXISTS (SELECT FROM run_allocations WHERE run_id=r.id)
+                            OR EXISTS (SELECT FROM usage_records WHERE run_id=r.id
+                                AND (host_id IS NOT NULL OR agent_id IS NOT NULL))
+                        )
+                    )
                     AND EXISTS (SELECT FROM scheduler_settings WHERE default_agent=ANY(agent_ids))
                 UNION SELECT task_id FROM task_runs WHERE host_id=ANY(host_ids) OR agent_id=ANY(agent_ids)
                     OR requirements->>'host_id'=ANY(host_ids::text[])
@@ -75,6 +86,15 @@ def upgrade():
             OR (action LIKE 'native.%' AND (target=ANY(host_ids)
                 OR details->>'directory_id'=ANY(directory_ids::text[])
                 OR details->>'agent_id'=ANY(agent_ids::text[])));
+        -- A surviving directory may have shared an archived Agent.
+        IF cardinality(agent_ids)>0 THEN
+            UPDATE audit_logs SET details=jsonb_set(details, '{agents}', (
+                SELECT coalesce(jsonb_agg(item ORDER BY ord), '[]'::jsonb)
+                FROM jsonb_array_elements(details->'agents') WITH ORDINALITY AS ids(item,ord)
+                WHERE item::text <> ALL(agent_ids::text[])
+            )) WHERE action LIKE 'directories.%' AND jsonb_typeof(details->'agents')='array'
+                AND EXISTS (SELECT FROM unnest(agent_ids) a(id) WHERE details->'agents' @> to_jsonb(a.id));
+        END IF;
         DELETE FROM worker_requests WHERE run_id=ANY(run_ids);
         DELETE FROM run_allocations WHERE run_id=ANY(run_ids);
         DELETE FROM run_events WHERE task_id=ANY(task_ids) OR run_id=ANY(run_ids);
@@ -91,8 +111,13 @@ def upgrade():
                 AND (c.path=d.path OR c.result->>'path'=d.path);
         DELETE FROM work_directories WHERE id=ANY(directory_ids);
         UPDATE workspaces SET host_id=NULL WHERE host_id=ANY(host_ids);
-        UPDATE scheduler_settings SET default_agent=NULL,seed_default=false
-            WHERE default_agent=ANY(agent_ids);
+        -- The control center retired implicit SSH automatically. Removing
+        -- it must not prevent first-time setup of a different HTTP provider.
+        UPDATE scheduler_settings SET default_agent=NULL,seed_default=EXISTS (
+            SELECT FROM agents a JOIN hosts h ON h.id=a.host_id
+            WHERE a.id=default_agent AND h.config->>'reference'='ENV'
+                AND h.config->>'transport'='ssh'
+        ) WHERE default_agent=ANY(agent_ids);
         DELETE FROM agents WHERE id=ANY(agent_ids);
         DELETE FROM worker_links WHERE host_id=ANY(host_ids);
         DELETE FROM worker_deployments WHERE host_id=ANY(host_ids);

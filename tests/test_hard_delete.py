@@ -7,6 +7,9 @@ from fastapi.testclient import TestClient
 from test_runner import Fake
 
 from lumine.api import create_app
+from lumine.model import Agent
+from lumine.resources import seed
+from lumine.store import Store
 from lumine.users import hash_password
 
 
@@ -50,7 +53,7 @@ def test_upgrade_purges_only_archived_resources(empty_dsn, migration):
         INSERT INTO audit_logs(actor,action,target,details) VALUES
             (1,'hosts.archive',1,'{}'),(1,'agents.update',2,'{}'),(1,'native.send',1,'{}'),
             (1,'calls.confirm',NULL,'{"run_id":4}'),(1,'directories.update',3,'{}'),
-            (1,'users.update',1,'{}'),(1,'directories.create',2,'{"archived":false}'),
+            (1,'users.update',1,'{}'),(1,'directories.create',2,'{"archived":false,"agents":[2,3]}'),
             (1,'native.send',2,'{"directory_id":2,"agent_id":3}');
         """)
     with pytest.raises(Exception, match="核对未知调用"):
@@ -83,6 +86,9 @@ def test_upgrade_purges_only_archived_resources(empty_dsn, migration):
             assert db.execute(f"SELECT task_id FROM {table}").fetchall() == [("keep",)]
         for table in ("artifacts", "usage_records"):
             assert db.execute(f"SELECT run_id FROM {table}").fetchall() == [(5,)]
+        assert db.execute(
+            "SELECT details FROM audit_logs WHERE action='directories.create'"
+        ).fetchone() == ({"agents": [3]},)
         assert db.execute("SELECT action FROM audit_logs ORDER BY id").fetchall() == [
             ("users.update",),
             ("directories.create",),
@@ -148,3 +154,38 @@ def test_permanent_task_and_host_deletion(dsn):
     with TestClient(create_app(dsn, Fake())), psycopg.connect(dsn) as db:
         for table in ("hosts", "agents", "tasks", "audit_logs"):
             assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+
+
+def test_default_purge_respects_explicit_run_bindings(dsn):
+    with psycopg.connect(dsn) as db:
+        db.execute("""
+        INSERT INTO hosts(config) VALUES ('{}'), ('{}');
+        INSERT INTO agents(host_id,config) VALUES (1,'{}'),(2,'{}');
+        UPDATE scheduler_settings SET default_agent=1;
+        INSERT INTO tasks(id,owner_id,body)
+            VALUES ('bound',1,'{"signature":"model"}'),('legacy',1,'{"signature":"model"}');
+        INSERT INTO task_runs(task_id,owner_id,state,priority,requirements,ended_at)
+            VALUES ('bound',1,'completed',1,'{"agent_id":2}',now()),
+                   ('legacy',1,'interrupted',1,'{}',now());
+        INSERT INTO artifacts(run_id,content) VALUES (1,'keep');
+        SELECT purge_records(host_ids => ARRAY[1]);
+        """)
+        assert db.execute("SELECT id FROM tasks").fetchall() == [("bound",)]
+        assert db.execute("SELECT content FROM artifacts").fetchall() == [("keep",)]
+
+
+def test_upgrade_retired_ssh_allows_new_api_default(empty_dsn, migration):
+    command.upgrade(migration, "0017_native_models")
+    with psycopg.connect(empty_dsn) as db:
+        db.execute("""
+        INSERT INTO hosts(config) VALUES ('{"archived":true,"transport":"ssh","reference":"ENV"}');
+        INSERT INTO agents(host_id,config) VALUES (1,'{}');
+        UPDATE scheduler_settings SET default_agent=1;
+        """)
+    command.upgrade(migration, "head")
+    agent = Agent(api=("https://example.invalid", "example", "test"))
+    seed(Store(empty_dsn), agent, control_center=True)
+    with psycopg.connect(empty_dsn) as db:
+        assert db.execute("SELECT id,config->>'transport' FROM hosts").fetchall() == [
+            (2, "http")
+        ]

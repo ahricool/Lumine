@@ -207,6 +207,14 @@ try {
         )
         assert.match(await page.locator('details[open]').last().innerText(), /已提交检查点.*32 tokens/)
         await click('显示整个任务')
+        // Another client deletes the task while this tab is disconnected.
+        await page.context().setOffline(true)
+        await wait('实时连接中断，正在重新连接…')
+        assert.equal((await peer.delete(path)).status(), 200)
+        await page.context().setOffline(false)
+        await page.getByText(/任务不存在/).waitFor()
+        assert.equal(await page.getByRole('heading', { name }).count(), 0)
+        assert.equal(await btn('删除任务').count(), 0)
         await click('总览')
       } finally {
         await peer.dispose()
@@ -256,6 +264,11 @@ try {
       await click('保存', dialog)
       await click('停用', host)
       await click('停用接入', dialog)
+      await btn('启用', host).waitFor()
+      await click('任务中心')
+      await label('主机筛选').click()
+      await page.getByRole('option', { name: '测试节点' + suffix }).click()
+      await click('主机')
       // An isolated managed card exercises the destructive action without
       // contacting a real host. SSH removal is covered in test_provision.py.
       let removed = false
@@ -284,6 +297,9 @@ try {
       await click('删除主机', host)
       await click('永久删除主机', dialog)
       await host.waitFor({ state: 'hidden' })
+      await click('任务中心')
+      assert.equal(await label('主机筛选').innerText(), '全部主机')
+      await click('主机')
       const managed = page.locator('article').filter({ hasText: '测试卸载' })
       await click('停用', managed)
       assert.match(await dialog.innerText(), /Lumine_work/)
