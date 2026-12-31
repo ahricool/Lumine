@@ -116,6 +116,8 @@ class Runner:
                 ssh = self.agent.ssh
                 task["pin"] = [digest([ssh.host, ssh.port]), digest(ssh.host_key)]
         with self.store.session() as db:
+            # Pin JSON resource references until the task is visible to deletion.
+            db.execute("SELECT pg_advisory_xact_lock_shared(70701)")
             user = db.execute(
                 "SELECT id,role,enabled FROM users WHERE id=%s", (uid,)
             ).fetchone()

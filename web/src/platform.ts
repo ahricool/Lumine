@@ -4,7 +4,6 @@ export interface Config {
   description: string
   tags: string[]
   enabled: boolean
-  archived: boolean
   shared: boolean
   users: number[]
 }

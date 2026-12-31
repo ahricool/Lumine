@@ -2,8 +2,8 @@
 import ConfirmDialog from './ui/ConfirmDialog.vue'
 import AppSelect from './ui/AppSelect.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ChevronLeft, Play, Pause, Square, History, Radio } from 'lucide-vue-next'
-import { request } from './account'
+import { ChevronLeft, Play, Pause, Square, Trash2, History, Radio } from 'lucide-vue-next'
+import { ApiError, request } from './account'
 import { when, kind, fmt, type Activity, type Details, type Overview, type Run } from './platform'
 import Rsi from './Rsi.vue'
 import AgentRequest from './chat/AgentRequest.vue'
@@ -90,6 +90,15 @@ async function pages<T extends { id: number }>(type: string, size: number, after
 function merge<T extends { id: number }>(old: T[], fresh: T[]) {
   return [...new Map([...old, ...fresh].map((x) => [x.id, x])).values()].sort((a, b) => b.id - a.id)
 }
+function showError(e: unknown) {
+  if (e instanceof ApiError && e.status === 404) {
+    // The task may have been removed by another client while disconnected.
+    task.value = undefined
+    runs.value = []
+    events.value = []
+  }
+  error.value = (e as Error).message
+}
 let loadFailed = false
 let refreshing = false,
   pending = false,
@@ -120,7 +129,7 @@ async function load() {
     } while (pending)
   } catch (e) {
     loadFailed = true
-    error.value = (e as Error).message
+    showError(e)
   } finally {
     refreshing = false
   }
@@ -139,9 +148,25 @@ async function older(type: 'runs' | 'events') {
       events.value = merge(result as Activity[], events.value)
     }
   } catch (e) {
-    error.value = (e as Error).message
+    showError(e)
   } finally {
     paging = false
+  }
+}
+async function remove() {
+  if (!task.value || busy.value || !(await confirmation.value?.ask(
+    '永久删除任务',
+    '将删除「' + task.value.title + '」及全部运行记录、调用明细、探索历史和产物。此操作无法撤销。',
+  ))) return
+  busy.value = true
+  try {
+    await request(path, undefined, 'DELETE')
+    emit('refresh')
+    emit('back')
+  } catch (e) {
+    showError(e)
+  } finally {
+    busy.value = false
   }
 }
 async function act(action: string) {
@@ -169,7 +194,7 @@ async function act(action: string) {
     emit('refresh')
     await load()
   } catch (e) {
-    error.value = (e as Error).message
+    showError(e)
     await load()
   } finally {
     busy.value = false
@@ -247,6 +272,14 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
           @click="act('cancel')"
         >
           <Square :size="13" />取消
+        </button>
+        <button
+          v-if="!uncertain && !['queued', 'assigned', 'starting', 'running', 'pausing', 'cancelling'].includes(task.state)"
+          class="btn negative"
+          :disabled="busy"
+          @click="remove"
+        >
+          <Trash2 :size="15" />删除任务
         </button>
       </div>
     </div>

@@ -37,7 +37,6 @@ const project = computed(() => directories.value.find((d) => d.id === f.value.di
 const projectHost = computed(() => p.data.hosts.find((h) => h.id === project.value?.host_id))
 const candidates = computed(() =>
   p.data.agents.filter((a) =>
-    !a.config.archived &&
     (!f.value.host_id || a.host_id === f.value.host_id) &&
     (!project.value || project.value.agent_ids.includes(a.id)),
   ),
@@ -182,7 +181,6 @@ defineExpose({ show })
             :options="[
               { value: null, label: '自动选择主机' },
               ...data.hosts
-                .filter((h) => !h.config.archived)
                 .map((h) => ({ value: h.id, label: h.config.name + ' · ' + (h.online ? '在线' : '离线') })),
             ]"
         /></label>

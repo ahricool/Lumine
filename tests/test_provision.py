@@ -103,7 +103,8 @@ def test_deploy_from_console(dsn, sign_in, monkeypatch):
             update = f"/api/hosts?key={host}"
             for enabled in (True, False):
                 direct = {**h["config"], "archived": True, "enabled": enabled}
-                assert (await c.post(update, json=direct)).status_code == 409
+                assert (await c.post(update, json=direct)).status_code == 422
+            assert (await c.delete(f"/api/hosts/{host}")).status_code == 409
             assert (
                 await c.post(update, json=dict(h["config"], enabled=False))
             ).status_code == 409
@@ -135,19 +136,18 @@ def test_deploy_from_console(dsn, sign_in, monkeypatch):
             removal = provision.claim(store)
             assert removal["state"] == "uninstall_queued"
             assert not provision.claim(store)
-            archived = dict(h["config"], enabled=False, archived=True)
-            assert (await c.post(update, json=archived)).status_code == 409
+            delete = f"/api/hosts/{host}"
+            assert (await c.delete(delete)).status_code == 409
             provision.finish(store, removal, "SSH 连接失败")
-            assert (await c.post(update, json=archived)).status_code == 409
+            assert (await c.delete(delete)).status_code == 409
             h = (await c.get("/api/overview")).json()["hosts"][0]
             assert h["deployment"]["state"] == "uninstall_failed"
             retry = {"updated_at": h["deployment"]["updated_at"]}
             assert (await c.post(disable, json=retry)).status_code == 202
             current = provision.claim(store)
             provision.finish(store, removal, None)
-            assert (await c.post(update, json=archived)).status_code == 409
+            assert (await c.delete(delete)).status_code == 409
             provision.finish(store, current, None)
-            assert (await c.post(update, json=archived)).is_success
             with store.session() as db:
                 row = db.execute("SELECT * FROM worker_deployments").fetchone()
                 assert row["state"] == "uninstalled"
@@ -165,6 +165,7 @@ def test_deploy_from_console(dsn, sign_in, monkeypatch):
                     json={"email": "guest@local", "password": "test-only"},
                 )
             ).is_success
+            assert (await c.delete(delete)).status_code == 403
             assert (await c.post(disable, json=stamp)).status_code == 403
             public = await c.get("/api/overview")
             assert public.json()["hosts"][0]["deployment"] is None
@@ -553,15 +554,22 @@ def test_ssh_to_worker_and_explicit_upgrade(
                 assert keep.read_text() == "safe"
                 update = f"/api/hosts?key={host}"
                 off = removed["config"]
-                assert (await c.post(update, json=dict(off, archived=True))).is_success
+                assert (
+                    await c.post(update, json=dict(off, archived=True))
+                ).status_code == 422
                 reinstall = {"target": second, "reinstall": True}
-                assert (await c.post(endpoint, json=reinstall)).status_code == 409
                 assert (await c.post(update, json=off)).is_success
                 assert (await c.post(endpoint, json=reinstall)).status_code == 202
                 await ready(second)
                 assert json.loads(config.read_text())["token"] != updated["token"]
                 await remove("uninstalled")
                 assert not checkout.exists()
+                assert (await c.delete(f"/api/hosts/{host}")).is_success
+                with Store(dsn).session() as db:
+                    for table in ("worker_deployments", "worker_links", "agents"):
+                        assert not db.execute(
+                            f"SELECT 1 FROM {table} WHERE host_id=%s", (host,)
+                        ).fetchone()
         finally:
             if legacy and legacy.returncode is None:
                 legacy.terminate()
@@ -577,7 +585,7 @@ def test_ssh_to_worker_and_explicit_upgrade(
     asyncio.run(check())
 
 
-def test_legacy_default_is_archived_without_ssh(dsn, monkeypatch):
+def test_legacy_default_is_disabled_without_ssh(dsn, monkeypatch):
     from fastapi.testclient import TestClient
 
     from lumine.model import Agent
@@ -595,7 +603,7 @@ def test_legacy_default_is_archived_without_ssh(dsn, monkeypatch):
         with store.session() as db:
             for table in ("hosts", "agents"):
                 cfg = db.execute(f"SELECT config FROM {table}").fetchone()["config"]
-                assert cfg["archived"] and not cfg["enabled"]
+                assert "archived" not in cfg and not cfg["enabled"]
         assert store.get(task["id"])["title"] == "old"
 
 

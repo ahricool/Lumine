@@ -137,7 +137,7 @@ onMounted(() => perform())
         继续至结束。共享状态在资源编辑中调整。
       </p>
       <p v-if="!user.enabled" class="negative">账号已停用，所有资源暂不可用。</p>
-      <div class="row event" v-for="x in data.hosts.filter((x) => !x.config.archived)" :key="x.id">
+      <div class="row event" v-for="x in data.hosts" :key="x.id">
         <strong>{{ x.config.name }}</strong>
         <small>{{ x.config.shared ? '共享' : x.config.users.length ? '指定用户' : '管理员专用' }}</small>
         <span v-if="!user.enabled || !x.config.enabled">已停用</span>

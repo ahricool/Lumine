@@ -3,7 +3,6 @@ export type DirectoryInput = {
   path: string
   alias: string
   agent_ids: number[]
-  archived: boolean
 }
 export interface Directory extends DirectoryInput {
   id: number

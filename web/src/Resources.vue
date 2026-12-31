@@ -2,7 +2,7 @@
 import ConfirmDialog from './ui/ConfirmDialog.vue'
 import AppSelect from './ui/AppSelect.vue'
 import { computed, ref, onMounted } from 'vue'
-import { Plus, Server, Pencil, Activity, X } from 'lucide-vue-next'
+import { Plus, Server, Pencil, Activity, Trash2, X } from 'lucide-vue-next'
 import DirectoryEditor from './chat/DirectoryEditor.vue'
 import type { Directory } from './chat/types'
 import { account, request } from './account'
@@ -22,6 +22,7 @@ import {
 const p = defineProps<{ data: Overview; target?: number }>()
 const emit = defineEmits<{
   directory: [Directory]
+  removed: [number[]]
   refresh: []
   filter: [number, boolean, string]
   open: [string]
@@ -39,9 +40,9 @@ async function showDirectories(event: Event) {
     error.value = (e as Error).message
   }
 }
-function saved(d: Directory) {
-  if (d.archived) dirs.value = dirs.value?.filter((item) => item.id !== d.id)
-  else emit('directory', d)
+function removed(ids: number[]) {
+  dirs.value = dirs.value?.filter((item) => !ids.includes(item.id))
+  emit('removed', ids)
 }
 const access = ref('admin')
 const scope = (cfg: Config) =>
@@ -74,7 +75,6 @@ const base = () => ({
   shared: false,
   users: [] as number[],
   enabled: true,
-  archived: false,
 })
 const newHost = (): HostConfig => ({
   ...base(),
@@ -137,10 +137,21 @@ function toggleLabel(host: Host) {
   if (removing(host)) return '卸载中'
   if (host.deployment?.state === 'uninstall_failed') return '重试卸载'
   if (host.config.enabled) return '停用'
-  return host.deployment && !canArchive(host) ? '卸载 Worker' : '启用'
+  return host.deployment && !canDelete(host) ? '卸载 Worker' : '启用'
 }
-function canArchive(host: Host) {
+function canDelete(host: Host) {
   return !host.config.enabled && (!host.deployment || host.deployment.state === 'uninstalled')
+}
+async function removeHost(host: Host) {
+  if (!(await confirmation.value?.ask(
+    '永久删除主机',
+    '将从 Lumine 删除「' + host.config.name + '」的配置、凭据、Agent 和目录，以及所有用户关联的任务、运行历史和会话缓存。曾在这台主机上执行的任务也会整项删除。此操作无法撤销，主机上的项目文件和原生会话会保留。',
+  ))) return
+  perform(async () => {
+    const result = await request('/hosts/' + host.id, undefined, 'DELETE')
+    removed(result.directories)
+    message.value = '主机已删除'
+  })
 }
 async function toggleHost(host: Host) {
   const { config, deployment } = host
@@ -181,8 +192,7 @@ const form = h
 const keywords = ref(''),
   message = ref(''),
   error = ref(''),
-  busy = ref(false),
-  archived = ref(false)
+  busy = ref(false)
 function edit(id?: number) {
   editing.value = id
   const old = p.data.hosts.find((x) => x.id === id)
@@ -269,18 +279,17 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
   <ConfirmDialog ref="confirmation" />
   <div class="row section">
     <h1>主机管理</h1>
-    <button class="link" @click="archived = !archived">{{ archived ? '返回列表' : '已归档' }}</button>
     <button class="btn primary push" v-if="admin" @click="edit()"><Plus :size="16" />新增主机</button>
   </div>
   <p v-if="message" class="panel notice" role="status">{{ message }}</p>
   <p v-if="error" class="error">{{ error }}</p>
-  <DirectoryEditor v-if="admin" ref="directoryEditor" :data="data" @saved="saved" />
+  <DirectoryEditor v-if="admin" ref="directoryEditor" :data="data" @saved="emit('directory', $event)" @removed="removed" />
   <div class="cards">
     <article
       class="panel pad"
       :id="'host-' + x.id"
       tabindex="-1"
-      v-for="x in data.hosts.filter((r) => r.config.archived === archived)"
+      v-for="x in data.hosts"
       :key="x.id"
     >
       <div class="row">
@@ -324,7 +333,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         >
       </div>
       <p v-if="x.config.transport !== 'worker'">仅支持纯文本。项目会话需要 Worker。</p>
-      <div v-else-if="!archived" class="row">
+      <div v-else class="row">
         <button v-if="admin" class="link" @click="directoryEditor?.show(x.id)">
           <Plus :size="15" />添加目录
         </button>
@@ -333,10 +342,10 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         >
         <small v-else-if="nativeSessions(x)">支持原生会话</small>
       </div>
-      <details v-if="admin && !archived && x.config.transport === 'worker'" @toggle="showDirectories">
+      <details v-if="admin && x.config.transport === 'worker'" @toggle="showDirectories">
         <summary>管理工作目录</summary>
         <p v-if="!dirs">正在读取目录…</p>
-        <p v-else-if="!dirs.some((d) => d.host_id === x.id)">暂无活动目录，请添加已有项目路径。</p>
+        <p v-else-if="!dirs.some((d) => d.host_id === x.id)">暂无目录，请添加已有项目路径。</p>
         <div v-for="d in dirs?.filter((d) => d.host_id === x.id)" :key="d.id">
           <p>{{ d.alias }} {{ d.path }}</p>
           <button class="link" @click="directoryEditor?.show(x.id, d)"><Pencil :size="15" />编辑目录</button>
@@ -349,7 +358,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
           <span class="badge" v-if="x.config.enabled && x.deployment.outdated">有更新</span>
           <button
             class="push"
-            v-if="!archived && x.config.enabled"
+            v-if="x.config.enabled"
             :disabled="busy || x.deploying || !!x.used || !!x.held || !x.deployment.target"
             @click="deploy(x)"
           >
@@ -371,7 +380,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         </p>
         <p v-if="x.deployment.error" class="negative">{{ x.deployment.error }}</p>
         <p v-if="x.used || x.held || x.active">请先停止接单，等待运行结束并核对未知调用后再部署或卸载。</p>
-        <p v-else-if="!archived && !canArchive(x) && !removing(x)">归档前需先停用主机并完成卸载。</p>
+        <p v-else-if="!canDelete(x) && !removing(x)">删除前需先停用主机并完成卸载。</p>
       </div>
       <p v-if="x.health.warning" class="negative">{{ x.health.warning }}</p>
       <p class="negative" v-if="x.health.error">{{ x.health.error }}</p>
@@ -406,29 +415,27 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         <button class="link" @click="emit('filter', x.id, false, '')">查看任务</button>
       </details>
       <div class="row controls" v-if="admin">
-        <button :disabled="busy || removing(x)" @click="edit(x.id)"><Pencil :size="14" />编辑</button
-        ><template v-if="!archived">
-          <button class="link" :disabled="busy || !x.config.enabled" @click="probe(x)"><Activity :size="15" />测试连接</button>
-          <button
-            :disabled="busy || removing(x) || x.deploying || !!x.used || !!x.held || !!x.active"
-            @click="toggleHost(x)"
-          >
-            {{ toggleLabel(x) }}
-          </button>
-          <button :disabled="busy || removing(x)" @click="save({ ...x.config, maintenance: !x.config.maintenance }, x.id)">
-            {{ x.config.maintenance ? '结束维护' : '维护' }}
-          </button>
-          <button :disabled="busy || removing(x)" @click="save({ ...x.config, accepting: !x.config.accepting }, x.id)">
-            {{ x.config.accepting ? '停止接单' : '恢复接单' }}
-          </button></template
+        <button :disabled="busy || removing(x)" @click="edit(x.id)"><Pencil :size="14" />编辑</button>
+        <button class="link" :disabled="busy || !x.config.enabled" @click="probe(x)"><Activity :size="15" />测试连接</button>
+        <button
+          :disabled="busy || removing(x) || x.deploying || !!x.used || !!x.held || !!x.active"
+          @click="toggleHost(x)"
         >
-        <button :disabled="busy || (!archived && !canArchive(x))" @click="save({ ...x.config, archived: !archived }, x.id)">
-          {{ archived ? '恢复' : '归档' }}
+          {{ toggleLabel(x) }}
+        </button>
+        <button :disabled="busy || removing(x)" @click="save({ ...x.config, maintenance: !x.config.maintenance }, x.id)">
+          {{ x.config.maintenance ? '结束维护' : '维护' }}
+        </button>
+        <button :disabled="busy || removing(x)" @click="save({ ...x.config, accepting: !x.config.accepting }, x.id)">
+          {{ x.config.accepting ? '停止接单' : '恢复接单' }}
+        </button>
+        <button class="negative" :disabled="busy || !canDelete(x)" @click="removeHost(x)">
+          <Trash2 :size="14" />删除主机
         </button>
       </div>
     </article>
   </div>
-  <p class="panel empty" v-if="!data.hosts.some((x) => x.config.archived === archived)">暂无主机</p>
+  <p class="panel empty" v-if="!data.hosts.length">暂无主机</p>
   <dialog ref="dialog" class="editor" aria-labelledby="host-heading" @close="sshPassword = ''">
     <form class="pad" @submit.prevent="submit">
       <div class="row">
@@ -590,9 +597,12 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
   .connection > label {
     flex: 1 1 100%;
   }
-  .row {
+  .row:not(.controls) {
     row-gap: 0;
   }
+}
+.controls button {
+  min-height: 34px;
 }
 .cards article:focus {
   outline: 2px solid var(--brand);

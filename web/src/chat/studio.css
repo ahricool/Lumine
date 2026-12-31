@@ -123,7 +123,6 @@ main.wrap.studio {
   color: var(--muted);
 }
 .studio .icon-action:hover,
-.studio .archive-filter:hover,
 .studio .item-actions button:hover {
   background: var(--brand-soft);
   color: var(--brand);
@@ -262,12 +261,6 @@ main.wrap.studio {
   text-align: center;
   padding: 18px 8px;
   line-height: 1.7;
-}
-.archive-filter {
-  border-top: 1px solid var(--line);
-  padding: 13px 0;
-  font-size: 12px;
-  color: var(--muted);
 }
 .start-chat {
   margin: auto;

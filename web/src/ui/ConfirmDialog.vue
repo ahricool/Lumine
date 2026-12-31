@@ -46,6 +46,7 @@ defineExpose({ ask })
 <style scoped>
 .confirm {
   width: min(420px, 92%);
+  overflow-wrap: anywhere;
 }
 h2 svg {
   color: var(--brand);

@@ -242,7 +242,17 @@ def permit(db, uid, d, body, link, reminder, selection):
             selection,
         ),
     )
-    audit(db, {"uid": uid}, "native.send", host, {"request": str(body.client_id)})
+    audit(
+        db,
+        {"uid": uid},
+        "native.send",
+        host,
+        {
+            "request": str(body.client_id),
+            "directory_id": body.directory_id,
+            "agent_id": body.agent_id,
+        },
+    )
 
 
 def prepare(store, uid, body, op):
@@ -890,6 +900,14 @@ def confirm(request: Request, user: User, body: Control):
         if not row:
             raise PermissionError
         audit(
-            db, user, "native.confirm", row["host_id"], {"request": str(body.client_id)}
+            db,
+            user,
+            "native.confirm",
+            row["host_id"],
+            {
+                "request": str(body.client_id),
+                "directory_id": body.directory_id,
+                "agent_id": body.agent_id,
+            },
         )
         return {"confirmed": True}

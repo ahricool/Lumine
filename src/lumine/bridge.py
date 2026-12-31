@@ -201,7 +201,6 @@ class Link:
             cfg = row["config"]
             if (
                 cfg["transport"] != "worker"
-                or cfg["archived"]
                 or not cfg["enabled"]
                 or not auth.startswith("Bearer ")
             ):

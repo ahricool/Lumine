@@ -108,6 +108,10 @@ async function list() {
   try {
     const result = await request('/tasks?' + query)
     if (n === ticket) {
+      if (!result.tasks.length && offset.value > 0) {
+        offset.value = 0
+        return void list()
+      }
       items.value = result.tasks
       more.value = result.more
     }
@@ -115,11 +119,22 @@ async function list() {
     error.value = (e as Error).message
   }
 }
+function forgetDirectories(ids: number[]) {
+  const removed = new Set(ids)
+  for (const id of removed) lastChats.delete(id)
+  for (const key of views.keys()) if (removed.has(Number(key.split('.')[0]))) views.delete(key)
+  if (removed.has(directoryId.value)) selectChat('', 0)
+  try {
+    const key = 'lumine.studio.' + account.value?.uid + '.directoryOrder'
+    const order: number[] = JSON.parse(localStorage.getItem(key) || '[]')
+    localStorage.setItem(key, JSON.stringify(order.filter((id) => !removed.has(id))))
+  } catch {}
+}
 function previousChat(d: Directory, agent?: number | '') {
   const id = lastChats.get(d.id)
   if (!id) return ''
   const agentId = Number(id.split('.')[1])
-  if (d.reason || d.archived || !d.agent_ids.includes(agentId) || (agent && agentId !== agent)) return ''
+  if (d.reason || !d.agent_ids.includes(agentId) || (agent && agentId !== agent)) return ''
   return id
 }
 function selectChat(session: string, directory = directoryId.value) {
@@ -223,10 +238,13 @@ function connect() {
 async function refresh() {
   const current = ++seq
   try {
-    const result = await request('/overview')
+    const result: Overview = await request('/overview')
     if (current !== seq) return
     overviewFailed.value = false
     data.value = result
+    const f = filters.value
+    if (f.host && !result.hosts.some((h) => String(h.id) === f.host)) f.host = ''
+    if (f.agent && !result.agents.some((a) => String(a.id) === f.agent)) f.agent = ''
     error.value = ''
     if (!stream) connect()
     else online.value = stream.readyState === EventSource.OPEN
@@ -327,11 +345,13 @@ onUnmounted(() => {
         :views="views"
         :thread-created="threadCreated"
         @select="selectChat"
+        @removed="forgetDirectories"
         @open="open"
         @hosts="go(1)"
       />
       <Resources
         @directory="enterDirectory"
+        @removed="forgetDirectories"
         v-else-if="page === 1"
         :key="page"
         :target="hostTarget"

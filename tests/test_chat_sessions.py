@@ -65,7 +65,6 @@ def project(dsn, tmp_path, monkeypatch):
             "path": str(repo),
             "alias": "repo",
             "agent_ids": [2, 3],
-            "archived": False,
         }
         assert not get(c, "directories")["directories"]
         directory = post(c, "directories", **cfg)["id"]
@@ -116,6 +115,7 @@ def test_directory_permissions_and_revoke_before_dispatch(project, dsn):
     ) as guest:
         post(guest, "v1/auth/login", email="guest@localhost.org", password=password)
         assert get(guest, "directories")["directories"] == []
+        assert guest.delete(f"/api/directories/{directory}").status_code == 403
         params = {"directory_id": directory, "agent_id": 2}
         assert guest.post("/api/native/list", json=params).status_code in (403, 404)
         post(c, f"users/{uid}/access", resource="hosts", key=2, allowed=True)
@@ -466,3 +466,43 @@ def test_directory_upgrade_does_not_opt_existing_projects_in(dsn, migration):
         assert db.execute("SELECT path FROM work_directories").fetchall() == [
             ("/prior",)
         ]
+
+
+def test_delete_directory_and_history(project, dsn):
+    c, directory, cfg, repo, _, _ = project
+    endpoint = f"/api/directories/{directory}"
+    assert c.post(endpoint, json=dict(cfg, archived=True)).status_code == 422
+    params = {"title": "one", "goal": "test", "criteria": "test", "agent_id": 2}
+    task = post(c, "tasks", directory_id=directory, **params)["id"]
+    other = post(c, "tasks", **params)["id"]
+    with psycopg.connect(dsn) as db:
+        db.execute(
+            """INSERT INTO native_permits
+            (id,owner_id,host_id,agent_id,directory_id,link,expires,engine)
+            VALUES(gen_random_uuid(),1,2,2,%s,'offline',now(),'codex')""",
+            (directory,),
+        )
+    assert c.delete(endpoint).status_code == 409
+    assert get(c, "tasks/" + task)["id"] == task
+    with psycopg.connect(dsn) as db:
+        db.execute("DELETE FROM native_permits")
+    target = {"directory_id": directory, "agent_id": 2}
+    c.post(
+        "/api/native/send", json=dict(target, client_id=str(uuid4()), content="retain")
+    )
+    [original] = post(c, "native/list", **target)["sessions"]
+    assert c.delete(endpoint).status_code == 200
+    assert c.get("/api/tasks/" + task).status_code == 404
+    assert get(c, "tasks/" + other)["id"] == other
+    with psycopg.connect(dsn) as db:
+        assert not db.execute(
+            "SELECT 1 FROM audit_logs WHERE action LIKE 'directories.%' OR action LIKE 'native.%'"
+        ).fetchone()
+        assert not db.execute("SELECT 1 FROM native_cache").fetchone()
+    assert (repo / "README.md").exists()
+    assert not get(c, "directories")["directories"]
+    assert c.delete(endpoint).status_code == 404
+    restored = post(c, "directories", **cfg)["id"]
+    assert restored != directory
+    [reloaded] = post(c, "native/list", directory_id=restored, agent_id=2)["sessions"]
+    assert reloaded["thread"] == original["thread"]

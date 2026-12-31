@@ -152,8 +152,6 @@ def configure(db, host, body, old):
         raise ValueError("请等待 Worker 部署或卸载结束")
     if row and body.enabled != old["config"]["enabled"]:
         raise ValueError("请使用主机的停用卸载或启用安装操作")
-    if row and body.archived and row["state"] != "uninstalled":
-        raise ValueError("请先完成 Worker 卸载，再归档")
     if not data:
         return
     if not row and "reference" in body.model_fields_set:
@@ -183,7 +181,7 @@ def configure(db, host, body, old):
         encrypted = row["password_ciphertext"]
     else:
         raise ValueError("首次部署或变更公钥时请填写 SSH 密码")
-    if not row and (not REVISION or not body.enabled or body.archived):
+    if not row and (not REVISION or not body.enabled):
         raise ValueError("请启用主机并确认后端镜像包含 Git 版本")
     db.execute(
         """
@@ -212,8 +210,8 @@ def disable(db, host, updated_at):
            JOIN worker_deployments d ON d.host_id=h.id WHERE h.id=%s FOR UPDATE""",
         (host,),
     ).fetchone()
-    if not row or row["config"]["archived"]:
-        raise ValueError("请先恢复已归档主机，仅支持卸载纳管 Worker")
+    if not row:
+        raise ValueError("仅支持卸载纳管 Worker")
     if (
         row["state"] not in ("ready", "failed", "uninstall_failed")
         or row["updated_at"] != updated_at
@@ -240,7 +238,7 @@ def enqueue(db, host, target, *, reinstall=False):
     cfg = db.execute(
         "SELECT config FROM hosts WHERE id=%s FOR UPDATE", (host,)
     ).fetchone()
-    if not cfg or cfg["config"]["enabled"] == reinstall or cfg["config"]["archived"]:
+    if not cfg or cfg["config"]["enabled"] == reinstall:
         raise ValueError("请先启用主机")
     if in_use(db, host):
         raise ValueError("请先停止接单，等待运行结束并核对未知调用")
@@ -314,11 +312,7 @@ def claim(store):
             return
         host = row["host_id"]
         if row["state"] == "uninstall_queued":
-            if (
-                row["config"]["enabled"]
-                or row["config"]["archived"]
-                or in_use(db, host)
-            ):
+            if row["config"]["enabled"] or in_use(db, host):
                 db.execute(
                     """UPDATE worker_deployments SET state='uninstall_failed',
                     error='主机状态已变化或仍有调用，请检查后重试',updated_at=now()
@@ -344,7 +338,6 @@ def claim(store):
             or row["target"] != REVISION
             or in_use(db, host)
             or not row["config"]["enabled"]
-            or row["config"]["archived"]
         ):
             db.execute(
                 """UPDATE worker_deployments SET state='failed',updated_at=now(),
