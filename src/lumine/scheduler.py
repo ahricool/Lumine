@@ -68,6 +68,8 @@ def authorize(db, user, task):
         key = db.execute("SELECT default_agent FROM scheduler_settings").fetchone()[
             "default_agent"
         ]
+        if key is None:
+            raise ValueError("默认 Agent 不可用，请指定执行资源")
         task = {**task, "agent_id": key}
 
     for field, table in (("host_id", "hosts"), ("agent_id", "agents")):
@@ -113,6 +115,7 @@ class Scheduler:
         call_ids=None,
     ):
         with self.store.session() as db:
+            db.execute("SELECT pg_advisory_xact_lock_shared(70701)")
             db.execute(
                 "SELECT id FROM task_runs WHERE task_id=%s AND owner_id=%s ORDER BY id DESC LIMIT 1 FOR UPDATE",
                 (key, uid),

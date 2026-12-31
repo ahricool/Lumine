@@ -34,16 +34,11 @@ def resources(db):
 
 def readiness(host, spec, runtime, *, project=False, mode=None):
     cfg = host["config"]
-    if (
-        not cfg["enabled"]
-        or cfg["archived"]
-        or cfg["maintenance"]
-        or not cfg["accepting"]
-    ):
+    if not cfg["enabled"] or cfg["maintenance"] or not cfg["accepting"]:
         return "主机已停用、维护或停止接单"
     if host.get("deploying"):
         return "Worker 正在部署"
-    if not spec["enabled"] or spec["archived"]:
+    if not spec["enabled"]:
         return "Agent 已停用"
     # Worker RSI and the workbench use the host CLI, including for legacy profiles.
     text_only = cfg["transport"] != "worker" or mode == "direct"
@@ -87,8 +82,8 @@ class Inventory:
             rows = db.execute(
                 """UPDATE hosts SET probe_after=now()+interval '30 seconds'
                 WHERE id IN (SELECT id FROM hosts WHERE
-                (id=%s OR (%s::int IS NULL AND probe_after<=now() AND config->>'enabled'='true'))
-                AND config->>'transport'<>'worker' AND config->>'archived'='false' ORDER BY probe_after LIMIT 32 FOR UPDATE SKIP LOCKED)
+                (id=%s OR (%s::int IS NULL AND probe_after<=now()))
+                AND config->>'transport'<>'worker' AND config->>'enabled'='true' ORDER BY probe_after LIMIT 32 FOR UPDATE SKIP LOCKED)
                 RETURNING id,config,updated_at,probe_after""",
                 (key, key),
             ).fetchall()

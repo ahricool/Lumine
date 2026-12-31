@@ -134,7 +134,7 @@ const workers = computed(() => {
   if (props.failed || !props.data) return []
   const { hosts, agents } = props.data
   return hosts
-    .filter((h) => !h.config.archived && h.config.transport === 'worker')
+    .filter((h) => h.config.transport === 'worker')
     .map((h) => {
       const online = h.online && !!h.link
       return {
@@ -146,7 +146,7 @@ const workers = computed(() => {
               .join(' · ')
           : '未收到有效心跳',
         meters: online ? gauges(h.health) : [],
-        agents: agents.filter((a) => !a.config.archived && a.host_id === h.id),
+        agents: agents.filter((a) => a.host_id === h.id),
         notice: maintenance(h),
       }
     })
@@ -176,7 +176,6 @@ function row(call: Permit) {
   const dir = directories.value?.find(
     (d) =>
       d.id === call.directory_id &&
-      !d.archived &&
       d.host_id === worker?.host.id &&
       d.agent_ids.includes(call.agent_id),
   )

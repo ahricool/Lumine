@@ -3,11 +3,11 @@
 import asyncio
 from pathlib import PurePosixPath
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from .auth import User
-from .console import Admin, audit, guard_admin
+from .console import Admin, audit, guard_admin, purge
 from .resources import available_engines, scrub, visible
 from .signals import notify
 
@@ -20,7 +20,6 @@ class Directory(BaseModel):
     path: str = Field(min_length=1, max_length=1024)
     alias: str = Field("", max_length=80)
     agent_ids: list[PositiveInt] = Field(max_length=500)
-    archived: bool = False
 
 
 def check_path(path, *, shorthand=False):
@@ -47,8 +46,8 @@ def capability(host, engine=None):
     cfg = host["config"]
     if cfg["transport"] != "worker" or cfg["runtime"] != "codex":
         return "项目执行需要 Worker，外部 API 和 SSH 仅支持文本"
-    if cfg["archived"] or not cfg["enabled"]:
-        return "主机已归档或停用"
+    if not cfg["enabled"]:
+        return "主机已停用"
     if not host["online"]:
         return "Worker 离线，请检查连接"
     if host["health"].get("projects") is not True:
@@ -86,12 +85,10 @@ def allowed(db, uid, directory, agent, *, lock_host=False):
         raise PermissionError
     spec = row["spec"]
     reason = (
-        "目录已归档，请恢复后再使用"
-        if row["archived"]
-        else "目录已解除 Agent 绑定"
+        "目录已解除 Agent 绑定"
         if not row["bound"]
-        else "Agent 已停用或归档"
-        if not spec["enabled"] or spec["archived"]
+        else "Agent 已停用"
+        if not spec["enabled"]
         else capability(row, spec.get("engine", "codex"))
     )
     if reason:
@@ -192,7 +189,7 @@ async def validate_path(store, uid, host_id, path, write, *, creation=None):
     raise ValueError("Worker 校验超时，请检查连接并重试")
 
 
-def directory_list(db, user, archived, key=None):
+def directory_list(db, user, key=None):
     person = {"role": user["role"], "id": user["uid"]}
     admin = person["role"] == "admin"
     rows = db.execute(
@@ -202,8 +199,8 @@ def directory_list(db, user, archived, key=None):
         (SELECT json_agg(json_build_object('id',a.id,'config',a.config) ORDER BY a.id)
            FROM directory_agents da JOIN agents a ON da.agent_id=a.id WHERE da.directory_id=d.id) agents
         FROM work_directories d JOIN hosts h ON h.id=d.host_id
-        WHERE d.archived=%s AND (%s::int IS NULL OR d.id=%s) ORDER BY d.alias,d.path,d.id""",
-        (admin, person["id"], archived, key, key),
+        WHERE (%s::int IS NULL OR d.id=%s) ORDER BY d.alias,d.path,d.id""",
+        (admin, person["id"], key, key),
     ).fetchall()
     result = []
     for row in rows:
@@ -219,7 +216,6 @@ def directory_list(db, user, archived, key=None):
                 "host_id",
                 "alias",
                 "path",
-                "archived",
                 "online",
                 "running",
             )
@@ -235,9 +231,9 @@ def directory_list(db, user, archived, key=None):
 
 
 @router.get("")
-def listing(request: Request, user: User, archived: bool = False):
+def listing(request: Request, user: User):
     with request.app.state.store.session() as db:
-        return {"directories": directory_list(db, user, archived)}
+        return {"directories": directory_list(db, user)}
 
 
 def verify_link(db, host_id, result):
@@ -257,7 +253,7 @@ def check_bindings(db, body, key):
     ).fetchall()
     if len(selected) != len(body.agent_ids):
         raise ValueError("请选择同一主机上的 Agent，不能重复绑定")
-    # Allow archiving and unbinding offline. New bindings need a current probe.
+    # Allow unbinding offline. New bindings need a current probe.
     previous = (
         {
             r["agent_id"]
@@ -273,8 +269,7 @@ def check_bindings(db, body, key):
     if added:
         engines = available_engines(available_host(db, body.host_id)["health"])
         if any(
-            not a["enabled"] or a["archived"] or a.get("engine", "codex") not in engines
-            for a in added
+            not a["enabled"] or a.get("engine", "codex") not in engines for a in added
         ):
             raise ValueError("所选 CLI 已不可用，请刷新主机后重新选择")
 
@@ -284,7 +279,7 @@ def check_duplicate(db, host_id, path):
         "SELECT 1 FROM work_directories WHERE host_id=%s AND path=%s",
         (host_id, path),
     ).fetchone():
-        raise ValueError("该主机已登记这个目录，请编辑或恢复已有目录")
+        raise ValueError("该主机已登记这个目录，请编辑已有目录")
 
 
 def save_directory(store, user, body, key, result):
@@ -315,9 +310,8 @@ def save_directory(store, user, body, key, result):
                 ),
             ).fetchone()["id"]
         db.execute(
-            """UPDATE work_directories SET alias=%s,shared=true,users='{}',writable=true,
-                archived=%s WHERE id=%s""",
-            (scrub(body.alias.strip()), body.archived, key),
+            """UPDATE work_directories SET alias=%s,shared=true,users='{}',writable=true WHERE id=%s""",
+            (scrub(body.alias.strip()), key),
         )
         # Preserve the cache for bindings retained during an alias edit.
         db.execute(
@@ -336,10 +330,9 @@ def save_directory(store, user, body, key, result):
             key,
             {
                 "agents": body.agent_ids,
-                "archived": body.archived,
             },
         )
-        return directory_list(db, user, body.archived, key)[0]
+        return directory_list(db, user, key)[0]
 
 
 @router.post("")
@@ -358,6 +351,17 @@ async def edit(key: int, request: Request, user: Admin, body: Directory):
     store = request.app.state.store
 
     return await asyncio.to_thread(save_directory, store, user, body, key, None)
+
+
+@router.delete("/{key}")
+def delete_directory(key: int, request: Request, user: Admin):
+    with request.app.state.store.session() as db:
+        guard_admin(db, user)
+        if not db.execute(
+            "SELECT 1 FROM work_directories WHERE id=%s FOR UPDATE", (key,)
+        ).fetchone():
+            raise HTTPException(404, "目录不存在")
+        return purge(db, directory=key)
 
 
 @router.post("/{key}/validate")
@@ -385,7 +389,7 @@ async def recheck(key: int, request: Request, user: Admin):
                 raise ValueError(result["error"])
             if result["path"] != old["path"]:
                 raise ValueError("工作目录路径已变化")
-            current = directory_list(db, user, old["archived"], key)
+            current = directory_list(db, user, key)
             if not current:
                 raise ValueError("目录状态已变化，请刷新")
             return current[0]

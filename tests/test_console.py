@@ -100,6 +100,7 @@ def test_private_resources_logs_usage_and_audit(dsn, sign_in, monkeypatch):
             assert len((await c.get("/api/overview")).json()["hosts"]) == 1
             for url in (path, path + "/events", path + "/runs"):
                 assert (await c.get(url)).status_code == 404
+            assert (await c.delete(path)).status_code == 404
             for op in ("pause", "run", "cancel", "retry", "confirm"):
                 assert (await c.post(path + "/" + op, json={})).status_code == 404
             for field, key in (

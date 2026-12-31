@@ -3,7 +3,6 @@ import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import AppSelect from '../ui/AppSelect.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
-  Archive,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -40,6 +39,7 @@ const p = defineProps<{
   threadCreated: (chat: Chat, thread: string) => void
 }>()
 const emit = defineEmits<{
+  removed: [number[]]
   select: [session: string, directory: number]
   open: [string]
   hosts: []
@@ -79,14 +79,13 @@ const chatPanel = ref<InstanceType<typeof Conversation>>()
 const editor = ref<InstanceType<typeof NewTask>>()
 
 const hosts = computed(() =>
-  p.data.hosts.filter((h) => !h.config.archived && h.config.transport === 'worker'),
+  p.data.hosts.filter((h) => h.config.transport === 'worker'),
 )
 const host = ref<number | ''>(''),
   agent = ref<number | ''>('')
 const agents = computed(() =>
   p.data.agents.filter(
     (a) =>
-      !a.config.archived &&
       hosts.value.some((h) => h.id === a.host_id) &&
       (!host.value || a.host_id === host.value),
   ),
@@ -99,22 +98,14 @@ watch(host, () => {
 const directories = ref<Directory[]>([])
 const sessions = shallowRef<Chat[]>([])
 const directoryQuery = ref(''),
-  query = ref(''),
-  archivedDirs = ref(false)
+  query = ref('')
 const directory = computed(() => directories.value.find((d) => d.id === p.directoryId))
-const orderKey = computed(() => preference + (archivedDirs.value ? '.archivedOrder' : '.directoryOrder'))
+const orderKey = preference + '.directoryOrder'
 const order = ref<number[]>([])
-watch(
-  orderKey,
-  (key) => {
-    order.value = []
-    try {
-      const ids = JSON.parse(localStorage.getItem(key) || '[]')
-      if (Array.isArray(ids)) order.value = ids.filter(Number.isSafeInteger)
-    } catch {}
-  },
-  { immediate: true },
-)
+try {
+  const ids = JSON.parse(localStorage.getItem(orderKey) || '[]')
+  if (Array.isArray(ids)) order.value = ids.filter(Number.isSafeInteger)
+} catch {}
 const ordered = computed(() => {
   const rank = new Map(order.value.map((id, i) => [id, i]))
   const position = (d: Directory) => rank.get(d.id) ?? order.value.length
@@ -137,7 +128,7 @@ function moveDirectory(from: number, to: number) {
   let next = 0
   order.value = ordered.value.map((d) => (visibleIds.has(d.id) ? ids[next++] : d.id))
   try {
-    localStorage.setItem(orderKey.value, JSON.stringify(order.value))
+    localStorage.setItem(orderKey, JSON.stringify(order.value))
   } catch {}
 }
 const { directoryList, drag, startDrag, trackDrag, endDrag, cancelDrag, moveByKey } =
@@ -153,7 +144,7 @@ const visibleSessions = computed(() => {
   const d = selected.value
   const starting: Chat[] = []
   const pendingThreads = new Set<string>()
-  if (d && !d.reason && !d.archived) {
+  if (d && !d.reason) {
     for (const [key, view] of p.views) {
       const [dir, id, suffix] = key.split('.')
       if (Number(dir) !== d.id || !suffix.startsWith('new') || !d.agent_ids.includes(Number(id))) continue
@@ -233,11 +224,11 @@ let dirsTicket = 0,
 async function loadDirs() {
   const n = ++dirsTicket
   try {
-    const result = await request('/directories?archived=' + archivedDirs.value)
+    const result = await request('/directories')
     if (n === dirsTicket) {
       directories.value = result.directories
       const visible = new Set(directories.value.flatMap((d) =>
-        d.reason || d.archived ? [] : d.agent_ids.map((id) => d.id + '.' + id),
+        d.reason ? [] : d.agent_ids.map((id) => d.id + '.' + id),
       ))
       for (const key of indexes.keys()) if (!visible.has(key)) indexes.delete(key)
     }
@@ -370,7 +361,7 @@ const issues = new Map<number, string>()
 
 function presentNative() {
   const d = selected.value
-  if (!d || d.reason || d.archived) {
+  if (!d || d.reason) {
     listError.value = ''
     reading.value = false
     sessions.value = []
@@ -400,7 +391,7 @@ function watchDirectory() {
   resetFeed()
   const d = selected.value
   presentNative()
-  if (!d || d.reason || d.archived) return
+  if (!d || d.reason) return
   for (const id of d.agent_ids) {
     const key = d.id + '.' + id
     const sub = subscribe<NativeIndex>(
@@ -431,27 +422,17 @@ function refresh() {
   chatPanel.value?.sync()
   loadPermits()
 }
-watch(archivedDirs, () => {
-  directories.value = []
-  loadDirs()
-})
 watch(
-  [() => selected.value?.id, () => selected.value?.agent_ids.join(','), () => selected.value?.reason,
-    () => selected.value?.archived],
+  [() => selected.value?.id, () => selected.value?.agent_ids.join(','), () => selected.value?.reason],
   watchDirectory,
 )
 watch([agent, query], () => {
   resetFeed()
   presentNative()
 })
-function reveal() {
-  reset()
-  archivedDirs.value = currentChat.value?.reason === '目录已归档'
-}
 function reset() {
   host.value = agent.value = ''
   directoryQuery.value = query.value = ''
-  archivedDirs.value = false
 }
 function choose(d: Directory) {
   if (p.directoryId !== d.id || !p.chatId) {
@@ -488,8 +469,13 @@ async function work(fn: () => Promise<void>) {
     busy.value = false
   }
 }
+function removed(ids: number[]) {
+  directories.value = directories.value.filter((d) => !ids.includes(d.id))
+  order.value = order.value.filter((id) => !ids.includes(id))
+  emit('removed', ids)
+  loadDirs()
+}
 function saved(d: Directory) {
-  archivedDirs.value = d.archived
   loadDirs()
   chatPanel.value?.sync()
   if (!p.chatId) {
@@ -510,7 +496,6 @@ function installed(id: number) {
   const h = hosts.value.find((item) => item.id === a?.host_id)
   return !!(
     a?.config.enabled &&
-    !a.config.archived &&
     h?.online &&
     nativeSessions(h) &&
     h.health.engines?.[a.engine || 'codex']
@@ -542,13 +527,13 @@ function compose(d: Directory, id: number) {
 }
 // Also covers opening the directory from Hosts before its index has arrived.
 watch([directory, () => p.chatId], ([d, id]) => {
-  if (!id && d && !d.archived && !d.reason && d.agent_ids.length) {
+  if (!id && d && !d.reason && d.agent_ids.length) {
     compose(d, defaultAgent(d, agent.value))
   }
 })
 function begin(current?: Chat) {
   const d = current ? directory.value : selected.value
-  if (!d || d.archived || d.reason || !d.agent_ids.length) return
+  if (!d || d.reason || !d.agent_ids.length) return
   const id = defaultAgent(d, current?.agent_id || agent.value)
   // A fresh composer restores only unsent text, not earlier command output.
   for (const [key, view] of p.views) {
@@ -726,7 +711,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
             <div v-if="d.reason" class="negative reason">{{ d.reason }}</div>
             <div v-if="admin" class="item-actions">
               <button @click="directoryEditor?.show(d.host_id, d)"><Pencil :size="13" />编辑目录</button>
-              <button v-if="!d.archived" :disabled="busy || !d.online" @click="validate(d)">
+              <button :disabled="busy || !d.online" @click="validate(d)">
                 <RefreshCw :size="13" />校验
               </button>
             </div>
@@ -739,21 +724,17 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
             <template v-else-if="directories.length"
               >没有匹配的目录。<button class="link" @click="reset">清除筛选</button></template
             >
-            <template v-else-if="archivedDirs">没有已归档目录。</template>
             <template v-else-if="!admin">暂无可用目录，请联系管理员检查主机。</template>
             <template v-else>请先添加已有项目目录，并绑定同一主机上的 Agent。</template>
           </div>
         </div>
-        <button class="archive-filter" @click="archivedDirs = !archivedDirs">
-          <Archive :size="15" />{{ archivedDirs ? '查看活动目录' : '已归档目录' }}
-        </button>
       </aside>
       <aside v-if="visible('sessions')" class="side conversations" aria-label="会话">
         <div class="side-title">
           <h2>会话</h2>
           <button
             class="link push"
-            :disabled="!selected || !!selected.reason || selected.archived || !selected.agent_ids.length"
+            :disabled="!selected || !!selected.reason || !selected.agent_ids.length"
             @click="begin()"
           >
             <Plus :size="15" />新建会话
@@ -811,7 +792,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         :filtered="outOfScope"
         @changed="changed"
         @new="begin"
-        @reset="reveal"
+        @reset="reset"
       >
         <template #unfinished>
           <div v-for="item in unfinished" :key="item.id">
@@ -830,7 +811,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
             <p>项目会话需要支持目录访问的 Worker。外部 API 和 SSH 仅支持纯文本。</p>
             <button class="btn primary" @click="emit('hosts')">查看主机</button>
           </template>
-          <template v-else-if="!directories.length && !loading && !archivedDirs">
+          <template v-else-if="!directories.length && !loading">
             <p>
               {{
                 admin
@@ -851,7 +832,7 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
         </template>
       </section>
     </div>
-    <DirectoryEditor v-if="admin" ref="directoryEditor" :data="data" @saved="saved" />
+    <DirectoryEditor v-if="admin" ref="directoryEditor" :data="data" @saved="saved" @removed="removed" />
     <NewTask ref="editor" :data="data" @created="emit('open', $event)" />
   </div>
 </template>

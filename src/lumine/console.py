@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
+from psycopg.errors import RaiseException
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
@@ -52,6 +53,53 @@ def guard_admin(db, user):
         "SELECT 1 FROM users WHERE id=%s AND enabled AND role='admin'", (user["uid"],)
     ).fetchone():
         raise PermissionError
+
+
+def purge(db, *, host=None, directory=None, task=None):
+    # Called after authorizing under the admission lock. Do not write a tombstone.
+    try:
+        result = db.execute(
+            """SELECT purge_records(host_ids => %s::int[], directory_ids => %s::int[],
+                task_ids => %s::text[]) AS directories""",
+            (
+                [host] if host else [],
+                [directory] if directory else [],
+                [task] if task else [],
+            ),
+        ).fetchone()
+    except RaiseException as exc:
+        raise ValueError(exc.diag.message_primary) from None
+    notify(db, "queue")
+    return result
+
+
+@router.delete("/hosts/{key}")
+def delete_host(key: int, request: Request, user: Admin):
+    with request.app.state.store.session() as db:
+        guard_admin(db, user)
+        row = db.execute(
+            """SELECT h.config,d.state FROM hosts h LEFT JOIN worker_deployments d
+            ON d.host_id=h.id WHERE h.id=%s FOR UPDATE OF h""",
+            (key,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "主机不存在")
+        if row["config"]["enabled"]:
+            raise ValueError("请先停用主机，再删除")
+        if row["state"] not in (None, "uninstalled"):
+            raise ValueError("请先完成 Worker 卸载，再删除")
+        return purge(db, host=key)
+
+
+@router.delete("/tasks/{key}")
+def delete_task(key: str, request: Request, user: User):
+    with request.app.state.store.session() as db:
+        db.execute("SELECT pg_advisory_xact_lock(70701)")
+        if not db.execute(
+            "SELECT 1 FROM tasks WHERE id=%s AND owner_id=%s", (key, user["uid"])
+        ).fetchone():
+            raise HTTPException(404, "任务不存在")
+        return purge(db, task=key)
 
 
 class AccountSettings(BaseModel):
@@ -105,7 +153,6 @@ def grants(cfg):
             "users",
             "shared",
             "enabled",
-            "archived",
             "host_id",
             "maintenance",
             "accepting",
@@ -131,8 +178,8 @@ def grant(request: Request, user: Admin, uid: int, body: Grant):
         row = db.execute(
             f"SELECT config FROM {body.resource} WHERE id=%s FOR UPDATE", (body.key,)
         ).fetchone()
-        if not row or row["config"]["archived"] or row["config"]["shared"]:
-            raise ValueError("请先在资源编辑中解除共享或恢复资源")
+        if not row or row["config"]["shared"]:
+            raise ValueError("资源不存在或已共享")
         cfg = row["config"]
         before = grants(cfg)
         entries = set(cfg["users"])
@@ -172,17 +219,11 @@ def configure(request, user, table, body, key):
             ).fetchone()
             if not old:
                 raise HTTPException(404, "资源不存在")
-        if body.archived and (not old or old["config"]["enabled"] or body.enabled):
-            raise ValueError("请先停用主机，再归档")
         if (body.runtime == "api") != (body.transport == "http"):
             raise ValueError("Runtime 与连接方式不匹配")
-        if (
-            body.reference == "ENV"
-            and (
-                body.transport == "ssh"
-                or request.app.state.runner.agent.provider == "codex"
-            )
-            and (body.enabled or not body.archived)
+        if body.reference == "ENV" and (
+            body.transport == "ssh"
+            or request.app.state.runner.agent.provider == "codex"
         ):
             raise ValueError("默认 SSH 执行已停用，请手动新增 Worker")
         if body.transport == "ssh" and not body.address:
@@ -222,7 +263,7 @@ def configure(request, user, table, body, key):
                 ).fetchone()
             ):
                 raise ValueError("本机已登记项目，请为其他执行机新建主机")
-            if changed or body.archived or not body.enabled:
+            if changed or not body.enabled:
                 db.execute("DELETE FROM worker_links WHERE host_id=%s", (key,))
                 db.execute(
                     "UPDATE hosts SET health='{}',checked_at=NULL WHERE id=%s",
@@ -242,7 +283,7 @@ def configure(request, user, table, body, key):
         audit(
             db,
             user,
-            table + (".archive" if body.archived else ".update" if old else ".create"),
+            table + (".update" if old else ".create"),
             key,
             {"before": grants(old["config"]) if old else {}, "after": grants(cfg)},
         )
@@ -294,6 +335,7 @@ async def probe(request: Request, user: Admin, key: int):
 
     def reserve():
         with inv.store.session() as db:
+            guard_admin(db, user)
             h = db.execute(
                 """SELECT config,health,checked_at>now()-interval '20 seconds' fresh
                 FROM hosts WHERE id=%s""",
@@ -311,7 +353,7 @@ async def probe(request: Request, user: Admin, key: int):
         return await WorkerChannel(inv.store, None, host=key).probe([])
     rows = await asyncio.to_thread(inv.reserve, key)
     if not rows:
-        raise ValueError("无法连接已归档或正在更新的主机")
+        raise ValueError("无法连接已停用或正在更新的主机")
     return await inv.check(rows[0])
 
 
@@ -459,7 +501,7 @@ def overview(request: Request, user: User):
         a["stats"] = stats.get(a["id"], {})
         a["model"] = runtime.client.name
         a["available"] = not reason
-        if not cfg["enabled"] or cfg["archived"]:
+        if not cfg["enabled"]:
             status = "已停用"
         elif a["used"]:
             status = "运行中" if a["available"] else "繁忙"
@@ -484,7 +526,6 @@ def overview(request: Request, user: User):
                     "icon",
                     "tags",
                     "enabled",
-                    "archived",
                     "description",
                     "revision",
                     "calls",
@@ -506,7 +547,6 @@ def overview(request: Request, user: User):
                     "tags",
                     "runtime",
                     "enabled",
-                    "archived",
                     "description",
                     "transport",
                     "maintenance",

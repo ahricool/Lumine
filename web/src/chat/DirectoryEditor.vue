@@ -1,27 +1,29 @@
 <script setup lang="ts">
+import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import AppSelect from '../ui/AppSelect.vue'
 import { computed, ref, watch } from 'vue'
-import { X } from 'lucide-vue-next'
+import { Trash2, X } from 'lucide-vue-next'
 import { request } from '../account'
 import type { Overview } from '../platform'
 import type { Directory, DirectoryInput } from './types'
 
 const props = defineProps<{ data: Overview }>()
-const emit = defineEmits<{ saved: [Directory] }>()
+const emit = defineEmits<{ saved: [Directory]; removed: [number[]] }>()
+const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
 const dialog = ref<HTMLDialogElement>()
 const fields = ref<DirectoryInput>()
 const original = ref<Directory>()
 const saving = ref(false)
 const error = ref('')
 const hosts = computed(() =>
-  props.data.hosts.filter((h) => h.config.transport === 'worker' && !h.config.archived),
+  props.data.hosts.filter((h) => h.config.transport === 'worker'),
 )
 const host = computed(() => hosts.value.find((h) => h.id === fields.value?.host_id))
 const agents = computed(() =>
   props.data.agents.filter(
     (a) =>
       a.host_id === fields.value?.host_id &&
-      ((a.engine && host.value?.health.engines?.[a.engine] && !a.config.archived) ||
+      ((a.engine && host.value?.health.engines?.[a.engine]) ||
         original.value?.agent_ids.includes(a.id)),
   ),
 )
@@ -39,12 +41,30 @@ function show(hostId?: number, dir?: Directory) {
     path: dir?.path || '',
     alias: dir?.alias || '',
     agent_ids: [...(dir?.agent_ids || [])],
-    archived: dir?.archived ?? false,
   }
   error.value = ''
   dialog.value?.showModal()
 }
 defineExpose({ show })
+async function remove() {
+  const d = original.value
+  if (!d || saving.value || !(await confirmation.value?.ask(
+    '永久删除目录',
+    '将从 Lumine 删除「' + host.value?.config.name + ' · ' + d.path +
+      '」及所有用户在此目录下的任务、运行历史、会话缓存和模型偏好。此操作无法撤销。主机上的项目文件和原生会话会保留。',
+  ))) return
+  saving.value = true
+  error.value = ''
+  try {
+    const result = await request('/directories/' + d.id, undefined, 'DELETE')
+    dialog.value?.close()
+    emit('removed', result.directories)
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    saving.value = false
+  }
+}
 async function save() {
   const f = fields.value
   if (!f || saving.value) return
@@ -67,6 +87,7 @@ async function save() {
 </script>
 
 <template>
+  <ConfirmDialog ref="confirmation" />
   <dialog ref="dialog" aria-labelledby="directory-heading" @cancel="saving && $event.preventDefault()">
     <form v-if="fields" class="pad" @submit.prevent="save">
       <div class="row">
@@ -119,14 +140,21 @@ async function save() {
           <small>{{ host?.health.engines?.[a.engine || 'codex'] || '未检测到' }}</small></label
         >
       </fieldset>
-      <label v-if="original" class="check"><input v-model="fields.archived" type="checkbox" />归档目录</label>
-      <p v-if="original">归档仅停用平台记录，主机上的文件会保留。</p>
       <p v-if="error" class="error">{{ error }}</p>
-      <button class="btn primary" :disabled="saving || !host">{{ saving ? '正在保存…' : '保存目录' }}</button>
+      <div class="row">
+        <button v-if="original" type="button" class="btn negative" :disabled="saving" @click="remove">
+          <Trash2 :size="15" />删除目录
+        </button>
+        <button class="btn primary" :disabled="saving || !host">{{ saving ? '处理中…' : '保存目录' }}</button>
+      </div>
     </form>
   </dialog>
 </template>
 <style scoped>
+.row .btn.primary {
+  flex: 1 1 auto;
+  width: auto;
+}
 fieldset {
   border: 1px solid var(--line);
   border-radius: 8px;

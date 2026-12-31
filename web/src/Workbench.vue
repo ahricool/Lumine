@@ -2,7 +2,7 @@
 import ConfirmDialog from './ui/ConfirmDialog.vue'
 import AppSelect from './ui/AppSelect.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ChevronLeft, Play, Pause, Square, History, Radio } from 'lucide-vue-next'
+import { ChevronLeft, Play, Pause, Square, Trash2, History, Radio } from 'lucide-vue-next'
 import { request } from './account'
 import { when, kind, fmt, type Activity, type Details, type Overview, type Run } from './platform'
 import Rsi from './Rsi.vue'
@@ -144,6 +144,22 @@ async function older(type: 'runs' | 'events') {
     paging = false
   }
 }
+async function remove() {
+  if (!task.value || busy.value || !(await confirmation.value?.ask(
+    '永久删除任务',
+    '将删除「' + task.value.title + '」及全部运行记录、调用明细、探索历史和产物。此操作无法撤销。',
+  ))) return
+  busy.value = true
+  try {
+    await request(path, undefined, 'DELETE')
+    emit('refresh')
+    emit('back')
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
 async function act(action: string) {
   if (busy.value) return
   const expected = task.value?.run_id
@@ -247,6 +263,14 @@ const confirmation = ref<InstanceType<typeof ConfirmDialog>>()
           @click="act('cancel')"
         >
           <Square :size="13" />取消
+        </button>
+        <button
+          v-if="!uncertain && !['queued', 'assigned', 'starting', 'running', 'pausing', 'cancelling'].includes(task.state)"
+          class="btn negative"
+          :disabled="busy"
+          @click="remove"
+        >
+          <Trash2 :size="15" />删除任务
         </button>
       </div>
     </div>

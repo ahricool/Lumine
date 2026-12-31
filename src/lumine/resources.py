@@ -20,7 +20,6 @@ class Resource(BaseModel):
     description: str = Field("", max_length=500)
     tags: Tags = []
     enabled: bool = True
-    archived: bool = False
     shared: bool = False
     users: list[int] = Field([], max_length=1000)
 
@@ -183,12 +182,12 @@ def seed(store, agent, *, control_center=False):
             # Preserve historical allocations, but never use an implicit SSH executor.
             if row:
                 db.execute(
-                    """UPDATE hosts SET config=config || '{"enabled":false,"archived":true}'::jsonb,
+                    """UPDATE hosts SET config=config || '{"enabled":false}'::jsonb,
                     checked_at=NULL,health='{}' WHERE id=%s""",
                     (row[0],),
                 )
                 db.execute(
-                    """UPDATE agents SET config=config || '{"enabled":false,"archived":true}'::jsonb
+                    """UPDATE agents SET config=config || '{"enabled":false}'::jsonb
                     WHERE host_id=%s""",
                     (row[0],),
                 )
@@ -205,6 +204,8 @@ def seed(store, agent, *, control_center=False):
                     "UPDATE hosts SET config=%s,health='{}',probe_after=now(),updated_at=clock_timestamp() WHERE id=%s",
                     (Jsonb(old), row[0]),
                 )
+            return
+        if not db.execute("SELECT seed_default FROM scheduler_settings").fetchone()[0]:
             return
         spec["host_id"] = db.execute(
             "INSERT INTO hosts(config) VALUES(%s) RETURNING id", (Jsonb(host),)
