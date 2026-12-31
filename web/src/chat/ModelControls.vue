@@ -92,14 +92,27 @@ watch(() => [choice.value, p.disabled], () => {
   min-width: 0;
   max-width: 100%;
 }
-.model-controls .field-select {
+.model-controls :deep(.field-select) {
   flex: 0 1 auto;
   width: auto;
   max-width: 100%;
   min-width: 0;
   height: 34px;
   font-size: 13px;
-  padding-inline: 9px;
+  padding-inline: 8px;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+}
+.model-controls :deep(.field-select:enabled:hover) {
+  background: var(--secondary);
+}
+.model-controls :deep(.field-select[aria-expanded="true"]) {
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+.model-controls :deep(.field-select[aria-expanded="true"]:not(:focus-visible)) {
+  outline: none;
 }
 .model-controls small[role="alert"] {
   color: var(--brand);
